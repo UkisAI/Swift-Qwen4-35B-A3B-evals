@@ -1,0 +1,927 @@
+diff --git a/compiler.go b/compiler.go
+index f5fc553..70d1eb6 100644
+--- a/compiler.go
++++ b/compiler.go
+@@ -59,6 +59,7 @@ type Compiler struct {
+ 	loopIndex       int
+ 	trace           io.Writer
+ 	indent          int
++	tempCount       int
+ }
+ 
+ // NewCompiler creates a Compiler.
+@@ -329,6 +330,9 @@ func (c *Compiler) Compile(node parser.Node) error {
+ 			c.emit(node, parser.OpGetFree, symbol.Index)
+ 		}
+ 	case *parser.ArrayLit:
++		if hasPatternElem(node) {
++			return c.errorf(node, "destructuring pattern is not allowed here")
++		}
+ 		for _, elem := range node.Elements {
+ 			if err := c.Compile(elem); err != nil {
+ 				return err
+@@ -336,6 +340,9 @@ func (c *Compiler) Compile(node parser.Node) error {
+ 		}
+ 		c.emit(node, parser.OpArray, len(node.Elements))
+ 	case *parser.MapLit:
++		if hasPatternElem(node) {
++			return c.errorf(node, "destructuring pattern is not allowed here")
++		}
+ 		for _, elt := range node.Elements {
+ 			// key
+ 			if len(elt.Key) > MaxStringLen {
+@@ -389,11 +396,22 @@ func (c *Compiler) Compile(node parser.Node) error {
+ 	case *parser.FuncLit:
+ 		c.enterScope()
+ 
+-		for _, p := range node.Type.Params.List {
++		paramSymbols := make([]*Symbol, len(node.Type.Params.List))
++		for i, p := range node.Type.Params.List {
+ 			s := c.symbolTable.Define(p.Name)
+ 
+ 			// function arguments is not assigned directly.
+ 			s.LocalAssigned = true
++			paramSymbols[i] = s
++		}
++
++		for i, pattern := range node.Type.Params.Patterns {
++			if pattern == nil || i >= len(paramSymbols) {
++				continue
++			}
++			if err := c.compilePattern(pattern, paramSymbols[i]); err != nil {
++				return err
++			}
+ 		}
+ 
+ 		if err := c.Compile(node.Body); err != nil {
+@@ -669,6 +687,17 @@ func (c *Compiler) compileAssign(
+ 		return c.errorf(node, "tuple assignment not allowed")
+ 	}
+ 
++	// destructuring assignment: [a, b] := src
++	if isDestructPattern(lhs[0]) {
++		if op != token.Define {
++			if op == token.Assign {
++				return c.errorf(node, "cannot use destructuring with =")
++			}
++			return c.errorf(node, "invalid destructuring assignment")
++		}
++		return c.compileDestructure(node, lhs[0], rhs[0])
++	}
++
+ 	// resolve and compile left-hand side
+ 	ident, selectors := resolveAssignLHS(lhs[0])
+ 	numSel := len(selectors)
+diff --git a/destructure.go b/destructure.go
+new file mode 100644
+index 0000000..b3e2b3e
+--- /dev/null
++++ b/destructure.go
+@@ -0,0 +1,273 @@
++package tengo
++
++import (
++	"fmt"
++	"math"
++
++	"github.com/d5/tengo/v2/parser"
++)
++
++// maxSliceIndex is used as the upper bound of a rest element so that
++// slicing beyond the end of the source value is not an error.
++var maxSliceIndex = int64(math.MaxInt64)
++
++// isDestructPattern returns true if the expression is a destructuring
++// pattern (an array or a map literal).
++func isDestructPattern(expr parser.Expr) bool {
++	switch expr.(type) {
++	case *parser.ArrayLit, *parser.MapLit:
++		return true
++	}
++	return false
++}
++
++// isPatternElem returns true if the expression can only be used as an
++// element of a destructuring pattern.
++func isPatternElem(expr parser.Expr) bool {
++	switch expr.(type) {
++	case *parser.BindPattern, *parser.RestPattern:
++		return true
++	}
++	return false
++}
++
++// hasPatternElem returns true if the expression (or any of its nested
++// array/map literals) contains an element that can only be used in a
++// destructuring pattern.
++func hasPatternElem(expr parser.Expr) bool {
++	switch expr := expr.(type) {
++	case *parser.ArrayLit:
++		for _, elem := range expr.Elements {
++			if isPatternElem(elem) || hasPatternElem(elem) {
++				return true
++			}
++		}
++	case *parser.MapLit:
++		for _, elem := range expr.Elements {
++			if elem.IsShorthand() ||
++				isPatternElem(elem.Value) ||
++				hasPatternElem(elem.Value) {
++				return true
++			}
++		}
++	}
++	return false
++}
++
++// compileDestructure compiles a destructuring assignment: the source
++// expression is evaluated once and stored into a temporary symbol from
++// which all the pattern elements are bound.
++func (c *Compiler) compileDestructure(
++	node parser.Node,
++	pattern parser.Expr,
++	src parser.Expr,
++) error {
++	if err := c.Compile(src); err != nil {
++		return err
++	}
++
++	srcSym := c.defineTempSymbol()
++	if err := c.storeSymbolValue(node, srcSym); err != nil {
++		return err
++	}
++	return c.compilePattern(pattern, srcSym)
++}
++
++// compilePattern compiles the binding of each element of a pattern.
++func (c *Compiler) compilePattern(
++	pattern parser.Expr,
++	src *Symbol,
++) error {
++	switch pattern := pattern.(type) {
++	case *parser.ArrayLit:
++		numElements := len(pattern.Elements)
++		for i, elem := range pattern.Elements {
++			if rest, ok := elem.(*parser.RestPattern); ok {
++				if i != numElements-1 {
++					return c.errorf(rest,
++						"rest element must be last in the pattern")
++				}
++				return c.compileRestElem(rest.Target, src, i)
++			}
++			if err := c.compilePatternElem(
++				elem, src, &Int{Value: int64(i)}); err != nil {
++				return err
++			}
++		}
++	case *parser.MapLit:
++		for _, elem := range pattern.Elements {
++			if _, ok := elem.Value.(*parser.RestPattern); ok {
++				return c.errorf(elem,
++					"rest element is not allowed in map pattern")
++			}
++			if len(elem.Key) > MaxStringLen {
++				return c.error(elem, ErrStringLimit)
++			}
++			if err := c.compilePatternElem(
++				elem.Value, src, &String{Value: elem.Key}); err != nil {
++				return err
++			}
++		}
++	default:
++		return c.errorf(pattern, "invalid destructuring pattern")
++	}
++	return nil
++}
++
++// compilePatternElem compiles the binding of a single pattern element.
++// The value is taken from src using the given index (as a constant). If
++// the element has a default value, it's evaluated only when the index
++// does not exist in the source value.
++func (c *Compiler) compilePatternElem(
++	elem parser.Expr,
++	src *Symbol,
++	key Object,
++) error {
++	target, def := elem, parser.Expr(nil)
++	if bind, ok := elem.(*parser.BindPattern); ok {
++		target, def = bind.Target, bind.Default
++	}
++
++	load := func() error {
++		if err := c.emitSymbolValue(elem, src); err != nil {
++			return err
++		}
++		c.emit(elem, parser.OpConstant, c.addConstant(key))
++		return nil
++	}
++
++	if def == nil {
++		if err := load(); err != nil {
++			return err
++		}
++		c.emit(elem, parser.OpIndex)
++		return c.bindTarget(target)
++	}
++
++	if err := load(); err != nil {
++		return err
++	}
++	c.emit(elem, parser.OpHasIndex)
++
++	// jump if the index does not exist in the source value
++	jumpExists := c.emit(elem, parser.OpJumpFalsy, 0)
++	if err := load(); err != nil {
++		return err
++	}
++	c.emit(elem, parser.OpIndex)
++	jumpDefault := c.emit(elem, parser.OpJump, 0)
++
++	c.changeOperand(jumpExists, len(c.currentInstructions()))
++	if err := c.Compile(def); err != nil {
++		return err
++	}
++	c.changeOperand(jumpDefault, len(c.currentInstructions()))
++	return c.bindTarget(target)
++}
++
++// compileRestElem compiles the binding of a rest element ("...name"): it
++// binds all the elements of the source value from the given index.
++func (c *Compiler) compileRestElem(
++	target parser.Expr,
++	src *Symbol,
++	from int,
++) error {
++	node := target
++
++	// a rest element on an undefined value is an empty array
++	if err := c.emitSymbolValue(node, src); err != nil {
++		return err
++	}
++	c.emit(node, parser.OpNull)
++	c.emit(node, parser.OpEqual)
++
++	jumpEmpty := c.emit(node, parser.OpJumpFalsy, 0)
++	c.emit(node, parser.OpArray, 0)
++	jumpRest := c.emit(node, parser.OpJump, 0)
++
++	c.changeOperand(jumpEmpty, len(c.currentInstructions()))
++	if err := c.emitSymbolValue(node, src); err != nil {
++		return err
++	}
++	c.emit(node, parser.OpConstant, c.addConstant(&Int{Value: int64(from)}))
++	c.emit(node, parser.OpConstant, c.addConstant(&Int{Value: maxSliceIndex}))
++	c.emit(node, parser.OpSliceIndex)
++
++	c.changeOperand(jumpRest, len(c.currentInstructions()))
++	return c.bindTarget(target)
++}
++
++// bindTarget binds the value on top of the stack to the given target
++// which is either an identifier or a nested pattern.
++func (c *Compiler) bindTarget(target parser.Expr) error {
++	switch target := target.(type) {
++	case *parser.Ident:
++		symbol, err := c.defineBinding(target)
++		if err != nil {
++			return err
++		}
++		return c.storeSymbolValue(target, symbol)
++	case *parser.ArrayLit, *parser.MapLit:
++		tmp := c.defineTempSymbol()
++		if err := c.storeSymbolValue(target, tmp); err != nil {
++			return err
++		}
++		return c.compilePattern(target, tmp)
++	}
++	return c.errorf(target, "invalid destructuring target")
++}
++
++// defineBinding defines a new symbol for the destructured binding.
++func (c *Compiler) defineBinding(ident *parser.Ident) (*Symbol, error) {
++	_, depth, exists := c.symbolTable.Resolve(ident.Name, false)
++	if depth == 0 && exists {
++		return nil, c.errorf(ident,
++			"'%s' redeclared in this block", ident.Name)
++	}
++	return c.symbolTable.Define(ident.Name), nil
++}
++
++// defineTempSymbol defines a symbol that cannot be referenced by the
++// source code. It's used to hold intermediate values.
++func (c *Compiler) defineTempSymbol() *Symbol {
++	c.tempCount++
++	return c.symbolTable.Define(fmt.Sprintf("$dst%d", c.tempCount))
++}
++
++// storeSymbolValue stores the value on top of the stack into a symbol.
++func (c *Compiler) storeSymbolValue(
++	node parser.Node,
++	symbol *Symbol,
++) error {
++	switch symbol.Scope {
++	case ScopeGlobal:
++		c.emit(node, parser.OpSetGlobal, symbol.Index)
++	case ScopeLocal:
++		c.emit(node, parser.OpSetLocal, symbol.Index)
++		symbol.LocalAssigned = true
++	case ScopeFree:
++		c.emit(node, parser.OpSetFree, symbol.Index)
++	default:
++		return c.errorf(node, "invalid assignment variable scope: %s",
++			symbol.Scope)
++	}
++	return nil
++}
++
++// emitSymbolValue pushes the value of a symbol onto the stack.
++func (c *Compiler) emitSymbolValue(
++	node parser.Node,
++	symbol *Symbol,
++) error {
++	switch symbol.Scope {
++	case ScopeGlobal:
++		c.emit(node, parser.OpGetGlobal, symbol.Index)
++	case ScopeLocal:
++		c.emit(node, parser.OpGetLocal, symbol.Index)
++	case ScopeFree:
++		c.emit(node, parser.OpGetFree, symbol.Index)
++	default:
++		return c.errorf(node, "invalid variable scope: %s", symbol.Scope)
++	}
++	return nil
++}
+diff --git a/docs/tutorial.md b/docs/tutorial.md
+index b9e20c1..2a58d0b 100644
+--- a/docs/tutorial.md
++++ b/docs/tutorial.md
+@@ -265,6 +265,47 @@ a = "123"       // re-assigned 'string'
+ a = [1, 2, 3]   // re-assigned 'array'
+ ```
+ 
++## Destructuring Bindings
++
++The `:=` operator can also bind multiple variables at once from an array or a
++map value. An array pattern binds by position, and a map pattern binds by key.
++
++```golang
++[a, b] := [1, 2]           // a = 1, b = 2
++[a, b, c] := [1]           // a = 1, b = undefined, c = undefined
++{a, b: x} := {a: 1, b: 2}  // a = 1, x = 2
++```
++
++A binding may have a default value using `=`. The default expression is
++evaluated only if the position or the key does not exist in the value, and it
++can reference the variables that were bound earlier in the same statement.
++
++```golang
++[a, b = 50] := [1]         // a = 1, b = 50
++{x: a = 50, y: b = a + 1} := {x: 5}   // a = 5, b = 6
++```
++
++Array patterns and map patterns can be nested, and an array pattern can end
++with a rest element (`...name`) that collects the remaining elements. A rest
++element must be the last element of the pattern, and it's not supported in map
++patterns.
++
++```golang
++[a, [b, c]] := [1, [2, 3]]  // a = 1, b = 2, c = 3
++{a: {b}, c: [d]} := {a: {b: 1}, c: [2]}  // b = 1, d = 2
++[a, ...rest] := [1, 2, 3]   // a = 1, rest = [2, 3]
++```
++
++The same patterns can be used as function parameters.
++
++```golang
++sum := func([a, b], {scale = 2}) { return (a + b) * scale }
++sum([1, 2], {})       // 6
++sum([1, 2], {scale: 3})  // 9
++```
++
++Only `:=` starts a destructuring binding; using `=` with a pattern is an error.
++
+ ## Type Conversions
+ 
+ Although the type is not directly specified in Tengo, one can use type
+diff --git a/objects.go b/objects.go
+index ef9185f..0e8f5dd 100644
+--- a/objects.go
++++ b/objects.go
+@@ -1580,6 +1580,31 @@ func (o *Undefined) Value() Object {
+ 	return o
+ }
+ 
++// hasIndex reports whether the given object has a value at the given index.
++func hasIndex(o Object, index Object) bool {
++	switch o := o.(type) {
++	case *Array:
++		if i, ok := index.(*Int); ok {
++			return i.Value >= 0 && i.Value < int64(len(o.Value))
++		}
++	case *ImmutableArray:
++		if i, ok := index.(*Int); ok {
++			return i.Value >= 0 && i.Value < int64(len(o.Value))
++		}
++	case *Map:
++		if k, ok := ToString(index); ok {
++			_, ok = o.Value[k]
++			return ok
++		}
++	case *ImmutableMap:
++		if k, ok := ToString(index); ok {
++			_, ok = o.Value[k]
++			return ok
++		}
++	}
++	return false
++}
++
+ // UserFunction represents a user function.
+ type UserFunction struct {
+ 	ObjectImpl
+diff --git a/parser/ast.go b/parser/ast.go
+index 8c2f7c0..4e672d4 100644
+--- a/parser/ast.go
++++ b/parser/ast.go
+@@ -23,7 +23,10 @@ type IdentList struct {
+ 	LParen  Pos
+ 	VarArgs bool
+ 	List    []*Ident
+-	RParen  Pos
++	// Patterns holds the destructuring pattern of each parameter.
++	// The entry is nil if the parameter is a simple identifier.
++	Patterns []Expr
++	RParen   Pos
+ }
+ 
+ // Pos returns the position of first character belonging to the node.
+@@ -59,6 +62,10 @@ func (n *IdentList) NumFields() int {
+ func (n *IdentList) String() string {
+ 	var list []string
+ 	for i, e := range n.List {
++		if i < len(n.Patterns) && n.Patterns[i] != nil {
++			list = append(list, n.Patterns[i].String())
++			continue
++		}
+ 		if n.VarArgs && i == len(n.List)-1 {
+ 			list = append(list, "..."+e.String())
+ 		} else {
+diff --git a/parser/opcodes.go b/parser/opcodes.go
+index c1e94c1..5b19693 100644
+--- a/parser/opcodes.go
++++ b/parser/opcodes.go
+@@ -47,6 +47,7 @@ const (
+ 	OpIteratorValue               // Iterator value
+ 	OpBinaryOp                    // Binary operation
+ 	OpSuspend                     // Suspend VM
++	OpHasIndex                    // Check if an index exists in a value
+ )
+ 
+ // OpcodeNames are string representation of opcodes.
+@@ -93,6 +94,7 @@ var OpcodeNames = [...]string{
+ 	OpIteratorValue: "ITVAL",
+ 	OpBinaryOp:      "BINARYOP",
+ 	OpSuspend:       "SUSPEND",
++	OpHasIndex:      "HASIDX",
+ }
+ 
+ // OpcodeOperands is the number of operands.
+@@ -139,6 +141,7 @@ var OpcodeOperands = [...][]int{
+ 	OpIteratorValue: {},
+ 	OpBinaryOp:      {1},
+ 	OpSuspend:       {},
++	OpHasIndex:      {},
+ }
+ 
+ // ReadOperands reads operands from the bytecode.
+diff --git a/parser/parser.go b/parser/parser.go
+index a12af61..02cbcee 100644
+--- a/parser/parser.go
++++ b/parser/parser.go
+@@ -99,6 +99,7 @@ type Parser struct {
+ 	token     token.Token
+ 	tokenLit  string
+ 	exprLevel int // < 0: in control clause, >= 0: in expression
++	inPattern bool
+ 	syncPos   Pos // last sync position
+ 	syncCount int // number of advance calls without progress
+ 	trace     bool
+@@ -539,7 +540,11 @@ func (p *Parser) parseArrayLit() Expr {
+ 
+ 	var elements []Expr
+ 	for p.token != token.RBrack && p.token != token.EOF {
+-		elements = append(elements, p.parseExpr())
++		if p.inPattern {
++			elements = append(elements, p.parsePatternElem())
++		} else {
++			elements = append(elements, p.parseExpr())
++		}
+ 
+ 		if !p.expectComma(token.RBrack, "array element") {
+ 			break
+@@ -646,31 +651,49 @@ func (p *Parser) parseIdentList() *IdentList {
+ 	}
+ 
+ 	var params []*Ident
++	var patterns []Expr
+ 	lparen := p.expect(token.LParen)
+ 	isVarArgs := false
+-	if p.token != token.RParen {
++
++	parseParam := func() {
++		if p.token == token.LBrack || p.token == token.LBrace {
++			// destructuring pattern parameter
++			outer := p.inPattern
++			p.inPattern = true
++			pattern := p.parsePatternTarget()
++			p.inPattern = outer
++
++			params = append(params, &Ident{
++				Name:    fmt.Sprintf("$param%d", len(params)),
++				NamePos: pattern.Pos(),
++			})
++			patterns = append(patterns, pattern)
++			return
++		}
++
+ 		if p.token == token.Ellipsis {
+ 			isVarArgs = true
+ 			p.next()
+ 		}
+-
+ 		params = append(params, p.parseIdent())
++		patterns = append(patterns, nil)
++	}
++
++	if p.token != token.RParen {
++		parseParam()
+ 		for !isVarArgs && p.token == token.Comma {
+ 			p.next()
+-			if p.token == token.Ellipsis {
+-				isVarArgs = true
+-				p.next()
+-			}
+-			params = append(params, p.parseIdent())
++			parseParam()
+ 		}
+ 	}
+ 
+ 	rparen := p.expect(token.RParen)
+ 	return &IdentList{
+-		LParen:  lparen,
+-		RParen:  rparen,
+-		VarArgs: isVarArgs,
+-		List:    params,
++		LParen:   lparen,
++		RParen:   rparen,
++		VarArgs:  isVarArgs,
++		List:     params,
++		Patterns: patterns,
+ 	}
+ }
+ 
+@@ -944,7 +967,18 @@ func (p *Parser) parseSimpleStmt(forIn bool) Stmt {
+ 		defer untracep(tracep(p, "SimpleStmt"))
+ 	}
+ 
+-	x := p.parseExprList()
++	var x []Expr
++	if p.token == token.LBrack || p.token == token.LBrace {
++		// a statement that starts with an array/map literal can be a
++		// destructuring assignment, so the literal is parsed allowing
++		// destructuring pattern elements.
++		outer := p.inPattern
++		p.inPattern = true
++		x = p.parseExprList()
++		p.inPattern = outer
++	} else {
++		x = p.parseExprList()
++	}
+ 
+ 	switch p.token {
+ 	case token.Assign, token.Define: // assignment statement
+@@ -1070,7 +1104,11 @@ func (p *Parser) parseMapLit() *MapLit {
+ 
+ 	var elements []*MapElementLit
+ 	for p.token != token.RBrace && p.token != token.EOF {
+-		elements = append(elements, p.parseMapElementLit())
++		if p.inPattern {
++			elements = append(elements, p.parsePatternMapElem())
++		} else {
++			elements = append(elements, p.parseMapElementLit())
++		}
+ 
+ 		if !p.expectComma(token.RBrace, "map element") {
+ 			break
+@@ -1086,6 +1124,98 @@ func (p *Parser) parseMapLit() *MapLit {
+ 	}
+ }
+ 
++// parsePatternElem parses an element of an array destructuring pattern.
++func (p *Parser) parsePatternElem() Expr {
++	if p.token == token.Ellipsis {
++		pos := p.pos
++		p.next()
++		return &RestPattern{
++			Ellipsis: pos,
++			Target:   p.parsePatternTarget(),
++		}
++	}
++
++	x := p.parsePatternTarget()
++	if p.token == token.Assign {
++		eqPos := p.pos
++		p.next()
++		return &BindPattern{
++			Target:  x,
++			EqPos:   eqPos,
++			Default: p.parseExpr(),
++		}
++	}
++	return x
++}
++
++// parsePatternTarget parses a binding target of a destructuring pattern:
++// an identifier or a nested pattern.
++func (p *Parser) parsePatternTarget() Expr {
++	switch p.token {
++	case token.LBrack:
++		return p.parseArrayLit()
++	case token.LBrace:
++		return p.parseMapLit()
++	case token.Ident:
++		return p.parseIdent()
++	}
++	return p.parseExpr()
++}
++
++// parsePatternMapElem parses an element of a map destructuring pattern.
++func (p *Parser) parsePatternMapElem() *MapElementLit {
++	pos := p.pos
++	if p.token == token.Ellipsis {
++		// rest element is not supported in a map pattern, but it's
++		// parsed here so that it can be reported as a compile error.
++		p.next()
++		return &MapElementLit{
++			Key:    "",
++			KeyPos: pos,
++			Value: &RestPattern{
++				Ellipsis: pos,
++				Target:   p.parsePatternTarget(),
++			},
++		}
++	}
++	name := "_"
++	if p.token == token.Ident {
++		name = p.tokenLit
++	} else if p.token == token.String {
++		v, _ := strconv.Unquote(p.tokenLit)
++		name = v
++	} else {
++		p.errorExpected(pos, "map key")
++	}
++	p.next()
++
++	var valueExpr Expr
++	colonPos := NoPos
++	if p.token == token.Colon {
++		colonPos = p.pos
++		p.next()
++		valueExpr = p.parsePatternElem()
++	} else {
++		// shorthand: {key} or {key = default}
++		valueExpr = &Ident{Name: name, NamePos: pos}
++		if p.token == token.Assign {
++			eqPos := p.pos
++			p.next()
++			valueExpr = &BindPattern{
++				Target:  valueExpr,
++				EqPos:   eqPos,
++				Default: p.parseExpr(),
++			}
++		}
++	}
++	return &MapElementLit{
++		Key:      name,
++		KeyPos:   pos,
++		ColonPos: colonPos,
++		Value:    valueExpr,
++	}
++}
++
+ func (p *Parser) expect(token token.Token) Pos {
+ 	pos := p.pos
+ 
+diff --git a/parser/parser_test.go b/parser/parser_test.go
+index b0aaa87..7d5a143 100644
+--- a/parser/parser_test.go
++++ b/parser/parser_test.go
+@@ -542,6 +542,26 @@ func TestParseError(t *testing.T) {
+ 	expectParseError(t, `error()`) // must have a value
+ }
+ 
++func TestParseDestructuringBindings(t *testing.T) {
++	expectParseString(t, `[a, b] := [1, 2]`, `[a, b] := [1, 2]`)
++	expectParseString(t, `[a, b = 5] := x`, `[a, b = 5] := x`)
++	expectParseString(t, `[a, ...rest] := x`, `[a, ...rest] := x`)
++	expectParseString(t, `[a, [b, c], {d}] := x`, `[a, [b, c], {d: d}] := x`)
++	expectParseString(t, `{x} := m`, `{x: x} := m`)
++	expectParseString(t, `{x: a = 50} := m`, `{x: a = 50} := m`)
++	expectParseString(t, `{} := m`, `{} := m`)
++	expectParseString(t, `[] := x`, `[] := x`)
++	expectParseString(t,
++		`f := func([a, b], {c}, d, ...e) { return a }`,
++		`f := func([a, b], {c: c}, d, ...e) {return a}`)
++
++	// existing literal syntax is unchanged
++	expectParseString(t, `[1, 2, 3]`, `[1, 2, 3]`)
++	expectParseString(t, `{"a": 1}`, `{a: 1}`)
++	expectParseString(t, `[a, b][0]`, `[a, b][0]`)
++	expectParseString(t, `a := [1, 2]`, `a := [1, 2]`)
++}
++
+ func TestParseForIn(t *testing.T) {
+ 	expectParse(t, "for x in y {}", func(p pfn) []Stmt {
+ 		return stmts(
+diff --git a/parser/pattern.go b/parser/pattern.go
+new file mode 100644
+index 0000000..5c5aa37
+--- /dev/null
++++ b/parser/pattern.go
+@@ -0,0 +1,54 @@
++package parser
++
++// BindPattern represents a binding with a default value in a destructuring
++// pattern (i.e. "name = default").
++type BindPattern struct {
++	Target  Expr // binding target: identifier or nested pattern
++	EqPos   Pos
++	Default Expr // lazily evaluated default value expression
++}
++
++func (e *BindPattern) exprNode() {}
++
++// Pos returns the position of first character belonging to the node.
++func (e *BindPattern) Pos() Pos {
++	return e.Target.Pos()
++}
++
++// End returns the position of first character immediately after the node.
++func (e *BindPattern) End() Pos {
++	return e.Default.End()
++}
++
++func (e *BindPattern) String() string {
++	return e.Target.String() + " = " + e.Default.String()
++}
++
++// RestPattern represents a rest element ("...name") of an array
++// destructuring pattern.
++type RestPattern struct {
++	Ellipsis Pos
++	Target   Expr // binding target: identifier
++}
++
++func (e *RestPattern) exprNode() {}
++
++// Pos returns the position of first character belonging to the node.
++func (e *RestPattern) Pos() Pos {
++	return e.Ellipsis
++}
++
++// End returns the position of first character immediately after the node.
++func (e *RestPattern) End() Pos {
++	return e.Target.End()
++}
++
++func (e *RestPattern) String() string {
++	return "..." + e.Target.String()
++}
++
++// IsShorthand returns true if the map pattern element was written without
++// an explicit value (i.e. "{x}" instead of "{x: x}").
++func (e *MapElementLit) IsShorthand() bool {
++	return !e.ColonPos.IsValid()
++}
+diff --git a/vm.go b/vm.go
+index 74b7742..96792e9 100644
+--- a/vm.go
++++ b/vm.go
+@@ -869,6 +869,17 @@ func (v *VM) run() {
+ 			v.sp++
+ 		case parser.OpSuspend:
+ 			return
++		case parser.OpHasIndex:
++			index := v.stack[v.sp-1]
++			left := v.stack[v.sp-2]
++			v.sp -= 2
++
++			if hasIndex(left, index) {
++				v.stack[v.sp] = TrueValue
++			} else {
++				v.stack[v.sp] = FalseValue
++			}
++			v.sp++
+ 		default:
+ 			v.err = fmt.Errorf("unknown opcode: %d", v.curInsts[v.ip])
+ 			return
+diff --git a/vm_test.go b/vm_test.go
+index 55a9289..7def17d 100644
+--- a/vm_test.go
++++ b/vm_test.go
+@@ -448,6 +448,95 @@ a := {
+ a.x.e = "bar"`, nil, "not index-assignable")
+ }
+ 
++func TestDestructuringBindings(t *testing.T) {
++	// array pattern: binds by position
++	expectRun(t, `[a, b] := [1, 2]; out = a + b`, nil, 3)
++	expectRun(t, `[a, b, c] := [1, 2]; out = [a, b, c]`, nil,
++		ARR{1, 2, tengo.UndefinedValue})
++	expectRun(t, `[] := [1, 2]; out = 100`, nil, 100)
++
++	// map pattern: binds by key
++	expectRun(t, `{a, b: x} := {a: 1, b: 2}; out = a + x`, nil, 3)
++	expectRun(t, `{"a": x} := {a: 5}; out = x`, nil, 5)
++	expectRun(t, `{} := {a: 1}; out = 101`, nil, 101)
++
++	// missing positions and keys bind undefined
++	expectRun(t, `[a, b] := undefined; out = is_undefined(a) && is_undefined(b)`,
++		nil, true)
++	expectRun(t, `{x, y} := undefined; out = is_undefined(x) && is_undefined(y)`,
++		nil, true)
++
++	// default values are used only for missing positions and keys
++	expectRun(t, `[a, b = 50] := [1]; out = b`, nil, 50)
++	expectRun(t, `[a, b = 50] := [1, undefined]; out = b`, nil,
++		tengo.UndefinedValue)
++	expectRun(t, `{x: a = 50} := {}; out = a`, nil, 50)
++	expectRun(t, `{x: a = 50} := {x: 5}; out = a`, nil, 5)
++
++	// default values are evaluated lazily and can reference the bindings
++	// established earlier
++	expectRun(t, `c := 0; f := func() { c++; return 5 }; [a, b = f()] := [1, 2]; out = c`,
++		nil, 0)
++	expectRun(t, `c := 0; f := func() { c++; return 5 }; [a, b = f()] := [1]; out = c`,
++		nil, 1)
++	expectRun(t, `c := 0; f := func() { c++; return 5 }; {x: a = f()} := {x: 9}; out = [a, c]`,
++		nil, ARR{9, 0})
++	expectRun(t, `[a, b = a * 2] := [5]; out = b`, nil, 10)
++	expectRun(t, `{x: a, y: b = a + 1} := {x: 1}; out = b`, nil, 2)
++
++	// nested patterns
++	expectRun(t, `[a, [b, c]] := [1, [2, 3]]; out = [a, b, c]`, nil,
++		ARR{1, 2, 3})
++	expectRun(t, `{a: {b}, c: [d]} := {a: {b: 1}, c: [2]}; out = [b, d]`, nil,
++		ARR{1, 2})
++	expectRun(t, `[[a], b = a] := [[1]]; out = b`, nil, 1)
++
++	// rest element
++	expectRun(t, `[a, ...rest] := [1, 2, 3]; out = rest`, nil, ARR{2, 3})
++	expectRun(t, `[...rest] := [1, 2]; out = rest`, nil, ARR{1, 2})
++	expectRun(t, `[a, b, ...rest] := [1]; out = rest`, nil, ARR{})
++	expectRun(t, `[a, [b, ...rest]] := [1, [2, 3, 4]]; out = rest`, nil,
++		ARR{3, 4})
++
++	// patterns in function parameters
++	expectRun(t,
++		`f := func([a, b], {x}, c, ...rest) { return a + b + x + c + len(rest) }; out = f([1, 2], {x: 3}, 4, 5, 6)`,
++		nil, 12)
++	expectRun(t, `f := func([a, b = 10]) { return a + b }; out = f([1])`, nil, 11)
++	expectRun(t, `f := func([a, [b, c]]) { return a + b + c }; out = f([1, [2, 3]])`,
++		nil, 6)
++	expectRun(t, `f := func([a, ...rest]) { return rest }; out = f([1, 2, 3])`, nil,
++		ARR{2, 3})
++
++	// destructuring is allowed in any statement scope
++	expectRun(t, `out = 0; if [a, b] := [3, 4]; a < b { out = a * b }`, nil, 12)
++	expectRun(t,
++		`out = 0; for i := 0; i < 3; i++ { [a, b] := [i, i * 2]; out += a + b }`,
++		nil, 9)
++	expectRun(t,
++		`f := func() { [a, b] := [1, 2]; return func() { return a + b } }; out = f()()`,
++		nil, 3)
++
++	// only ':=' triggers destructuring
++	expectError(t, `[a, b] = [1, 2]`, nil,
++		"cannot use destructuring with =")
++	expectError(t, `{a, b} = {a: 1, b: 2}`, nil,
++		"cannot use destructuring with =")
++
++	// rest element must be last
++	expectError(t, `[...rest, a] := [1, 2]`, nil,
++		"rest element must be last")
++	expectError(t, `[a, ...rest, b] := [1, 2]`, nil,
++		"rest element must be last")
++
++	// rest is not supported in map patterns
++	expectError(t, `{...rest} := {a: 1}`, nil, "rest element")
++
++	// invalid patterns
++	expectError(t, `[1, 2] := [1, 2]`, nil, "invalid destructuring")
++	expectError(t, `a := 1; [a, b] := [1, 2]`, nil, "redeclared")
++}
++
+ func TestBitwise(t *testing.T) {
+ 	expectRun(t, `out = 1 & 1`, nil, 1)
+ 	expectRun(t, `out = 1 & 0`, nil, 0)

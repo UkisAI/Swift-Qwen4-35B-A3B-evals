@@ -1,0 +1,985 @@
+diff --git a/docs/interoperability.md b/docs/interoperability.md
+index df48ce8..ac2dd3f 100644
+--- a/docs/interoperability.md
++++ b/docs/interoperability.md
+@@ -129,6 +129,44 @@ converts Go values into Tengo values based on the following conversion table.
+ |`[]interface{}`|`Array`|individual elements converted to Tengo objects|
+ |`Object`|`Object`|_(no type conversion performed)_|
+ 
++### Calling Script Functions from Go
++
++Functions (and closures) defined in a script can be called from Go code. Get
++the function value from
++[Compiled.Get](https://godoc.org/github.com/d5/tengo#Compiled.Get) _(it can be
++nested inside arrays/maps as well)_ and call it using
++[CompiledFunction.Call](https://godoc.org/github.com/d5/tengo#CompiledFunction.Call):
++
++```golang
++s := tengo.NewScript([]byte(`
++double := func(x) { return x * 2 }
++`))
++c, err := s.Run()
++if err != nil {
++    panic(err)
++}
++
++fn := c.Get("double").Object().(*tengo.CompiledFunction)
++ret, err := fn.Call(&tengo.Int{Value: 21})
++if err != nil {
++    panic(err)
++}
++fmt.Println(ret) // prints "42"
++```
++
++The function is executed with the same runtime _(global variables, imported
++modules and closure captures)_ as an in-script call. Therefore, the values
++returned by the function _(including the nested closures)_ are callable from Go
++code as well. Run-time errors are returned as `error` values in the same format
++as `Compiled.Run` does.
++
++Functions can also be passed to Go code as callback arguments. Values
++transferred between compiled instances _(using
++[Compiled.Set](https://godoc.org/github.com/d5/tengo#Compiled.Set) or
++[Compiled.Clone](https://godoc.org/github.com/d5/tengo#Compiled.Clone))_ are
++re-bound to the destination instance, so, calling them does not affect _(and
++cannot be affected by)_ the instance they came from.
++
+ ### User Types
+ 
+ Users can add and use a custom user type in Tengo code by implementing
+diff --git a/invoke.go b/invoke.go
+new file mode 100644
+index 0000000..06d9bb5
+--- /dev/null
++++ b/invoke.go
+@@ -0,0 +1,255 @@
++package tengo
++
++import (
++	"fmt"
++	"sync/atomic"
++
++	"github.com/d5/tengo/v2/parser"
++)
++
++// fnEnv holds the runtime context (constants, global variables, source file
++// set and allocation limit) of a compiled script. It is used to invoke
++// compiled functions from Go code with the exact same runtime as the one the
++// function was created in.
++type fnEnv struct {
++	constants []Object
++	globals   []Object
++	fileSet   *parser.SourceFileSet
++	maxAllocs int64
++}
++
++// newFnEnv creates a function runtime context from a bytecode.
++func newFnEnv(
++	bytecode *Bytecode,
++	globals []Object,
++	maxAllocs int64,
++) *fnEnv {
++	if bytecode == nil {
++		return &fnEnv{
++			globals:   newGlobals(),
++			fileSet:   parser.NewFileSet(),
++			maxAllocs: maxAllocs,
++		}
++	}
++	return &fnEnv{
++		constants: bytecode.Constants,
++		globals:   globals,
++		fileSet:   bytecode.FileSet,
++		maxAllocs: maxAllocs,
++	}
++}
++
++// newGlobals creates a new set of global variables.
++func newGlobals() []Object {
++	globals := make([]Object, GlobalsSize)
++	for i := range globals {
++		globals[i] = UndefinedValue
++	}
++	return globals
++}
++
++// suspendFunc is a "caller" function used as the bottom-most frame when a
++// compiled function is invoked from Go code. It simply stops the VM as soon as
++// the invoked function returns.
++var suspendFunc = &CompiledFunction{
++	Instructions: []byte{parser.OpSuspend},
++}
++
++// callCompiledFunction calls a compiled function using a new VM instance
++// running with the given environment. It returns the value returned by the
++// function, or a run-time error (formatted the same way as VM.Run does).
++func callCompiledFunction(
++	o *CompiledFunction,
++	env *fnEnv,
++	args []Object,
++) (Object, error) {
++	if len(o.Instructions) == 0 { // nothing to execute
++		return UndefinedValue, nil
++	}
++	numArgs := len(args)
++	if o.VarArgs {
++		realArgs := o.NumParameters - 1
++		varArgs := numArgs - realArgs
++		if varArgs >= 0 {
++			// roll up all variadic parameters into an array
++			rolled := make([]Object, varArgs)
++			copy(rolled, args[realArgs:])
++			rolledArgs := make([]Object, realArgs, realArgs+1)
++			copy(rolledArgs, args[:realArgs])
++			args = append(rolledArgs, &Array{Value: rolled})
++			numArgs = realArgs + 1
++		} else {
++			return nil, fmt.Errorf(
++				"wrong number of arguments: want>=%d, got=%d",
++				realArgs, numArgs)
++		}
++	} else if numArgs != o.NumParameters {
++		return nil, fmt.Errorf(
++			"wrong number of arguments: want=%d, got=%d",
++			o.NumParameters, numArgs)
++	}
++	if numArgs+o.NumLocals >= StackSize {
++		return nil, ErrStackOverflow
++	}
++
++	v := &VM{
++		constants:   env.constants,
++		globals:     env.globals,
++		fileSet:     env.fileSet,
++		maxAllocs:   env.maxAllocs,
++		env:         env,
++		framesIndex: 2,
++		ip:          -1,
++	}
++	v.allocs = v.maxAllocs + 1
++
++	// bottom frame: a dummy caller that stops the VM on return
++	v.frames[0].fn = suspendFunc
++	v.frames[0].ip = -1
++	v.frames[0].basePointer = 0
++
++	// callee frame
++	f := &v.frames[1]
++	f.fn = o
++	f.freeVars = o.Free
++	f.basePointer = 1
++	v.curFrame = f
++	v.curInsts = o.Instructions
++	v.ip = -1
++
++	// set up the stack: [callee, arg0, arg1, ..., locals...]
++	v.stack[0] = o
++	for i, arg := range args {
++		v.stack[1+i] = arg
++	}
++	for i := numArgs; i < o.NumLocals; i++ {
++		v.stack[1+i] = UndefinedValue
++	}
++	v.sp = 1 + o.NumLocals
++
++	v.run()
++	atomic.StoreInt64(&v.aborting, 0)
++	if v.err != nil {
++		return nil, v.runError()
++	}
++	if v.stack[0] == nil {
++		return UndefinedValue, nil
++	}
++	return v.stack[0], nil
++}
++
++// bindValue returns o with all compiled functions reachable from it bound to
++// env. Compiled functions are copied (and their free variables are captured by
++// value) so that the returned value is isolated from o. If deep is true, all
++// compound values are copied as well; otherwise, only the values that contain
++// compiled functions are copied.
++func bindValue(o Object, env *fnEnv, deep bool) Object {
++	switch o := o.(type) {
++	case nil:
++		return o
++	case *CompiledFunction:
++		return o.bindEnv(env)
++	case *Array:
++		values, copied := bindValues(o.Value, env, deep)
++		if !deep && !copied {
++			return o
++		}
++		if values == nil {
++			values = []Object{}
++		}
++		return &Array{Value: values}
++	case *ImmutableArray:
++		values, copied := bindValues(o.Value, env, deep)
++		if !deep && !copied {
++			return o
++		}
++		if values == nil {
++			values = []Object{}
++		}
++		return &ImmutableArray{Value: values}
++	case *Map:
++		values, copied := bindMapValues(o.Value, env, deep)
++		if !deep && !copied {
++			return o
++		}
++		if values == nil {
++			values = map[string]Object{}
++		}
++		return &Map{Value: values}
++	case *ImmutableMap:
++		values, copied := bindMapValues(o.Value, env, deep)
++		if !deep && !copied {
++			return o
++		}
++		if values == nil {
++			values = map[string]Object{}
++		}
++		return &ImmutableMap{Value: values}
++	case *Error:
++		value := bindValue(o.Value, env, deep)
++		if value == o.Value && !deep {
++			return o
++		}
++		return &Error{Value: value}
++	}
++	if deep {
++		return o.Copy()
++	}
++	return o
++}
++
++func bindValues(
++	values []Object,
++	env *fnEnv,
++	deep bool,
++) (result []Object, changed bool) {
++	result = values
++	copied := false
++	if deep && len(values) > 0 {
++		result = make([]Object, len(values))
++		copied, changed = true, true
++	}
++	for i, v := range values {
++		cv := bindValue(v, env, deep)
++		if cv != v {
++			if !copied { // copy-on-write
++				cp := make([]Object, len(values))
++				copy(cp, values)
++				result = cp
++				copied = true
++			}
++			changed = true
++		}
++		result[i] = cv
++	}
++	return
++}
++
++func bindMapValues(
++	values map[string]Object,
++	env *fnEnv,
++	deep bool,
++) (result map[string]Object, changed bool) {
++	result = values
++	copied := false
++	if deep && len(values) > 0 {
++		result = make(map[string]Object, len(values))
++		copied, changed = true, true
++	}
++	for k, v := range values {
++		cv := bindValue(v, env, deep)
++		if cv != v {
++			if !copied { // copy-on-write
++				cp := make(map[string]Object, len(values))
++				for mk, mv := range values {
++					cp[mk] = mv
++				}
++				result = cp
++				copied = true
++			}
++			changed = true
++		}
++		result[k] = cv
++	}
++	return
++}
+diff --git a/invoke_test.go b/invoke_test.go
+new file mode 100644
+index 0000000..cbda109
+--- /dev/null
++++ b/invoke_test.go
+@@ -0,0 +1,415 @@
++package tengo_test
++
++import (
++	"fmt"
++	"sync"
++	"testing"
++
++	"github.com/d5/tengo/v2"
++	"github.com/d5/tengo/v2/require"
++	"github.com/d5/tengo/v2/stdlib"
++)
++
++// goCallRun compiles and runs a script; it fails the test on error.
++func goCallRun(
++	t *testing.T,
++	src string,
++	adds map[string]interface{},
++	mods *tengo.ModuleMap,
++) *tengo.Compiled {
++	t.Helper()
++	s := tengo.NewScript([]byte(src))
++	if mods != nil {
++		s.SetImports(mods)
++	}
++	for k, v := range adds {
++		require.NoError(t, s.Add(k, v))
++	}
++	c, err := s.Run()
++	require.NoError(t, err)
++	require.NotNil(t, c)
++	return c
++}
++
++// goCallFunc returns a named compiled function of a compiled script.
++func goCallFunc(
++	t *testing.T,
++	c *tengo.Compiled,
++	name string,
++) *tengo.CompiledFunction {
++	t.Helper()
++	fn, ok := c.Get(name).Object().(*tengo.CompiledFunction)
++	require.True(t, ok, "'%s' is not a compiled function", name)
++	require.True(t, fn.CanCall())
++	return fn
++}
++
++// goCallInt calls a compiled function with int arguments and returns the
++// int return value.
++func goCallInt(
++	t *testing.T,
++	fn *tengo.CompiledFunction,
++	args ...int64,
++) int64 {
++	t.Helper()
++	objArgs := make([]tengo.Object, len(args))
++	for i, arg := range args {
++		objArgs[i] = &tengo.Int{Value: arg}
++	}
++	ret, err := fn.Call(objArgs...)
++	require.NoError(t, err)
++	require.NotNil(t, ret)
++	v, ok := tengo.ToInt64(ret)
++	require.True(t, ok, "not an int: %v", ret)
++	return v
++}
++
++// goCallString calls fn with a string argument and returns the string value.
++func goCallString(
++	t *testing.T,
++	fn *tengo.CompiledFunction,
++	value string,
++) string {
++	t.Helper()
++	ret, err := fn.Call(&tengo.String{Value: value})
++	require.NoError(t, err)
++	require.NotNil(t, ret)
++	s, ok := ret.(*tengo.String)
++	require.True(t, ok, "not a string: %v", ret)
++	return s.Value
++}
++
++func TestGoSideCall_Global(t *testing.T) {
++	c := goCallRun(t, `
++double := func(x) { return x * 2 }
++sum := func(a, b) { return a + b }
++greeting := "hello"
++addGreeting := func(s) { return greeting + " " + s }
++nothing := func() { }
++`, nil, nil)
++
++	require.Equal(t, int64(84),
++		goCallInt(t, goCallFunc(t, c, "double"), 42))
++	require.Equal(t, int64(7),
++		goCallInt(t, goCallFunc(t, c, "sum"), 3, 4))
++
++	// no return value -> undefined
++	ret, err := goCallFunc(t, c, "nothing").Call()
++	require.NoError(t, err)
++	require.Equal(t, tengo.UndefinedValue, ret)
++
++	// global variables are resolved against the compiled script
++	require.Equal(t, "hello there",
++		goCallString(t, goCallFunc(t, c, "addGreeting"), "there"))
++	require.Equal(t, "hello", c.Get("greeting").String())
++
++	// calling a global function does not change the global variables
++	require.Equal(t, int64(84),
++		goCallInt(t, goCallFunc(t, c, "double"), 42))
++
++	// global variables can be mutated by Go-side calls
++	c = goCallRun(t, `count := 0
++bump := func() { count = count + 1; return count }`, nil, nil)
++	require.Equal(t, int64(1), goCallInt(t, goCallFunc(t, c, "bump")))
++	require.Equal(t, int64(2), goCallInt(t, goCallFunc(t, c, "bump")))
++	require.Equal(t, 2, c.Get("count").Int())
++}
++
++func TestGoSideCall_Closure(t *testing.T) {
++	c := goCallRun(t, `
++base := 10
++mk := func(n) {
++	return func() {
++		n = n + base
++		return n
++	}
++}
++counter := mk(1)
++`, nil, nil)
++
++	fn := goCallFunc(t, c, "counter")
++	// closure captures are preserved between calls
++	require.Equal(t, int64(11), goCallInt(t, fn))
++	require.Equal(t, int64(21), goCallInt(t, fn))
++	require.Equal(t, int64(31), goCallInt(t, fn))
++	// globals are not modified by the calls above
++	require.Equal(t, 10, c.Get("base").Int())
++}
++
++func TestGoSideCall_NestedValues(t *testing.T) {
++	c := goCallRun(t, `
++arr := [func(x) { return x + 1 }, [func(x) { return x + 2 }]]
++m := {fn: func(x) { return x + 3 }, nested: {fn2: func(x) { return x + 4 }}}
++`, nil, nil)
++
++	arr := c.Get("arr").Object().(*tengo.Array)
++	require.Equal(t, int64(2), goCallInt(t,
++		arr.Value[0].(*tengo.CompiledFunction), 1))
++	nested := arr.Value[1].(*tengo.Array)
++	require.Equal(t, int64(3), goCallInt(t,
++		nested.Value[0].(*tengo.CompiledFunction), 1))
++
++	m := c.Get("m").Object().(*tengo.Map)
++	require.Equal(t, int64(4), goCallInt(t,
++		m.Value["fn"].(*tengo.CompiledFunction), 1))
++	nm := m.Value["nested"].(*tengo.Map)
++	require.Equal(t, int64(5), goCallInt(t,
++		nm.Value["fn2"].(*tengo.CompiledFunction), 1))
++}
++
++func TestGoSideCall_SourceModule(t *testing.T) {
++	mods := tengo.NewModuleMap()
++	mods.AddSourceModule("mod", []byte(`
++count := 100
++export {
++	add: func(x) { return x + count },
++	mk: func() { return func(y) { return y * 3 } }
++}
++`))
++	c := goCallRun(t, `mod := import("mod")`, nil, mods)
++	m := c.Get("mod").Object().(*tengo.ImmutableMap)
++	require.Equal(t, int64(105), goCallInt(t,
++		m.Value["add"].(*tengo.CompiledFunction), 5))
++
++	ret, err := m.Value["mk"].(*tengo.CompiledFunction).Call()
++	require.NoError(t, err)
++	fn, ok := ret.(*tengo.CompiledFunction)
++	require.True(t, ok, "not a compiled function: %T", ret)
++	require.Equal(t, int64(9), goCallInt(t, fn, 3))
++
++	// stdlib source modules
++	c = goCallRun(t, `
++e := import("enum")
++mapped := e.map([1, 2, 3], func(_, v) { return v * 2 })
++`, nil, stdlib.GetModuleMap("enum"))
++	mapped := c.Get("mapped").Array()
++	require.Equal(t, 3, len(mapped))
++	for i, expected := range []int64{2, 4, 6} {
++		require.Equal(t, expected, mapped[i])
++	}
++	ret, err = c.Get("e").Object().(*tengo.ImmutableMap).
++		Value["value"].(*tengo.CompiledFunction).
++		Call(&tengo.Int{Value: 1}, &tengo.String{Value: "x"})
++	require.NoError(t, err)
++	require.Equal(t, "x", ret.(*tengo.String).Value)
++}
++
++func TestGoSideCall_Variadic(t *testing.T) {
++	c := goCallRun(t, `
++f := func(a, ...rest) {
++	total := a
++	for _, v in rest { total += v }
++	return total
++}
++g := func(...args) { return len(args) }
++`, nil, nil)
++
++	require.Equal(t, int64(6),
++		goCallInt(t, goCallFunc(t, c, "f"), 1, 2, 3))
++	require.Equal(t, int64(1), goCallInt(t, goCallFunc(t, c, "f"), 1))
++	require.Equal(t, int64(0), goCallInt(t, goCallFunc(t, c, "g")))
++
++	// too few arguments
++	_, err := goCallFunc(t, c, "f").Call()
++	require.Error(t, err)
++	require.Equal(t, "wrong number of arguments: want>=1, got=0",
++		err.Error())
++}
++
++func TestGoSideCall_Recursion(t *testing.T) {
++	c := goCallRun(t, `
++fact := func(n) {
++	if n <= 1 { return 1 }
++	return n * fact(n-1)
++}
++fibs := func(n) {
++	if n < 2 { return n }
++	return fibs(n-1) + fibs(n-2)
++}
++`, nil, nil)
++
++	require.Equal(t, int64(3628800),
++		goCallInt(t, goCallFunc(t, c, "fact"), 10))
++	require.Equal(t, int64(6765),
++		goCallInt(t, goCallFunc(t, c, "fibs"), 20))
++}
++
++func TestGoSideCall_RuntimeError(t *testing.T) {
++	c := goCallRun(t, `
++inner := func() { return len(1, 2) }
++outer := func() { return inner() }
++top := func() { return outer() }
++`, nil, nil)
++
++	_, err := goCallFunc(t, c, "top").Call()
++	require.Error(t, err)
++	require.Equal(t, `Runtime Error: wrong number of arguments in call to 'builtin-function:len'
++	at (main):2:26
++	at (main):3:26
++	at (main):4:24
++	at -`, err.Error())
++
++	// errors of module functions include module source positions
++	mods := tengo.NewModuleMap()
++	mods.AddSourceModule("mod", []byte(`
++export { boom: func() { return len(1, 2) } }
++`))
++	c = goCallRun(t, `mod := import("mod")`, nil, mods)
++	_, err = c.Get("mod").Object().(*tengo.ImmutableMap).
++		Value["boom"].(*tengo.CompiledFunction).Call()
++	require.Error(t, err)
++	require.Equal(t, `Runtime Error: wrong number of arguments in call to 'builtin-function:len'
++	at mod:2:32
++	at -`, err.Error())
++}
++
++func TestGoSideCall_ReturnedValues(t *testing.T) {
++	c := goCallRun(t, `
++mk := func() {
++	n := 5
++	return {
++		fn: func() { n++; return n },
++		list: [func() { return n }]
++	}
++}
++pair := mk()
++counter := func() {
++	n := 0
++	return func() { n++; return n }
++}
++`, nil, nil)
++
++	// callables nested in composite values stay callable
++	m := c.Get("pair").Object().(*tengo.Map)
++	require.Equal(t, int64(6),
++		goCallInt(t, m.Value["fn"].(*tengo.CompiledFunction)))
++	list := m.Value["list"].(*tengo.Array)
++	require.Equal(t, int64(6),
++		goCallInt(t, list.Value[0].(*tengo.CompiledFunction)))
++
++	// closures returned from a Go-side call are callable and stateful
++	mkCounter := goCallFunc(t, c, "counter")
++	ret, err := mkCounter.Call()
++	require.NoError(t, err)
++	closure, ok := ret.(*tengo.CompiledFunction)
++	require.True(t, ok, "not a compiled function: %T", ret)
++	for _, expected := range []int64{1, 2, 3} {
++		require.Equal(t, expected, goCallInt(t, closure))
++	}
++}
++
++func TestGoSideCall_Callback(t *testing.T) {
++	apply := func(args ...tengo.Object) (tengo.Object, error) {
++		fn, ok := args[0].(*tengo.CompiledFunction)
++		if !ok {
++			return nil, fmt.Errorf("not a compiled function: %T", args[0])
++		}
++		if !fn.CanCall() {
++			return nil, fmt.Errorf("not callable")
++		}
++		return fn.Call(args[1:]...)
++	}
++	c := goCallRun(t, `
++res1 := apply(func(x) { return x * 3 }, 14)
++base := 7
++res2 := apply(func(x) { return x + base }, 1)
++out := []
++for _, f in [func() { return 1 }, func() { return 2 }] {
++	out = append(out, apply(f))
++}
++`, map[string]interface{}{"apply": apply}, nil)
++
++	require.Equal(t, 42, c.Get("res1").Int())
++	require.Equal(t, 8, c.Get("res2").Int())
++	out := c.Get("out").Array()
++	require.Equal(t, 2, len(out))
++	require.Equal(t, int64(1), out[0])
++	require.Equal(t, int64(2), out[1])
++}
++
++func TestGoSideCall_CloneIsolation(t *testing.T) {
++	src := `
++count := 0
++mk := func() {
++	n := 0
++	return func() { n++; count++; return n * 1000 + count }
++}
++f := mk()
++fns := [func() { count += 100; return count }]
++`
++	c := goCallRun(t, src, nil, nil)
++	clone := c.Clone()
++
++	// the clone starts with a clean state
++	require.Equal(t, int64(1001),
++		goCallInt(t, goCallFunc(t, clone, "f")))
++	require.Equal(t, 1, clone.Get("count").Int())
++	require.Equal(t, 0, c.Get("count").Int())
++
++	// mutating through the clone does not affect the source
++	nf := clone.Get("fns").Object().(*tengo.Array).
++		Value[0].(*tengo.CompiledFunction)
++	require.Equal(t, int64(101), goCallInt(t, nf))
++	require.Equal(t, 101, clone.Get("count").Int())
++	require.Equal(t, 0, c.Get("count").Int())
++
++	// the source keeps its own state
++	require.Equal(t, int64(1001), goCallInt(t, goCallFunc(t, c, "f")))
++	require.Equal(t, 1, c.Get("count").Int())
++	require.Equal(t, 101, clone.Get("count").Int())
++}
++
++func TestGoSideCall_SetIsolation(t *testing.T) {
++	src := `
++count := 0
++mk := func() {
++	n := 0
++	return func() { n++; count++; return n * 1000 + count }
++}
++f := mk()
++fns := {fn: func() { count += 100; return count }}
++`
++	c1 := goCallRun(t, src, nil, nil)
++	c2 := goCallRun(t, src, nil, nil)
++
++	// mutate the captured local variable before the transfer
++	require.Equal(t, int64(1001), goCallInt(t, goCallFunc(t, c1, "f")))
++
++	// transfer the closure (with its captures) and a map of callables
++	require.NoError(t, c2.Set("f", c1.Get("f").Object()))
++	require.NoError(t, c2.Set("fns", c1.Get("fns").Object()))
++
++	// the destination sees the captures as they were at transfer time, while
++	// globals are resolved against itself
++	require.Equal(t, int64(2001), goCallInt(t, goCallFunc(t, c2, "f")))
++	require.Equal(t, 1, c2.Get("count").Int())
++	require.Equal(t, 1, c1.Get("count").Int())
++
++	nf2 := c2.Get("fns").Object().(*tengo.Map).
++		Value["fn"].(*tengo.CompiledFunction)
++	require.Equal(t, int64(101), goCallInt(t, nf2))
++	require.Equal(t, 101, c2.Get("count").Int())
++	require.Equal(t, 1, c1.Get("count").Int())
++
++	// the source is not affected by the destination
++	require.Equal(t, int64(2002), goCallInt(t, goCallFunc(t, c1, "f")))
++	require.Equal(t, 2, c1.Get("count").Int())
++	require.Equal(t, 101, c2.Get("count").Int())
++}
++
++func TestGoSideCall_Concurrent(t *testing.T) {
++	c := goCallRun(t, `
++fib := func(x) { if x < 20 { return x }; return fib(x-1) + fib(x-2) }
++`, nil, nil)
++	fn := goCallFunc(t, c, "fib")
++
++	var wg sync.WaitGroup
++	for i := 0; i < 20; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			require.Equal(t, int64(19), goCallInt(t, fn, 19))
++		}()
++	}
++	wg.Wait()
++}
+diff --git a/objects.go b/objects.go
+index ef9185f..cbcdd9b 100644
+--- a/objects.go
++++ b/objects.go
+@@ -576,6 +576,10 @@ type CompiledFunction struct {
+ 	VarArgs       bool
+ 	SourceMap     map[int]parser.Pos
+ 	Free          []*ObjectPtr
++
++	// env is the runtime context of the script this function was created in.
++	// It is used to call the function from Go code. See CompiledFunction.Call.
++	env *fnEnv
+ }
+ 
+ // TypeName returns the name of the type.
+@@ -600,8 +604,49 @@ func (o *CompiledFunction) Copy() Object {
+ 		NumLocals:     o.NumLocals,
+ 		NumParameters: o.NumParameters,
+ 		VarArgs:       o.VarArgs,
++		SourceMap:     o.SourceMap,
+ 		Free:          append([]*ObjectPtr{}, o.Free...), // DO NOT Copy() of elements; these are variable pointers
++		env:           o.env,
++	}
++}
++
++// bindEnv returns a copy of the compiled function bound to the given runtime
++// environment (env). The free variables (closure captures) of the returned
++// function are copied by value, so, the returned function does not share any
++// state with o.
++func (o *CompiledFunction) bindEnv(env *fnEnv) *CompiledFunction {
++	c := *o
++	c.env = env
++	if len(o.Free) > 0 {
++		c.Free = make([]*ObjectPtr, len(o.Free))
++		for i, free := range o.Free {
++			c.Free[i] = &ObjectPtr{}
++			if free == nil || free.Value == nil {
++				value := UndefinedValue
++				c.Free[i].Value = &value
++				continue
++			}
++			value := *free.Value
++			c.Free[i].Value = &value
++		}
++	}
++	return &c
++}
++
++// Call calls the compiled function with the given arguments and returns its
++// return value. The function is executed with the same runtime (constants,
++// global variables and closure captures) as an in-script call, and, the
++// returned values (including nested closures) are callable from Go code as
++// well. It returns an error if the function was called with a wrong number of
++// arguments, or if a run-time error occurred during the execution.
++func (o *CompiledFunction) Call(args ...Object) (Object, error) {
++	env := o.env
++	if env == nil {
++		// the function is not bound to any script runtime; run it in a
++		// standalone runtime.
++		env = newFnEnv(nil, nil, -1)
+ 	}
++	return callCompiledFunction(o, env, args)
+ }
+ 
+ // Equals returns true if the value of the type is equal to the value of
+diff --git a/script.go b/script.go
+index d2023c4..cea7c5c 100644
+--- a/script.go
++++ b/script.go
+@@ -133,12 +133,22 @@ func (s *Script) Compile() (*Compiled, error) {
+ 			return nil, fmt.Errorf("exceeding constant objects limit: %d", cnt)
+ 		}
+ 	}
+-	return &Compiled{
++	compiled := &Compiled{
+ 		globalIndexes: globalIndexes,
+ 		bytecode:      bytecode,
+ 		globals:       globals,
+ 		maxAllocs:     s.maxAllocs,
+-	}, nil
++	}
++	compiled.env = newFnEnv(bytecode, globals, s.maxAllocs)
++
++	// bind all the (user-defined) global values that are callable to this
++	// compiled instance
++	for idx, g := range globals {
++		if g != nil {
++			globals[idx] = bindValue(g, compiled.env, false)
++		}
++	}
++	return compiled, nil
+ }
+ 
+ // Run compiles and runs the scripts. Use returned compiled object to access
+@@ -199,6 +209,7 @@ type Compiled struct {
+ 	bytecode      *Bytecode
+ 	globals       []Object
+ 	maxAllocs     int64
++	env           *fnEnv // runtime context for Go-side function calls
+ 	lock          sync.RWMutex
+ }
+ 
+@@ -207,16 +218,26 @@ func (c *Compiled) Run() error {
+ 	c.lock.Lock()
+ 	defer c.lock.Unlock()
+ 
+-	v := NewVM(c.bytecode, c.globals, c.maxAllocs)
++	v := c.newVM()
+ 	return v.Run()
+ }
+ 
++// newVM creates a new VM instance that runs with the global variables of
++// this compiled instance.
++func (c *Compiled) newVM() *VM {
++	v := NewVM(c.bytecode, c.globals, c.maxAllocs)
++	if c.env != nil {
++		v.env = c.env
++	}
++	return v
++}
++
+ // RunContext is like Run but includes a context.
+ func (c *Compiled) RunContext(ctx context.Context) (err error) {
+ 	c.lock.Lock()
+ 	defer c.lock.Unlock()
+ 
+-	v := NewVM(c.bytecode, c.globals, c.maxAllocs)
++	v := c.newVM()
+ 	ch := make(chan error, 1)
+ 	go func() {
+ 		defer func() {
+@@ -265,10 +286,12 @@ func (c *Compiled) Clone() *Compiled {
+ 		globals:       make([]Object, len(c.globals)),
+ 		maxAllocs:     c.maxAllocs,
+ 	}
++	clone.env = newFnEnv(c.bytecode, clone.globals, c.maxAllocs)
++
+ 	// copy global objects
+ 	for idx, g := range c.globals {
+ 		if g != nil {
+-			clone.globals[idx] = g.Copy()
++			clone.globals[idx] = bindValue(g, clone.env, true)
+ 		}
+ 	}
+ 	return clone
+@@ -342,6 +365,6 @@ func (c *Compiled) Set(name string, value interface{}) error {
+ 	if !ok {
+ 		return fmt.Errorf("'%s' is not defined", name)
+ 	}
+-	c.globals[idx] = obj
++	c.globals[idx] = bindValue(obj, c.env, false)
+ 	return nil
+ }
+diff --git a/vm.go b/vm.go
+index 74b7742..d93e7fd 100644
+--- a/vm.go
++++ b/vm.go
+@@ -32,6 +32,7 @@ type VM struct {
+ 	maxAllocs   int64
+ 	allocs      int64
+ 	err         error
++	env         *fnEnv
+ }
+ 
+ // NewVM creates a VM.
+@@ -51,6 +52,12 @@ func NewVM(
+ 		framesIndex: 1,
+ 		ip:          -1,
+ 		maxAllocs:   maxAllocs,
++		env: &fnEnv{
++			constants: bytecode.Constants,
++			globals:   globals,
++			fileSet:   bytecode.FileSet,
++			maxAllocs: maxAllocs,
++		},
+ 	}
+ 	v.frames[0].fn = bytecode.MainFunction
+ 	v.frames[0].ip = -1
+@@ -78,22 +85,29 @@ func (v *VM) Run() (err error) {
+ 	atomic.StoreInt64(&v.aborting, 0)
+ 	err = v.err
+ 	if err != nil {
+-		filePos := v.fileSet.Position(
+-			v.curFrame.fn.SourcePos(v.ip - 1))
+-		err = fmt.Errorf("Runtime Error: %w\n\tat %s",
+-			err, filePos)
+-		for v.framesIndex > 1 {
+-			v.framesIndex--
+-			v.curFrame = &v.frames[v.framesIndex-1]
+-			filePos = v.fileSet.Position(
+-				v.curFrame.fn.SourcePos(v.curFrame.ip - 1))
+-			err = fmt.Errorf("%w\n\tat %s", err, filePos)
+-		}
+-		return err
++		return v.runError()
+ 	}
+ 	return nil
+ }
+ 
++// runError returns the current run-time error (v.err) formatted with the
++// source positions of all the active call frames.
++func (v *VM) runError() error {
++	err := v.err
++	filePos := v.fileSet.Position(
++		v.curFrame.fn.SourcePos(v.ip - 1))
++	err = fmt.Errorf("Runtime Error: %w\n\tat %s",
++		err, filePos)
++	for v.framesIndex > 1 {
++		v.framesIndex--
++		v.curFrame = &v.frames[v.framesIndex-1]
++		filePos = v.fileSet.Position(
++			v.curFrame.fn.SourcePos(v.curFrame.ip - 1))
++		err = fmt.Errorf("%w\n\tat %s", err, filePos)
++	}
++	return err
++}
++
+ func (v *VM) run() {
+ 	for atomic.LoadInt64(&v.aborting) == 0 {
+ 		v.ip++
+@@ -103,7 +117,13 @@ func (v *VM) run() {
+ 			v.ip += 2
+ 			cidx := int(v.curInsts[v.ip]) | int(v.curInsts[v.ip-1])<<8
+ 
+-			v.stack[v.sp] = v.constants[cidx]
++			val := v.constants[cidx]
++			if fn, ok := val.(*CompiledFunction); ok {
++				// bind the function to this runtime so that it can
++				// also be called from Go code
++				val = fn.bindEnv(v.env)
++			}
++			v.stack[v.sp] = val
+ 			v.sp++
+ 		case parser.OpNull:
+ 			v.stack[v.sp] = UndefinedValue
+@@ -619,6 +639,10 @@ func (v *VM) run() {
+ 					v.err = ErrStackOverflow
+ 					return
+ 				}
++				if v.sp-numArgs+callee.NumLocals >= StackSize {
++					v.err = ErrStackOverflow
++					return
++				}
+ 
+ 				// update call frame
+ 				v.curFrame.ip = v.ip // store current ip before call
+@@ -772,6 +796,7 @@ func (v *VM) run() {
+ 				VarArgs:       fn.VarArgs,
+ 				SourceMap:     fn.SourceMap,
+ 				Free:          free,
++				env:           v.env,
+ 			}
+ 			v.allocs--
+ 			if v.allocs == 0 {

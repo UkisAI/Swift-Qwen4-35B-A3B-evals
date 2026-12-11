@@ -1,0 +1,1780 @@
+diff --git a/core/engine/src/builtins/promise/mod.rs b/core/engine/src/builtins/promise/mod.rs
+index e8d09fc3..8e28a98f 100644
+--- a/core/engine/src/builtins/promise/mod.rs
++++ b/core/engine/src/builtins/promise/mod.rs
+@@ -2243,9 +2243,7 @@ impl Promise {
+                     new_promise_reaction_job(fulfill_reaction, value.clone(), context);
+ 
+                 //   c. Perform HostEnqueuePromiseJob(fulfillJob.[[Job]], fulfillJob.[[Realm]]).
+-                context
+-                    .job_executor()
+-                    .enqueue_job(fulfill_job.into(), context);
++                context.enqueue_job(fulfill_job.into());
+             }
+ 
+             // 11. Else,
+@@ -2265,9 +2263,7 @@ impl Promise {
+                 let reject_job = new_promise_reaction_job(reject_reaction, reason.clone(), context);
+ 
+                 //   e. Perform HostEnqueuePromiseJob(rejectJob.[[Job]], rejectJob.[[Realm]]).
+-                context
+-                    .job_executor()
+-                    .enqueue_job(reject_job.into(), context);
++                context.enqueue_job(reject_job.into());
+             }
+         }
+ 
+@@ -2340,7 +2336,7 @@ impl Promise {
+                 let job = new_promise_reaction_job(reaction, argument.clone(), context);
+ 
+                 // b. Perform HostEnqueuePromiseJob(job.[[Job]], job.[[Realm]]).
+-                context.job_executor().enqueue_job(job.into(), context);
++                context.enqueue_job(job.into());
+             }
+             // 2. Return unused.
+         }
+@@ -2529,7 +2525,7 @@ impl Promise {
+                     );
+ 
+                     // 15. Perform HostEnqueuePromiseJob(job.[[Job]], job.[[Realm]]).
+-                    context.job_executor().enqueue_job(job.into(), context);
++                    context.enqueue_job(job.into());
+ 
+                     // 16. Return undefined.
+                     Ok(JsValue::undefined())
+diff --git a/core/engine/src/context/mod.rs b/core/engine/src/context/mod.rs
+index b9791334..555dfd5b 100644
+--- a/core/engine/src/context/mod.rs
++++ b/core/engine/src/context/mod.rs
+@@ -21,6 +21,7 @@ use crate::vm::{CodeBlock, RuntimeLimits, create_function_object_fast};
+ use crate::{
+     HostDefined, JsNativeError, JsResult, JsString, JsValue, NativeObject, Source, builtins,
+     class::{Class, ClassBuilder},
++    error::JsError,
+     job::{JobExecutor, SimpleJobExecutor},
+     js_string,
+     module::{IdleModuleLoader, ModuleLoader, SimpleModuleLoader},
+@@ -37,6 +38,7 @@ use self::intrinsics::StandardConstructor;
+ 
+ pub mod time;
+ use crate::context::time::StdClock;
++pub use crate::evaluation::EvaluationHandle;
+ pub use time::Clock;
+ 
+ mod hooks;
+@@ -130,6 +132,18 @@ pub struct Context {
+     parser_identifier: u32,
+ 
+     data: HostDefined,
++
++    /// Stack of the evaluation handles that are currently active, meaning the evaluations
++    /// that are currently being executed by this context.
++    ///
++    /// Evaluations running under a handle must stop as soon as the handle is cancelled, and
++    /// jobs enqueued while an evaluation is active are associated with its handle.
++    evaluation_handles: Vec<EvaluationHandle>,
++
++    /// The evaluation handle of the job that is currently being run by a job executor, if any.
++    ///
++    /// This is used to associate jobs spawned by an associated job with the same handle.
++    running_job_handle: Option<EvaluationHandle>,
+ }
+ 
+ impl std::fmt::Debug for Context {
+@@ -205,6 +219,56 @@ impl Context {
+         Script::parse(src, None, self)?.evaluate(self)
+     }
+ 
++    /// Creates a new [`EvaluationHandle`] that can be used to cancel evaluations performed
++    /// under it.
++    ///
++    /// # Examples
++    ///
++    /// ```
++    /// # use boa_engine::{Context, Source};
++    /// let mut context = Context::default();
++    /// let handle = context.new_evaluation_handle();
++    ///
++    /// let value = context
++    ///     .eval_with_evaluation(Source::from_bytes("1 + 1"), &handle)
++    ///     .unwrap();
++    /// assert_eq!(value.as_number(), Some(2.0));
++    /// ```
++    #[must_use]
++    pub fn new_evaluation_handle(&self) -> EvaluationHandle {
++        EvaluationHandle::new()
++    }
++
++    /// Creates a new [`EvaluationHandle`] that is a child of `parent`.
++    ///
++    /// Cancelling `parent` also cancels the returned handle, but cancelling the returned
++    /// handle never cancels `parent`.
++    #[must_use]
++    pub fn new_child_evaluation_handle(&self, parent: &EvaluationHandle) -> EvaluationHandle {
++        parent.child()
++    }
++
++    /// Evaluates the given source under the cancellation control of `handle`.
++    ///
++    /// This is [`Context::eval`] with the ability of cancelling the evaluation from within
++    /// the running ECMAScript code (or from another thread/host task), and of associating all
++    /// the jobs enqueued during the evaluation with `handle`.
++    ///
++    /// If `handle` is already cancelled, this fails before running any ECMAScript code.
++    pub fn eval_with_evaluation<R: ReadChar>(
++        &mut self,
++        src: Source<'_, R>,
++        handle: &EvaluationHandle,
++    ) -> JsResult<JsValue> {
++        if let Some(error) = handle.cancellation_error(self) {
++            return Err(error);
++        }
++
++        let script = Script::parse(src, None, self)?;
++
++        script.evaluate_with_evaluation(handle, self)
++    }
++
+     /// Applies optimizations to the [`StatementList`] inplace.
+     pub fn optimize_statement_list(
+         &mut self,
+@@ -488,9 +552,37 @@ impl Context {
+     }
+ 
+     /// Enqueues a [`Job`] on the [`JobExecutor`].
++    ///
++    /// If this is called while an evaluation is running under an [`EvaluationHandle`], the job
++    /// is associated with that handle, meaning that it'll be skipped if the handle gets
++    /// cancelled before the job starts.
+     #[inline]
+     pub fn enqueue_job(&mut self, job: Job) {
++        let job = match self.active_evaluation_handle() {
++            Some(handle) => job.with_evaluation_handle(handle),
++            None => job,
++        };
++        self.job_executor().enqueue_job(job, self);
++    }
++
++    /// Enqueues a [`Job`] on the [`JobExecutor`], associating it with `handle`.
++    ///
++    /// The job is skipped by the job executor if `handle` gets cancelled before the job starts.
++    /// If `handle` is already cancelled, this fails immediately without enqueueing the job.
++    pub fn enqueue_job_with_evaluation(
++        &mut self,
++        mut job: Job,
++        handle: &EvaluationHandle,
++    ) -> JsResult<()> {
++        if let Some(error) = handle.cancellation_error(self) {
++            return Err(error);
++        }
++
++        job.set_evaluation_handle(handle.clone());
++
+         self.job_executor().enqueue_job(job, self);
++
++        Ok(())
+     }
+ 
+     /// Runs all the jobs with the provided job executor.
+@@ -499,6 +591,19 @@ impl Context {
+         self.job_executor().run_jobs(self)
+     }
+ 
++    /// Runs all the jobs with the provided job executor, failing immediately if `handle` is
++    /// already cancelled.
++    ///
++    /// Jobs associated with `handle` (or with any of its ancestors) are skipped if the handle
++    /// gets cancelled before they start.
++    pub fn run_jobs_with_evaluation(&mut self, handle: &EvaluationHandle) -> JsResult<()> {
++        if let Some(error) = handle.cancellation_error(self) {
++            return Err(error);
++        }
++
++        self.job_executor().run_jobs(self)
++    }
++
+     /// Abstract operation [`ClearKeptObjects`][clear].
+     ///
+     /// Clears all objects maintained alive by calls to the [`AddToKeptObjects`][add] abstract
+@@ -631,6 +736,60 @@ impl Context {
+ // ==== Private API ====
+ 
+ impl Context {
++    /// Gets the innermost evaluation handle that is currently running, or the handle of the job
++    /// that is currently being run by a job executor, if any.
++    pub(crate) fn active_evaluation_handle(&self) -> Option<EvaluationHandle> {
++        self.evaluation_handles
++            .last()
++            .or(self.running_job_handle.as_ref())
++            .cloned()
++    }
++
++    /// Runs `f` with `handle` set as the active evaluation of this context, restoring the
++    /// previous active evaluation after `f` returns.
++    ///
++    /// While an evaluation is active, its handle is used to cancel the evaluation and to
++    /// associate all the enqueued jobs with it.
++    pub(crate) fn with_evaluation_scope<R>(
++        &mut self,
++        handle: &EvaluationHandle,
++        f: impl FnOnce(&mut Context) -> R,
++    ) -> R {
++        self.evaluation_handles.push(handle.clone());
++
++        let result = f(self);
++
++        self.evaluation_handles.pop();
++
++        result
++    }
++
++    /// Sets the evaluation handle of the job that is currently being run, if any, returning the
++    /// previous one.
++    pub(crate) fn set_running_job_handle(
++        &mut self,
++        handle: Option<EvaluationHandle>,
++    ) -> Option<EvaluationHandle> {
++        std::mem::replace(&mut self.running_job_handle, handle)
++    }
++
++    /// Checks if any of the active evaluations was cancelled, returning the error that must
++    /// abort the evaluation if so.
++    #[inline]
++    pub(crate) fn check_evaluation_cancellation(&mut self) -> Option<JsError> {
++        if self.evaluation_handles.is_empty() {
++            return None;
++        }
++
++        let index = (0..self.evaluation_handles.len())
++            .rev()
++            .find(|index| self.evaluation_handles[*index].is_cancelled())?;
++
++        let handle = self.evaluation_handles[index].clone();
++
++        handle.cancellation_error(self)
++    }
++
+     /// Gets the current job executor.
+     pub(crate) fn job_executor(&self) -> Rc<dyn JobExecutor> {
+         self.job_executor.clone()
+@@ -1254,6 +1413,8 @@ impl ContextBuilder {
+             parser_identifier: 0,
+             can_block: self.can_block,
+             data: HostDefined::default(),
++            evaluation_handles: Vec::new(),
++            running_job_handle: None,
+         };
+ 
+         builtins::set_default_global_bindings(&mut context)?;
+diff --git a/core/engine/src/evaluation.rs b/core/engine/src/evaluation.rs
+new file mode 100644
+index 00000000..5d417ad5
+--- /dev/null
++++ b/core/engine/src/evaluation.rs
+@@ -0,0 +1,254 @@
++//! Evaluation cancellation for nested evaluations, module phases and queued jobs.
++//!
++//! The main type of this module is [`EvaluationHandle`], a cheap-to-clone handle that
++//! tracks whether an evaluation was cancelled. Handles can be nested, meaning that
++//! cancelling a parent handle also cancels every handle that was created from it.
++//!
++//! # Examples
++//!
++//! ```
++//! # use boa_engine::{Context, Source};
++//! let mut context = Context::default();
++//!
++//! let handle = context.new_evaluation_handle();
++//!
++//! // Cancelling the handle returns `true` the first time it is cancelled...
++//! assert!(handle.cancel());
++//! // ...and `false` for any subsequent cancellation, since cancellation is first-wins.
++//! assert!(!handle.cancel());
++//!
++//! // Evaluating with a cancelled handle fails without running any ECMAScript code.
++//! assert!(
++//!     context
++//!         .eval_with_evaluation(Source::from_bytes("globalThis.ran = true"), &handle)
++//!         .is_err()
++//! );
++//!
++//! let reason = handle.cancellation_reason(&mut context).expect("handle is cancelled");
++//! assert!(reason.display().to_string().contains("AbortError"));
++//! ```
++
++use std::{
++    cell::{Cell, RefCell},
++    fmt,
++    rc::Rc,
++};
++
++use boa_gc::{Finalize, Trace, custom_trace};
++
++use crate::{Context, JsError, JsNativeError, JsValue, js_string};
++
++/// The default cancellation reason name used when a handle is cancelled without
++/// a custom reason. This mirrors the `DOMException` name used for aborts in hosts.
++pub(crate) const DEFAULT_CANCELLATION_NAME: &str = "AbortError";
++
++/// The default cancellation reason message used when a handle is cancelled without
++/// a custom reason.
++pub(crate) const DEFAULT_CANCELLATION_MESSAGE: &str = "the evaluation was aborted (AbortError)";
++
++/// Creates the default cancellation reason: an `Error` object that behaves like a
++/// `DOMException` named `AbortError`.
++pub(crate) fn default_cancellation_reason(context: &mut Context) -> JsValue {
++    let error = JsNativeError::error().with_message(DEFAULT_CANCELLATION_MESSAGE);
++    let object = error.into_opaque(context);
++
++    // Aborts are usually reported with the `AbortError` name, so mirror that here.
++    // Setting the name is best-effort; the message already contains `AbortError`.
++    object
++        .set(
++            js_string!(DEFAULT_CANCELLATION_NAME),
++            js_string!(DEFAULT_CANCELLATION_NAME),
++            false,
++            context,
++        )
++        .ok();
++
++    object.into()
++}
++
++/// Internal state shared between all clones of an [`EvaluationHandle`].
++#[derive(Default)]
++struct HandleState {
++    /// Whether this exact handle was cancelled directly.
++    self_cancelled: Cell<bool>,
++    /// The reason of the first effective cancellation of this handle, lazily created
++    /// when the handle is cancelled without a custom reason.
++    reason: RefCell<Option<JsValue>>,
++    /// The handle this handle was created from, if any.
++    parent: Option<EvaluationHandle>,
++}
++
++impl fmt::Debug for HandleState {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("HandleState")
++            .field("self_cancelled", &self.self_cancelled.get())
++            .field("reason", &self.reason.borrow())
++            .field("parent", &self.parent)
++            .finish()
++    }
++}
++
++/// A handle that can be used to cancel an evaluation.
++///
++/// Handles are created either from a [`Context`] with [`Context::new_evaluation_handle`] or
++/// from an existing handle with [`EvaluationHandle::child`], which creates a nested handle
++/// that is also cancelled when its parent is cancelled.
++///
++/// Clones of a handle share the very same cancellation state, meaning that cancelling one
++/// clone cancels all the other clones (and all the handles created from them).
++///
++/// # Examples
++///
++/// ```
++/// # use boa_engine::Context;
++/// let mut context = Context::default();
++/// let parent = context.new_evaluation_handle();
++/// let child = parent.child();
++///
++/// assert!(parent.cancel());
++/// // Cancelling the parent cascades to all its descendants.
++/// assert!(child.is_cancelled());
++/// ```
++#[derive(Clone, Default)]
++pub struct EvaluationHandle(Rc<HandleState>);
++
++impl fmt::Debug for EvaluationHandle {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("EvaluationHandle")
++            .field("cancelled", &self.is_cancelled())
++            .finish_non_exhaustive()
++    }
++}
++
++impl Finalize for EvaluationHandle {}
++
++// SAFETY: The only traceable values inside an `EvaluationHandle` are its cancellation reason
++// and its parent handle. Both are borrowed immutably while marking, which is safe because the
++// tracer cannot mutate (or drop) the contents of the handle.
++unsafe impl Trace for EvaluationHandle {
++    custom_trace!(this, mark, {
++        if let Some(reason) = this.0.reason.borrow().as_ref() {
++            mark(reason);
++        }
++        if let Some(parent) = this.0.parent.as_ref() {
++            mark(parent);
++        }
++    });
++}
++
++impl EvaluationHandle {
++    /// Creates a new root handle, not attached to any parent handle.
++    #[must_use]
++    pub fn new() -> Self {
++        Self::default()
++    }
++
++    /// Creates a new handle that is a child of this handle.
++    ///
++    /// Cancelling this handle also cancels every handle created from it, but cancelling a
++    /// child never cancels its parent.
++    #[must_use]
++    pub fn child(&self) -> Self {
++        Self(Rc::new(HandleState {
++            parent: Some(self.clone()),
++            ..Default::default()
++        }))
++    }
++
++    /// Returns `true` if this handle, or any of its ancestors, was cancelled.
++    #[must_use]
++    pub fn is_cancelled(&self) -> bool {
++        let mut current = self;
++        loop {
++            if current.0.self_cancelled.get() {
++                return true;
++            }
++            match current.0.parent.as_ref() {
++                Some(parent) => current = parent,
++                None => return false,
++            }
++        }
++    }
++
++    /// Cancels this handle without a custom reason.
++    ///
++    /// Returns `true` if this call performed the first effective cancellation, which means
++    /// that neither this handle nor any of its ancestors was already cancelled.
++    #[allow(clippy::must_use_candidate)]
++    pub fn cancel(&self) -> bool {
++        self.cancel_inner(None)
++    }
++
++    /// Cancels this handle with a custom cancellation reason.
++    ///
++    /// Returns `true` if this call performed the first effective cancellation, which means
++    /// that neither this handle nor any of its ancestors was already cancelled.
++    ///
++    /// # Examples
++    ///
++    /// ```
++    /// # use boa_engine::{Context, JsValue};
++    /// let mut context = Context::default();
++    /// let handle = context.new_evaluation_handle();
++    ///
++    /// let reason: JsValue = JsValue::from(42);
++    /// assert!(handle.cancel_with_reason(reason.clone()));
++    ///
++    /// assert_eq!(
++    ///     handle.cancellation_reason(&mut context),
++    ///     Some(reason)
++    /// );
++    /// ```
++    pub fn cancel_with_reason<V: Into<JsValue>>(&self, reason: V) -> bool {
++        self.cancel_inner(Some(reason.into()))
++    }
++
++    /// Returns the cancellation reason of this handle, or `None` if it wasn't cancelled.
++    ///
++    /// If this handle was cancelled through one of its ancestors, the reason of the
++    /// ancestor that performed the first effective cancellation is returned.
++    pub fn cancellation_reason(&self, context: &mut Context) -> Option<JsValue> {
++        if !self.is_cancelled() {
++            return None;
++        }
++
++        if let Some(reason) = self.0.reason.borrow().clone() {
++            return Some(reason);
++        }
++
++        if self.0.self_cancelled.get() {
++            let reason = default_cancellation_reason(context);
++            *self.0.reason.borrow_mut() = Some(reason.clone());
++            return Some(reason);
++        }
++
++        // This handle was cancelled by an ancestor, so the reason lives there.
++        self.0
++            .parent
++            .as_ref()
++            .and_then(|parent| parent.cancellation_reason(context))
++    }
++
++    /// Returns the cancellation reason of this handle as an error, or a default
++    /// `AbortError` if the handle is cancelled without a custom reason.
++    ///
++    /// This is a no-op returning `None` if the handle isn't cancelled.
++    pub(crate) fn cancellation_error(&self, context: &mut Context) -> Option<JsError> {
++        self.cancellation_reason(context).map(JsError::from_opaque)
++    }
++
++    fn cancel_inner(&self, reason: Option<JsValue>) -> bool {
++        // Cancellation is first-wins: a cancelled handle (or any of its ancestors) cannot
++        // be cancelled again.
++        if self.is_cancelled() {
++            return false;
++        }
++
++        if let Some(reason) = reason {
++            *self.0.reason.borrow_mut() = Some(reason);
++        }
++        self.0.self_cancelled.set(true);
++
++        true
++    }
++}
+diff --git a/core/engine/src/job.rs b/core/engine/src/job.rs
+index 297a1e9b..d614c7cc 100644
+--- a/core/engine/src/job.rs
++++ b/core/engine/src/job.rs
+@@ -34,6 +34,7 @@ use crate::context::time::{JsDuration, JsInstant};
+ use crate::sys::time;
+ use crate::{
+     Context, JsResult, JsValue,
++    evaluation::EvaluationHandle,
+     object::{JsFunction, NativeObject},
+     realm::Realm,
+ };
+@@ -62,6 +63,7 @@ pub struct NativeJob {
+     #[allow(clippy::type_complexity)]
+     f: Box<dyn FnOnce(&mut Context) -> JsResult<JsValue>>,
+     realm: Option<Realm>,
++    evaluation: Option<EvaluationHandle>,
+ }
+ 
+ impl Debug for NativeJob {
+@@ -79,6 +81,7 @@ impl NativeJob {
+         Self {
+             f: Box::new(f),
+             realm: None,
++            evaluation: None,
+         }
+     }
+ 
+@@ -90,6 +93,7 @@ impl NativeJob {
+         Self {
+             f: Box::new(f),
+             realm: Some(realm),
++            evaluation: None,
+         }
+     }
+ 
+@@ -99,6 +103,26 @@ impl NativeJob {
+         self.realm.as_ref()
+     }
+ 
++    /// Sets the evaluation handle associated with this job.
++    pub(crate) fn set_evaluation_handle(&mut self, handle: EvaluationHandle) {
++        self.evaluation = Some(handle);
++    }
++
++    /// Gets the evaluation handle associated with this job, if any.
++    #[must_use]
++    pub const fn evaluation_handle(&self) -> Option<&EvaluationHandle> {
++        self.evaluation.as_ref()
++    }
++
++    /// Returns `true` if the evaluation associated with this job was cancelled, meaning that
++    /// the job can be skipped.
++    #[must_use]
++    pub fn is_cancelled_by_evaluation(&self) -> bool {
++        self.evaluation
++            .as_ref()
++            .is_some_and(EvaluationHandle::is_cancelled)
++    }
++
+     /// Calls the native job with the specified [`Context`].
+     ///
+     /// # Note
+@@ -106,6 +130,23 @@ impl NativeJob {
+     /// If the native job has an execution realm defined, this sets the running execution
+     /// context to the realm's before calling the inner closure, and resets it after execution.
+     pub fn call(self, context: &mut Context) -> JsResult<JsValue> {
++        // Jobs of cancelled evaluations are skipped, since their evaluation was aborted.
++        if self.is_cancelled_by_evaluation() {
++            return Ok(JsValue::undefined());
++        }
++
++        // Jobs spawned by this job are associated with the same evaluation handle, so they can
++        // also be cancelled together with this job.
++        let previous = context.set_running_job_handle(self.evaluation.clone());
++
++        let result = self.run(context);
++
++        context.set_running_job_handle(previous);
++
++        result
++    }
++
++    fn run(self, context: &mut Context) -> JsResult<JsValue> {
+         // If realm is not null, each time job is invoked the implementation must perform
+         // implementation-defined steps such that execution is prepared to evaluate ECMAScript
+         // code at the time of job's invocation.
+@@ -296,6 +337,7 @@ pub type BoxedFuture<'a> = Pin<Box<dyn Future<Output = JsResult<JsValue>> + 'a>>
+ pub struct NativeAsyncJob {
+     f: Box<dyn for<'a> FnOnce(&'a RefCell<&mut Context>) -> BoxedFuture<'a>>,
+     realm: Option<Realm>,
++    evaluation: Option<EvaluationHandle>,
+ }
+ 
+ impl Debug for NativeAsyncJob {
+@@ -315,6 +357,7 @@ impl NativeAsyncJob {
+         Self {
+             f: Box::new(move |ctx| Box::pin(async move { f(ctx).await })),
+             realm: None,
++            evaluation: None,
+         }
+     }
+ 
+@@ -326,6 +369,7 @@ impl NativeAsyncJob {
+         Self {
+             f: Box::new(move |ctx| Box::pin(async move { f(ctx).await })),
+             realm: Some(realm),
++            evaluation: None,
+         }
+     }
+ 
+@@ -335,6 +379,26 @@ impl NativeAsyncJob {
+         self.realm.as_ref()
+     }
+ 
++    /// Sets the evaluation handle associated with this job.
++    pub(crate) fn set_evaluation_handle(&mut self, handle: EvaluationHandle) {
++        self.evaluation = Some(handle);
++    }
++
++    /// Gets the evaluation handle associated with this job, if any.
++    #[must_use]
++    pub const fn evaluation_handle(&self) -> Option<&EvaluationHandle> {
++        self.evaluation.as_ref()
++    }
++
++    /// Returns `true` if the evaluation associated with this job was cancelled, meaning that
++    /// the job can be skipped.
++    #[must_use]
++    pub fn is_cancelled_by_evaluation(&self) -> bool {
++        self.evaluation
++            .as_ref()
++            .is_some_and(EvaluationHandle::is_cancelled)
++    }
++
+     /// Calls the native async job with the specified [`Context`].
+     ///
+     /// # Note
+@@ -347,12 +411,17 @@ impl NativeAsyncJob {
+         // We can make our users assume `Unpin` because `self.f` is already boxed, so we shouldn't
+         // need pin at all.
+     ) -> impl Future<Output = JsResult<JsValue>> + Unpin + use<'a, 'b> {
++        // Jobs of cancelled evaluations are skipped, since their evaluation was aborted.
++        let skipped = self.is_cancelled_by_evaluation();
++
+         // If realm is not null, each time job is invoked the implementation must perform
+         // implementation-defined steps such that execution is prepared to evaluate ECMAScript
+         // code at the time of job's invocation.
+         let realm = self.realm;
+ 
+-        let mut future = if let Some(realm) = &realm {
++        let mut future: BoxedFuture<'_> = if skipped {
++            Box::pin(future::ready(Ok(JsValue::undefined())))
++        } else if let Some(realm) = &realm {
+             let old_realm = context.borrow_mut().enter_realm(realm.clone());
+ 
+             // Let scriptOrModule be GetActiveScriptOrModule() at the time HostEnqueuePromiseJob is
+@@ -537,6 +606,54 @@ pub enum Job {
+     GenericJob(GenericJob),
+ }
+ 
++impl Job {
++    /// Associates this job with the evaluation of `handle`, returning the modified job.
++    ///
++    /// Jobs associated with an evaluation handle are skipped if the handle is cancelled before
++    /// the job starts running.
++    pub(crate) fn with_evaluation_handle(mut self, handle: EvaluationHandle) -> Self {
++        self.set_evaluation_handle(handle);
++        self
++    }
++
++    /// Sets the evaluation handle associated with this job.
++    pub(crate) fn set_evaluation_handle(&mut self, handle: EvaluationHandle) {
++        match self {
++            Job::PromiseJob(PromiseJob(job)) | Job::GenericJob(GenericJob(job)) => {
++                job.set_evaluation_handle(handle);
++            }
++            Job::AsyncJob(job) => job.set_evaluation_handle(handle),
++            Job::TimeoutJob(job) => job.job.set_evaluation_handle(handle),
++        }
++    }
++
++    /// Gets the evaluation handle associated with this job, if any.
++    #[must_use]
++    pub const fn evaluation_handle(&self) -> Option<&EvaluationHandle> {
++        match self {
++            Job::PromiseJob(PromiseJob(job)) | Job::GenericJob(GenericJob(job)) => {
++                job.evaluation_handle()
++            }
++            Job::AsyncJob(job) => job.evaluation_handle(),
++            Job::TimeoutJob(job) => job.job.evaluation_handle(),
++        }
++    }
++
++    /// Returns `true` if the evaluation associated with this job was cancelled, meaning that
++    /// the job can be skipped.
++    #[must_use]
++    pub fn is_cancelled_by_evaluation(&self) -> bool {
++        self.evaluation_handle()
++            .is_some_and(EvaluationHandle::is_cancelled)
++    }
++}
++
++impl From<NativeJob> for Job {
++    fn from(native_job: NativeJob) -> Self {
++        Job::GenericJob(GenericJob(native_job))
++    }
++}
++
+ impl From<NativeAsyncJob> for Job {
+     fn from(native_async_job: NativeAsyncJob) -> Self {
+         Job::AsyncJob(native_async_job)
+diff --git a/core/engine/src/lib.rs b/core/engine/src/lib.rs
+index 37558607..2be1d5b4 100644
+--- a/core/engine/src/lib.rs
++++ b/core/engine/src/lib.rs
+@@ -89,6 +89,7 @@ pub mod class;
+ pub mod context;
+ pub mod environments;
+ pub mod error;
++pub mod evaluation;
+ pub mod interop;
+ pub mod job;
+ pub mod module;
+@@ -120,6 +121,7 @@ pub mod prelude {
+         bigint::JsBigInt,
+         context::Context,
+         error::{EngineError, JsError, JsNativeError, JsNativeErrorKind, RuntimeLimitError},
++        evaluation::EvaluationHandle,
+         host_defined::HostDefined,
+         interop::{IntoJsFunctionCopied, UnsafeIntoJsFunction},
+         module::{IntoJsModule, Module},
+diff --git a/core/engine/src/module/mod.rs b/core/engine/src/module/mod.rs
+index af74f3c1..eb8ff297 100644
+--- a/core/engine/src/module/mod.rs
++++ b/core/engine/src/module/mod.rs
+@@ -51,6 +51,7 @@ use crate::{
+     builtins,
+     builtins::promise::{PromiseCapability, PromiseState},
+     environments::DeclarativeEnvironment,
++    evaluation::EvaluationHandle,
+     object::{JsObject, JsPromise},
+     realm::Realm,
+ };
+@@ -565,6 +566,76 @@ impl Module {
+         }
+     }
+ 
++    /// Evaluates this module under the cancellation control of `handle`, returning a promise for
++    /// the result of the evaluation of this module and its dependencies.
++    ///
++    /// This is [`Module::evaluate`] with the ability of cancelling the evaluation from within the
++    /// running ECMAScript code (or from another host task), and of associating all the jobs
++    /// enqueued during the evaluation with `handle`.
++    ///
++    /// If `handle` is cancelled, the returned promise is rejected with the cancellation reason,
++    /// which also happens if the handle was already cancelled before calling this method.
++    ///
++    /// # Note
++    ///
++    /// This links the module before evaluating it, meaning that calling [`Module::link`] before
++    /// this method is optional.
++    ///
++    /// # Examples
++    /// ```
++    /// # use std::{path::Path, rc::Rc};
++    /// # use boa_engine::{Context, Source, Module};
++    /// # use boa_engine::builtins::promise::PromiseState;
++    /// # use boa_engine::module::{ModuleLoader, SimpleModuleLoader};
++    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
++    /// let loader = Rc::new(SimpleModuleLoader::new(Path::new("."))?);
++    /// let mut context = &mut Context::builder()
++    ///     .module_loader(loader.clone())
++    ///     .build()?;
++    ///
++    /// let handle = context.new_evaluation_handle();
++    /// let module = Module::parse(Source::from_bytes("1 + 3"), None, context)?;
++    ///
++    /// handle.cancel();
++    ///
++    /// let promise = module.evaluate_with_evaluation(&handle, context)?;
++    /// context.run_jobs()?;
++    ///
++    /// assert!(matches!(promise.state(), PromiseState::Rejected(_)));
++    /// # Ok(())
++    /// # }
++    /// ```
++    #[inline]
++    pub fn evaluate_with_evaluation(
++        &self,
++        handle: &EvaluationHandle,
++        context: &mut Context,
++    ) -> JsResult<JsPromise> {
++        if let Some(reason) = handle.cancellation_reason(context) {
++            return JsPromise::reject(JsError::from_opaque(reason), context);
++        }
++
++        // The module must be linked before evaluating it, so this is a no-op if the module was
++        // already linked by the host.
++        let result = context.with_evaluation_scope(handle, |context| {
++            self.link(context)?;
++            self.evaluate(context)
++        });
++
++        match result {
++            Ok(promise) => Ok(promise),
++            Err(err) => {
++                // The evaluation was cancelled, so the promise is rejected with the cancellation
++                // reason instead of propagating the error to the host.
++                if let Some(reason) = handle.cancellation_reason(context) {
++                    Ok(JsPromise::reject(JsError::from_opaque(reason), context)?)
++                } else {
++                    Err(err)
++                }
++            }
++        }
++    }
++
+     /// Abstract method [`Evaluate()`][spec].
+     ///
+     /// Evaluates this module, returning a promise for the result of the evaluation of this module
+@@ -615,6 +686,98 @@ impl Module {
+         }
+     }
+ 
++    /// Loads, links and evaluates this module under the cancellation control of `handle`,
++    /// returning a promise that will resolve after the module finishes its lifecycle.
++    ///
++    /// This is [`Module::load_link_evaluate`] with the ability of cancelling the evaluation from
++    /// within the running ECMAScript code (or from another host task), and of associating all the
++    /// jobs enqueued during the module lifecycle with `handle`.
++    ///
++    /// Cancellation is checked at every phase boundary of the module lifecycle, meaning that
++    /// cancelling the handle while the module is loading prevents linking and evaluation, and
++    /// thus any side effect of the module, from happening.
++    ///
++    /// # Examples
++    /// ```
++    /// # use std::{path::Path, rc::Rc};
++    /// # use boa_engine::{Context, Source, Module};
++    /// # use boa_engine::builtins::promise::PromiseState;
++    /// # use boa_engine::module::{ModuleLoader, SimpleModuleLoader};
++    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
++    /// let loader = Rc::new(SimpleModuleLoader::new(Path::new("."))?);
++    /// let mut context = &mut Context::builder()
++    ///     .module_loader(loader.clone())
++    ///     .build()?;
++    ///
++    /// let handle = context.new_evaluation_handle();
++    /// let module = Module::parse(Source::from_bytes("1 + 3"), None, context)?;
++    /// loader.insert(Path::new("main.mjs").to_path_buf(), module.clone());
++    ///
++    /// let promise = module.load_link_evaluate_with_evaluation(&handle, context);
++    ///
++    /// context.run_jobs()?;
++    ///
++    /// assert!(matches!(promise.state(), PromiseState::Fulfilled(_)));
++    /// # Ok(())
++    /// # }
++    /// ```
++    #[allow(dropping_copy_types)]
++    #[inline]
++    pub fn load_link_evaluate_with_evaluation(
++        &self,
++        handle: &EvaluationHandle,
++        context: &mut Context,
++    ) -> JsPromise {
++        // Cancellation checkpoint before loading the module graph.
++        if let Some(reason) = handle.cancellation_reason(context) {
++            return JsPromise::reject(JsError::from_opaque(reason), context)
++                .expect("`reject` cannot fail for a native `JsPromise`");
++        }
++
++        let module = self.clone();
++
++        self.load(context)
++            .then(
++                Some(
++                    NativeFunction::from_copy_closure_with_captures(
++                        move |_, _, (module, handle), context| {
++                            // Cancellation checkpoint between the load and link phases.
++                            if let Some(reason) = handle.cancellation_reason(context) {
++                                return Err(JsError::from_opaque(reason));
++                            }
++
++                            module.link(context)?;
++                            Ok(JsValue::undefined())
++                        },
++                        (module.clone(), handle.clone()),
++                    )
++                    .to_js_function(context.realm()),
++                ),
++                None,
++                context,
++            )
++            .expect("`then` cannot fail for a native `JsPromise`")
++            .then(
++                Some(
++                    NativeFunction::from_copy_closure_with_captures(
++                        move |_, _, (module, handle), context| {
++                            // Cancellation checkpoint between the link and evaluate phases.
++                            if let Some(reason) = handle.cancellation_reason(context) {
++                                return Err(JsError::from_opaque(reason));
++                            }
++
++                            Ok(module.evaluate_with_evaluation(handle, context)?.into())
++                        },
++                        (module, handle.clone()),
++                    )
++                    .to_js_function(context.realm()),
++                ),
++                None,
++                context,
++            )
++            .expect("`then` cannot fail for a native `JsPromise`")
++    }
++
+     /// Loads, links and evaluates this module, returning a promise that will resolve after the module
+     /// finishes its lifecycle.
+     ///
+diff --git a/core/engine/src/script.rs b/core/engine/src/script.rs
+index ceba9c24..0ca68196 100644
+--- a/core/engine/src/script.rs
++++ b/core/engine/src/script.rs
+@@ -19,6 +19,7 @@ use crate::{
+     Context, HostDefined, JsResult, JsString, JsValue, Module, SpannedSourceText,
+     bytecompiler::{ByteCompiler, global_declaration_instantiation_context},
+     environments::EnvironmentStack,
++    evaluation::EvaluationHandle,
+     js_string,
+     realm::Realm,
+     spanned_source_text::SourceText,
+@@ -167,6 +168,42 @@ impl Script {
+         Ok(cb)
+     }
+ 
++    /// Evaluates this script under the cancellation control of `handle`, returning its result.
++    ///
++    /// This is [`Script::evaluate`] with the ability of cancelling the evaluation from within
++    /// the running ECMAScript code (or from another host task), and of associating all the jobs
++    /// enqueued during the evaluation with `handle`.
++    ///
++    /// If `handle` is already cancelled, this fails before running any ECMAScript code.
++    ///
++    /// # Examples
++    /// ```
++    /// # use boa_engine::{Context, Source, Script};
++    /// let mut context = Context::default();
++    /// let handle = context.new_evaluation_handle();
++    ///
++    /// let script = Script::parse(Source::from_bytes("1 + 1"), None, &mut context).unwrap();
++    /// let value = script.evaluate_with_evaluation(&handle, &mut context).unwrap();
++    ///
++    /// assert_eq!(value.as_number(), Some(2.0));
++    /// ```
++    ///
++    /// Note that this won't run any scheduled promise jobs; you need to call [`Context::run_jobs`]
++    /// on the context or [`JobExecutor::run_jobs`] on the provided queue to run them.
++    ///
++    /// [`JobExecutor::run_jobs`]: crate::job::JobExecutor::run_jobs
++    pub fn evaluate_with_evaluation(
++        &self,
++        handle: &EvaluationHandle,
++        context: &mut Context,
++    ) -> JsResult<JsValue> {
++        if let Some(error) = handle.cancellation_error(context) {
++            return Err(error);
++        }
++
++        context.with_evaluation_scope(handle, |context| self.evaluate(context))
++    }
++
+     /// Evaluates this script and returns its result.
+     ///
+     /// Note that this won't run any scheduled promise jobs; you need to call [`Context::run_jobs`]
+diff --git a/core/engine/src/vm/mod.rs b/core/engine/src/vm/mod.rs
+index f01c9bb4..d6e592cd 100644
+--- a/core/engine/src/vm/mod.rs
++++ b/core/engine/src/vm/mod.rs
+@@ -703,6 +703,12 @@ impl Context {
+     where
+         F: FnOnce(&mut Context, Opcode) -> ControlFlow<CompletionRecord>,
+     {
++        // Cancellation checkpoint: if the evaluation that is running was cancelled, stop the
++        // execution before running the next instruction.
++        if let Some(error) = self.check_evaluation_cancellation() {
++            return ControlFlow::Break(self.abort_evaluation(error));
++        }
++
+         #[cfg(feature = "fuzz")]
+         {
+             use crate::error::EngineError;
+@@ -725,6 +731,42 @@ impl Context {
+         self.execute_instruction(f, opcode)
+     }
+ 
++    /// Aborts the currently running evaluation with `err`, unwinding all the frames of the
++    /// current evaluation up to the frame that exits early.
++    ///
++    /// This is used for errors that cannot be handled from within ECMAScript code, like the
++    /// errors used to abort cancelled evaluations.
++    fn abort_evaluation(&mut self, mut err: JsError) -> CompletionRecord {
++        if err.backtrace.is_none() {
++            err.backtrace = Some(
++                self.vm
++                    .shadow_stack
++                    .take(self.vm.runtime_limits.backtrace_limit(), self.vm.frame().pc),
++            );
++        }
++
++        let mut frame = None;
++        let mut env_fp = self.vm.frame().environments.len();
++        loop {
++            if self.vm.frame().exit_early() {
++                break;
++            }
++
++            env_fp = self.vm.frame().env_fp as usize;
++
++            let Some(f) = self.vm.pop_frame() else {
++                break;
++            };
++            frame = Some(f);
++        }
++        self.vm.frame_mut().environments.truncate(env_fp);
++        if let Some(frame) = frame {
++            self.vm.stack.truncate_to_frame(&frame);
++        }
++
++        CompletionRecord::Throw(err)
++    }
++
+     fn handle_error(&mut self, mut err: JsError) -> ControlFlow<CompletionRecord> {
+         // Capture the backtrace early, before any exception handler check,
+         // so that errors caught by internal handlers (e.g. async module
+diff --git a/core/engine/tests/evaluation_cancellation.rs b/core/engine/tests/evaluation_cancellation.rs
+new file mode 100644
+index 00000000..99fdaab8
+--- /dev/null
++++ b/core/engine/tests/evaluation_cancellation.rs
+@@ -0,0 +1,711 @@
++//! Tests for evaluation cancellation handles.
++
++use std::cell::{Cell, RefCell};
++use std::path::Path;
++use std::rc::Rc;
++
++use boa_engine::builtins::promise::PromiseState;
++use boa_engine::job::{NativeJob, PromiseJob};
++use boa_engine::module::{Module, SimpleModuleLoader};
++use boa_engine::property::Attribute;
++use boa_engine::{Context, EvaluationHandle, JsValue, NativeFunction, Script, Source, js_string};
++
++fn canceller(context: &mut Context, handle: &EvaluationHandle) {
++    let handle = handle.clone();
++    let function = unsafe {
++        NativeFunction::from_closure_with_captures(
++            move |_, _, handle: &EvaluationHandle, _| {
++                handle.cancel_with_reason(js_str("cancelled from ECMAScript"));
++                Ok(JsValue::undefined())
++            },
++            handle,
++        )
++    }
++    .to_js_function(context.realm());
++
++    context
++        .register_global_property(js_string!("cancelNow"), function, Attribute::all())
++        .unwrap();
++}
++
++fn js_str(value: &str) -> JsValue {
++    js_string!(value).into()
++}
++
++fn global(context: &mut Context, name: &str) -> JsValue {
++    context
++        .eval(Source::from_bytes(&format!("globalThis.{name}")))
++        .unwrap()
++}
++
++fn module_context(source: &str) -> (Context, Rc<SimpleModuleLoader>, Module) {
++    let loader = Rc::new(SimpleModuleLoader::new(Path::new(".")).unwrap());
++    let mut context = Context::builder()
++        .module_loader(loader.clone())
++        .build()
++        .unwrap();
++    let module = Module::parse(Source::from_bytes(source), None, &mut context).unwrap();
++    loader.insert(Path::new("main.mjs").to_path_buf(), module.clone());
++    (context, loader, module)
++}
++
++// 1. Parent cancellation cascades to all descendant handles.
++#[test]
++fn parent_cancellation_cascades_to_children() {
++    let context = Context::default();
++    let parent = context.new_evaluation_handle();
++    let child = context.new_child_evaluation_handle(&parent);
++    let grandchild = child.child();
++
++    assert!(!child.is_cancelled());
++    assert!(parent.cancel());
++    assert!(child.is_cancelled());
++    assert!(grandchild.is_cancelled());
++}
++
++// 2. Child cancellation does not cancel its parent.
++#[test]
++fn child_cancellation_does_not_cancel_parent() {
++    let mut context = Context::default();
++    let parent = context.new_evaluation_handle();
++    let child = parent.child();
++
++    assert!(child.cancel());
++    assert!(child.is_cancelled());
++    assert!(!parent.is_cancelled());
++    assert!(parent.cancellation_reason(&mut context).is_none());
++    assert!(parent.cancellation_reason(&mut context).is_none());
++}
++
++// 3. Cancellation is first-wins.
++#[test]
++fn cancellation_is_first_wins() {
++    let mut context = Context::default();
++    let handle = context.new_evaluation_handle();
++
++    assert!(handle.cancel_with_reason(js_str("first")));
++    assert!(!handle.cancel_with_reason(js_str("second")));
++    assert!(!handle.cancel());
++
++    let reason = handle.cancellation_reason(&mut context).unwrap();
++    assert_eq!(reason, js_str("first"));
++}
++
++#[test]
++fn clones_share_cancellation_state() {
++    let mut context = Context::default();
++    let handle = context.new_evaluation_handle();
++    let clone = handle.clone();
++
++    assert!(handle.cancel_with_reason(JsValue::from(42)));
++    assert!(clone.is_cancelled());
++    assert!(!clone.cancel());
++    assert_eq!(
++        clone.cancellation_reason(&mut context),
++        Some(JsValue::from(42))
++    );
++}
++
++#[test]
++fn descendant_surfaces_ancestor_reason() {
++    let mut context = Context::default();
++    let parent = context.new_evaluation_handle();
++    let child = parent.child();
++    let grandchild = context.new_child_evaluation_handle(&child);
++
++    let reason = js_str("ancestor reason");
++    parent.cancel_with_reason(reason.clone());
++
++    assert_eq!(
++        child.cancellation_reason(&mut context),
++        Some(reason.clone())
++    );
++    assert_eq!(
++        grandchild.cancellation_reason(&mut context),
++        Some(reason.clone())
++    );
++
++    // A later cancellation cannot replace the reason of the ancestor.
++    grandchild.cancel_with_reason(js_str("too late"));
++    assert_eq!(
++        grandchild.cancellation_reason(&mut context),
++        Some(reason.clone())
++    );
++}
++
++// 4. Starting an evaluation with an already-cancelled handle fails before running user code.
++#[test]
++fn cancelled_handle_fails_before_running_code() {
++    let mut context = Context::default();
++    let handle = context.new_evaluation_handle();
++    handle.cancel();
++
++    let err = context
++        .eval_with_evaluation(Source::from_bytes("globalThis.ran = true;"), &handle)
++        .unwrap_err();
++    assert!(err.to_string().contains("AbortError"), "{err}");
++
++    assert_eq!(global(&mut context, "ran"), JsValue::undefined());
++    // The context is still usable.
++    assert_eq!(
++        context
++            .eval(Source::from_bytes("1 + 1"))
++            .unwrap()
++            .as_number(),
++        Some(2.0)
++    );
++}
++
++#[test]
++fn script_evaluate_with_cancelled_handle_fails() {
++    let mut context = Context::default();
++    let handle = context.new_evaluation_handle();
++    let script = Script::parse(
++        Source::from_bytes("globalThis.ran = true;"),
++        None,
++        &mut context,
++    )
++    .unwrap();
++
++    handle.cancel();
++    assert!(
++        script
++            .evaluate_with_evaluation(&handle, &mut context)
++            .is_err()
++    );
++
++    assert_eq!(global(&mut context, "ran"), JsValue::undefined());
++}
++
++#[test]
++fn script_evaluate_with_handle_succeeds() {
++    let mut context = Context::default();
++    let handle = context.new_evaluation_handle();
++    let script = Script::parse(Source::from_bytes("1 + 1"), None, &mut context).unwrap();
++
++    assert_eq!(
++        script
++            .evaluate_with_evaluation(&handle, &mut context)
++            .unwrap()
++            .as_number(),
++        Some(2.0)
++    );
++}
++
++// 5. Cancelling during script execution stops before later side effects.
++#[test]
++fn cancellation_during_script_execution_stops_side_effects() {
++    let mut context = Context::default();
++    let handle = context.new_evaluation_handle();
++    canceller(&mut context, &handle);
++
++    let result = context.eval_with_evaluation(
++        Source::from_bytes("cancelNow(); globalThis.afterCancel = true;"),
++        &handle,
++    );
++    assert!(result.is_err(), "{result:?}");
++
++    assert_eq!(global(&mut context, "afterCancel"), JsValue::undefined());
++    assert_eq!(
++        context
++            .eval(Source::from_bytes("2 * 21"))
++            .unwrap()
++            .as_number(),
++        Some(42.0)
++    );
++}
++
++#[test]
++fn cancellation_during_script_execution_in_function() {
++    let mut context = Context::default();
++    let handle = context.new_evaluation_handle();
++    canceller(&mut context, &handle);
++
++    assert!(
++        context
++            .eval_with_evaluation(
++                Source::from_bytes("function f() { cancelNow(); globalThis.later = 1; } f();"),
++                &handle,
++            )
++            .is_err()
++    );
++
++    assert_eq!(global(&mut context, "later"), JsValue::undefined());
++}
++
++#[test]
++fn cancellation_during_script_execution_in_try_catch() {
++    let mut context = Context::default();
++    let handle = context.new_evaluation_handle();
++    canceller(&mut context, &handle);
++
++    assert!(
++        context
++            .eval_with_evaluation(
++                Source::from_bytes("try { cancelNow(); } catch (e) { globalThis.caught = true; }"),
++                &handle,
++            )
++            .is_err()
++    );
++
++    assert_eq!(global(&mut context, "caught"), JsValue::undefined());
++}
++
++// 13. Default cancellation reason contains `AbortError`.
++#[test]
++fn default_reason_contains_abort_error() {
++    let mut context = Context::default();
++    let handle = context.new_evaluation_handle();
++    assert!(handle.cancellation_reason(&mut context).is_none());
++
++    handle.cancel();
++    let reason = handle.cancellation_reason(&mut context).unwrap();
++
++    assert!(reason.display().to_string().contains("AbortError"));
++    let string = reason.to_string(&mut context).unwrap();
++    assert!(
++        string.to_std_string_escaped().contains("AbortError"),
++        "{}",
++        string.to_std_string_escaped()
++    );
++}
++
++// 6. Module evaluation rejects with the cancellation reason.
++#[test]
++fn module_evaluate_with_cancelled_handle_rejects_with_reason() {
++    let (mut context, _loader, module) =
++        module_context("globalThis.sideEffect = true; export const a = 1;");
++
++    let handle = context.new_evaluation_handle();
++    let reason = js_str("nope");
++    handle.cancel_with_reason(reason.clone());
++
++    let promise = module
++        .evaluate_with_evaluation(&handle, &mut context)
++        .unwrap();
++    context.run_jobs().unwrap();
++
++    assert_eq!(promise.state(), PromiseState::Rejected(reason));
++    assert_eq!(global(&mut context, "sideEffect"), JsValue::undefined());
++}
++
++#[test]
++fn module_evaluate_rejects_with_reason_on_cancellation_during_evaluation() {
++    let (mut context, _loader, module) =
++        module_context("cancelNow(); export const a = (globalThis.sideEffect = true);");
++    let handle = context.new_evaluation_handle();
++    canceller(&mut context, &handle);
++    module.link(&mut context).unwrap();
++
++    let promise = module
++        .evaluate_with_evaluation(&handle, &mut context)
++        .unwrap();
++    context.run_jobs().unwrap();
++
++    match promise.state() {
++        PromiseState::Rejected(reason) => assert_eq!(
++            reason.display().to_string(),
++            "\"cancelled from ECMAScript\""
++        ),
++        state => panic!("expected a rejection, got {state:?}"),
++    }
++    assert_eq!(global(&mut context, "sideEffect"), JsValue::undefined());
++}
++
++#[test]
++fn module_evaluate_succeeds_without_cancellation() {
++    let (mut context, _loader, module) = module_context("export const a = 1 + 1;");
++
++    let handle = context.new_evaluation_handle();
++    module.link(&mut context).unwrap();
++    let promise = module
++        .evaluate_with_evaluation(&handle, &mut context)
++        .unwrap();
++    context.run_jobs().unwrap();
++
++    assert_eq!(
++        promise.state(),
++        PromiseState::Fulfilled(JsValue::undefined()),
++    );
++}
++
++// 7. `load_link_evaluate` checks cancellation at phase boundaries.
++#[test]
++fn load_link_evaluate_with_cancelled_handle_rejects() {
++    let (mut context, _loader, module) = module_context("globalThis.sideEffect = true;");
++
++    let handle = context.new_evaluation_handle();
++    handle.cancel_with_reason(js_str("before load"));
++
++    let promise = module.load_link_evaluate_with_evaluation(&handle, &mut context);
++    context.run_jobs().unwrap();
++
++    assert_eq!(
++        promise.state(),
++        PromiseState::Rejected(js_str("before load"))
++    );
++    assert_eq!(global(&mut context, "sideEffect"), JsValue::undefined());
++}
++
++#[test]
++fn load_link_evaluate_checks_cancellation_between_phases() {
++    let (mut context, _loader, module) = module_context("globalThis.sideEffect = true;");
++
++    let handle = context.new_evaluation_handle();
++    let promise = module.load_link_evaluate_with_evaluation(&handle, &mut context);
++
++    // Cancel after the load was requested, but before the module is evaluated.
++    handle.cancel_with_reason(js_str("between phases"));
++
++    context.run_jobs().unwrap();
++
++    assert_eq!(
++        promise.state(),
++        PromiseState::Rejected(js_str("between phases"))
++    );
++    assert_eq!(global(&mut context, "sideEffect"), JsValue::undefined());
++}
++
++#[test]
++fn load_link_evaluate_succeeds_without_cancellation() {
++    let (mut context, _loader, module) = module_context("globalThis.sideEffect = 1;");
++
++    let handle = context.new_evaluation_handle();
++    let promise = module.load_link_evaluate_with_evaluation(&handle, &mut context);
++    context.run_jobs().unwrap();
++
++    assert_eq!(
++        promise.state(),
++        PromiseState::Fulfilled(JsValue::undefined())
++    );
++    assert_eq!(global(&mut context, "sideEffect").as_number(), Some(1.0));
++}
++
++// 8. Enqueueing a job with a cancelled handle fails immediately.
++#[test]
++fn enqueue_job_with_cancelled_handle_fails() {
++    let mut context = Context::default();
++    let handle = context.new_evaluation_handle();
++    handle.cancel();
++
++    let ran = Rc::new(Cell::new(false));
++    let ran_clone = ran.clone();
++    let result = context.enqueue_job_with_evaluation(
++        NativeJob::new(move |_| {
++            ran_clone.set(true);
++            Ok(JsValue::undefined())
++        })
++        .into(),
++        &handle,
++    );
++
++    assert!(result.is_err());
++    context.run_jobs().unwrap();
++    assert!(!ran.get());
++}
++
++// 9. Jobs are associated with the exact handle used when enqueueing them.
++#[test]
++fn job_association_is_exact() {
++    let mut context = Context::default();
++    let handle = context.new_evaluation_handle();
++    let a = context.new_child_evaluation_handle(&handle);
++    let b = context.new_child_evaluation_handle(&handle);
++
++    let ran_a = Rc::new(Cell::new(false));
++    let ran_b = Rc::new(Cell::new(false));
++
++    let (ran_a_clone, ran_b_clone) = (ran_a.clone(), ran_b.clone());
++    context
++        .enqueue_job_with_evaluation(
++            NativeJob::new(move |_| {
++                ran_a_clone.set(true);
++                Ok(JsValue::undefined())
++            })
++            .into(),
++            &a,
++        )
++        .unwrap();
++    context
++        .enqueue_job_with_evaluation(
++            NativeJob::new(move |_| {
++                ran_b_clone.set(true);
++                Ok(JsValue::undefined())
++            })
++            .into(),
++            &b,
++        )
++        .unwrap();
++
++    // Cancelling `a` only skips the jobs associated with `a`.
++    a.cancel();
++    context.run_jobs().unwrap();
++
++    assert!(!ran_a.get());
++    assert!(ran_b.get());
++}
++
++// 10. Jobs spawned by code running under a handle are associated with it.
++#[test]
++fn jobs_spawned_under_an_evaluation_are_associated() {
++    let mut context = Context::default();
++    let handle = context.new_evaluation_handle();
++
++    context
++        .eval_with_evaluation(
++            Source::from_bytes(
++                "Promise.resolve().then(() => { globalThis.ranJob = true; }); undefined",
++            ),
++            &handle,
++        )
++        .unwrap();
++
++    // Cancelling the handle skips the pending job of the cancelled evaluation.
++    handle.cancel();
++    context.run_jobs().unwrap();
++
++    assert_eq!(global(&mut context, "ranJob"), JsValue::undefined());
++}
++
++// 11. Jobs of cancelled evaluations are skipped before they start.
++#[test]
++fn promise_jobs_of_cancelled_evaluation_are_skipped() {
++    let mut context = Context::default();
++    let handle = context.new_evaluation_handle();
++
++    let ran = Rc::new(Cell::new(false));
++    let ran_clone = ran.clone();
++    context
++        .enqueue_job_with_evaluation(
++            PromiseJob::new(move |_| {
++                ran_clone.set(true);
++                Ok(JsValue::undefined())
++            })
++            .into(),
++            &handle,
++        )
++        .unwrap();
++
++    handle.cancel();
++    context.run_jobs().unwrap();
++
++    assert!(!ran.get());
++}
++
++// 12. Cancellation mid-drain skips the jobs that have not started yet.
++#[test]
++fn mid_drain_cancellation_skips_later_jobs() {
++    let mut context = Context::default();
++    let handle = context.new_evaluation_handle();
++
++    let order = Rc::new(RefCell::new(Vec::new()));
++
++    let cancel_handle = handle.clone();
++    let order_first = order.clone();
++    context
++        .enqueue_job_with_evaluation(
++            NativeJob::new(move |_| {
++                order_first.borrow_mut().push("first");
++                cancel_handle.cancel();
++                Ok(JsValue::undefined())
++            })
++            .into(),
++            &handle,
++        )
++        .unwrap();
++
++    let order_second = order.clone();
++    context
++        .enqueue_job_with_evaluation(
++            NativeJob::new(move |_| {
++                order_second.borrow_mut().push("second");
++                Ok(JsValue::undefined())
++            })
++            .into(),
++            &handle,
++        )
++        .unwrap();
++
++    let order_third = order.clone();
++    context
++        .enqueue_job_with_evaluation(
++            NativeJob::new(move |_| {
++                order_third.borrow_mut().push("third");
++                Ok(JsValue::undefined())
++            })
++            .into(),
++            &handle,
++        )
++        .unwrap();
++
++    context.run_jobs().unwrap();
++
++    assert_eq!(*order.borrow(), vec!["first".to_string()]);
++}
++
++// 14. Running jobs with a cancelled handle fails immediately.
++#[test]
++fn run_jobs_with_cancelled_handle_fails_immediately() {
++    let mut context = Context::default();
++    let handle = context.new_evaluation_handle();
++
++    let ran = Rc::new(Cell::new(false));
++    let ran_clone = ran.clone();
++    context.enqueue_job(
++        NativeJob::new(move |_| {
++            ran_clone.set(true);
++            Ok(JsValue::undefined())
++        })
++        .into(),
++    );
++
++    handle.cancel();
++
++    assert!(context.run_jobs_with_evaluation(&handle).is_err());
++    assert!(!ran.get());
++}
++
++// Handles can be used as captured values of engine callbacks.
++#[test]
++fn handle_usable_as_captured_value_in_callbacks() {
++    let mut context = Context::default();
++    let handle = context.new_evaluation_handle();
++
++    let captured = handle.clone();
++    let function = NativeFunction::from_copy_closure_with_captures(
++        move |_, _, handle: &EvaluationHandle, _| Ok(handle.is_cancelled().into()),
++        captured,
++    )
++    .to_js_function(context.realm());
++
++    assert_eq!(
++        function
++            .call(&JsValue::undefined(), &[], &mut context)
++            .unwrap(),
++        false.into()
++    );
++
++    handle.cancel();
++    assert_eq!(
++        function
++            .call(&JsValue::undefined(), &[], &mut context)
++            .unwrap(),
++        true.into()
++    );
++}
++
++// Cancellation during a module evaluation performed by `load_link_evaluate` rejects with the
++// cancellation reason and prevents the side effects of the module.
++#[test]
++fn load_link_evaluate_cancelled_during_module_evaluation() {
++    let (mut context, _loader, module) =
++        module_context("cancelNow(); export const a = (globalThis.sideEffect = true);");
++    let handle = context.new_evaluation_handle();
++    canceller(&mut context, &handle);
++
++    let promise = module.load_link_evaluate_with_evaluation(&handle, &mut context);
++    context.run_jobs().unwrap();
++
++    match promise.state() {
++        PromiseState::Rejected(reason) => assert_eq!(
++            reason.display().to_string(),
++            "\"cancelled from ECMAScript\""
++        ),
++        state => panic!("expected a rejection, got {state:?}"),
++    }
++    assert_eq!(global(&mut context, "sideEffect"), JsValue::undefined());
++}
++
++// A nested evaluation cancelled through its parent stops the nested evaluation.
++#[test]
++fn nested_evaluation_cancelled_by_parent() {
++    let mut context = Context::default();
++    let parent = context.new_evaluation_handle();
++    canceller(&mut context, &parent);
++
++    let result = context.eval_with_evaluation(
++        Source::from_bytes("(function () { cancelNow(); return globalThis.ran = true; })()"),
++        &parent,
++    );
++    assert!(result.is_err());
++    assert_eq!(global(&mut context, "ran"), JsValue::undefined());
++
++    // The context can still be used with a new evaluation handle.
++    let fresh = context.new_evaluation_handle();
++    assert_eq!(
++        context
++            .eval_with_evaluation(Source::from_bytes("1 + 1"), &fresh)
++            .unwrap()
++            .as_number(),
++        Some(2.0)
++    );
++}
++
++// Jobs spawned by a job of an evaluation inherit its handle, so they are cancelled together
++// with the evaluation that spawned them.
++#[test]
++fn jobs_spawned_by_associated_jobs_inherit_the_handle() {
++    let mut context = Context::default();
++    let handle = context.new_evaluation_handle();
++
++    let nested_ran = Rc::new(Cell::new(false));
++    let nested_clone = nested_ran.clone();
++
++    let cancel_handle = handle.clone();
++    context
++        .enqueue_job_with_evaluation(
++            NativeJob::new(move |context| {
++                context.enqueue_job(
++                    NativeJob::new(move |_| {
++                        nested_clone.set(true);
++                        Ok(JsValue::undefined())
++                    })
++                    .into(),
++                );
++
++                cancel_handle.cancel();
++                Ok(JsValue::undefined())
++            })
++            .into(),
++            &handle,
++        )
++        .unwrap();
++
++    context.run_jobs().unwrap();
++
++    assert!(!nested_ran.get());
++}
++
++// Jobs of an evaluation that isn't cancelled still run.
++#[test]
++fn jobs_spawned_by_an_evaluation_run_when_not_cancelled() {
++    let mut context = Context::default();
++    let handle = context.new_evaluation_handle();
++
++    context
++        .eval_with_evaluation(
++            Source::from_bytes("Promise.resolve().then(() => { globalThis.ranJob = true; });"),
++            &handle,
++        )
++        .unwrap();
++
++    context.run_jobs().unwrap();
++    assert_eq!(global(&mut context, "ranJob"), JsValue::from(true));
++}
++
++// The error returned by a cancelled evaluation carries the cancellation reason.
++#[test]
++fn cancelled_evaluation_error_carries_the_reason() {
++    let mut context = Context::default();
++    let handle = context.new_evaluation_handle();
++    canceller(&mut context, &handle);
++
++    let err = context
++        .eval_with_evaluation(Source::from_bytes("cancelNow();"), &handle)
++        .unwrap_err();
++
++    assert_eq!(
++        err.into_opaque(&mut context).unwrap(),
++        js_str("cancelled from ECMAScript")
++    );
++}

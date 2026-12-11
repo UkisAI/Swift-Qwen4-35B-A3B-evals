@@ -1,0 +1,1669 @@
+diff --git a/.changeset/async-autocomplete-options.md b/.changeset/async-autocomplete-options.md
+new file mode 100644
+index 0000000..d476db3
+--- /dev/null
++++ b/.changeset/async-autocomplete-options.md
+@@ -0,0 +1,14 @@
++---
++"@clack/prompts": minor
++"@clack/core": minor
++---
++
++Adds async options support to autocomplete prompts, enabling search-as-you-type
++
++`options` now accepts an async resolver `(search, { signal }) => Promise<Option[]>` in
++addition to the existing static list and synchronous function. Async fetches are debounced
++(`debounceMs`), can be cached (`cacheResults`, `maxCacheSize`, `staleWhileRevalidate`,
++`clearCache()`), gated behind `minSearchLength`, retried (`maxRetries`, `retryDelay`,
++`retryBackoff`) with `fallbackOptions`, and expose `loading`, `loadError`, `searchTooShort`,
++`retryCount` plus `loadingMinDuration`. In-flight requests are aborted when they are no
++longer needed, and only the latest result is applied.
+diff --git a/examples/basic/autocomplete-async.ts b/examples/basic/autocomplete-async.ts
+new file mode 100644
+index 0000000..d2b843b
+--- /dev/null
++++ b/examples/basic/autocomplete-async.ts
+@@ -0,0 +1,90 @@
++import * as p from '@clack/prompts';
++import color from 'picocolors';
++
++interface Package {
++	value: string;
++	label: string;
++	hint?: string;
++}
++
++/**
++ * Stand-in for a remote search API (npm, package registry, issue tracker, ...).
++ */
++const PACKAGES = [
++	{ name: '@clack/core', downloads: 900_000 },
++	{ name: '@clack/prompts', downloads: 1_200_000 },
++	{ name: 'prettier', downloads: 48_000_000 },
++	{ name: 'typescript', downloads: 52_000_000 },
++	{ name: 'vitest', downloads: 30_000_000 },
++	{ name: 'zod', downloads: 40_000_000 },
++];
++
++async function searchPackages(
++	search: string,
++	{ signal }: { signal: AbortSignal }
++): Promise<Package[]> {
++	// Simulate network latency, aborting as soon as the prompt no longer needs us
++	await new Promise((resolve, reject) => {
++		const timer = setTimeout(resolve, 250);
++		signal.addEventListener(
++			'abort',
++			() => {
++				clearTimeout(timer);
++				const error = new Error('The operation was aborted.');
++				error.name = 'AbortError';
++				reject(error);
++			},
++			{ once: true }
++		);
++	});
++
++	return PACKAGES.filter((pkg) => pkg.name.includes(search.toLowerCase()))
++		.sort((a, b) => b.downloads - a.downloads)
++		.map((pkg) => ({
++			value: pkg.name,
++			label: pkg.name,
++			hint: `${(pkg.downloads / 1_000_000).toFixed(1)}M weekly downloads`,
++		}));
++}
++
++async function main() {
++	console.clear();
++
++	p.intro(`${color.bgCyan(color.black(' Async Autocomplete Example '))}`);
++
++	p.note(
++		`
++${color.cyan('This example demonstrates async search-as-you-type:')}
++- ${color.yellow('Type')} at least 2 characters to trigger a debounced search
++- Requests are cached, aborted when superseded, and retried on failure
++- Press ${color.yellow('Enter')} to select the highlighted option
++- Press ${color.yellow('Ctrl+C')} to cancel
++  `,
++		'Instructions'
++	);
++
++	const result = await p.autocomplete({
++		message: 'Search packages',
++		placeholder: 'Type to search packages...',
++		minSearchLength: 2,
++		maxItems: 8,
++		options: searchPackages,
++		debounceMs: 150,
++		cacheResults: true,
++		maxCacheSize: 20,
++		maxRetries: 2,
++		retryDelay: 250,
++		retryBackoff: 'exponential',
++		loadingMessage: 'Searching packages...',
++		noResultsMessage: 'No packages found',
++	});
++
++	if (p.isCancel(result)) {
++		p.cancel('Operation cancelled.');
++		process.exit(0);
++	}
++
++	p.outro(`You selected: ${color.cyan(String(result))}`);
++}
++
++main().catch(console.error);
+diff --git a/examples/basic/package.json b/examples/basic/package.json
+index 14e8b1f..70028d4 100644
+--- a/examples/basic/package.json
++++ b/examples/basic/package.json
+@@ -15,6 +15,7 @@
+     "spinner": "jiti ./spinner.ts",
+     "path": "jiti ./path.ts",
+ 		"date": "jiti ./date.ts",
++		"autocomplete-async": "jiti ./autocomplete-async.ts",
+ 		"spinner-ci": "npx cross-env CI=\"true\" jiti ./spinner-ci.ts",
+     "spinner-timer": "jiti ./spinner-timer.ts",
+     "task-log": "jiti ./task-log.ts"
+diff --git a/packages/core/src/index.ts b/packages/core/src/index.ts
+index 6a83a20..463cc2d 100644
+--- a/packages/core/src/index.ts
++++ b/packages/core/src/index.ts
+@@ -1,4 +1,9 @@
+-export type { AutocompleteOptions } from './prompts/autocomplete.js';
++export type {
++	AutocompleteFetchOptions,
++	AutocompleteOptions,
++	AutocompleteOptionsResolver,
++	AutocompleteRetryBackoff,
++} from './prompts/autocomplete.js';
+ export { default as AutocompletePrompt } from './prompts/autocomplete.js';
+ export type { ConfirmOptions } from './prompts/confirm.js';
+ export { default as ConfirmPrompt } from './prompts/confirm.js';
+diff --git a/packages/core/src/prompts/autocomplete.ts b/packages/core/src/prompts/autocomplete.ts
+index 9b406c1..3d4f53b 100644
+--- a/packages/core/src/prompts/autocomplete.ts
++++ b/packages/core/src/prompts/autocomplete.ts
+@@ -11,6 +11,57 @@ interface OptionLike {
+ 
+ type FilterFunction<T extends OptionLike> = (search: string, opt: T) => boolean;
+ 
++/**
++ * Options passed to an async options resolver alongside the current search term.
++ */
++export interface AutocompleteFetchOptions {
++	/**
++	 * Aborted when the result of the resolver is no longer needed, e.g. when a
++	 * newer fetch has been started or the prompt has been closed.
++	 */
++	signal: AbortSignal;
++}
++
++/**
++ * Resolver for `options`. It can either return a list of options synchronously or
++ * a promise resolving to a list of options (for async search-as-you-type).
++ */
++export type AutocompleteOptionsResolver<T extends OptionLike> = (
++	this: AutocompletePrompt<T>,
++	search: string,
++	opts: AutocompleteFetchOptions
++) => T[] | Promise<T[]>;
++
++/**
++ * How the delay between retries is computed.
++ */
++export type AutocompleteRetryBackoff = 'linear' | 'exponential';
++
++/**
++ * Default debounce applied to async option fetches.
++ */
++const DEFAULT_AUTOCOMPLETE_DEBOUNCE_MS = 200;
++
++/**
++ * Default upper bound for the amount of cached async results.
++ */
++const DEFAULT_AUTOCOMPLETE_MAX_CACHE_SIZE = 100;
++
++function isThenable<T>(value: unknown): value is PromiseLike<T> {
++	if (value === null || value === undefined) {
++		return false;
++	}
++	const type = typeof value;
++	if (type !== 'object' && type !== 'function') {
++		return false;
++	}
++	return typeof (value as PromiseLike<T>).then === 'function';
++}
++
++function isAbortError(error: unknown): boolean {
++	return (error as { name?: unknown } | undefined)?.name === 'AbortError';
++}
++
+ function getCursorForValue<T extends OptionLike>(
+ 	selected: T['value'] | undefined,
+ 	items: T[]
+@@ -48,7 +99,7 @@ function normalisedValue<T>(multiple: boolean, values: T[] | undefined): T | T[]
+ 
+ export interface AutocompleteOptions<T extends OptionLike>
+ 	extends PromptOptions<T['value'] | T['value'][], AutocompletePrompt<T>> {
+-	options: T[] | ((this: AutocompletePrompt<T>) => T[]);
++	options: T[] | AutocompleteOptionsResolver<T>;
+ 	filter?: FilterFunction<T>;
+ 	multiple?: boolean;
+ 	/**
+@@ -58,22 +109,104 @@ export interface AutocompleteOptions<T extends OptionLike>
+ 	 * the prompt's filter (so the value remains selectable).
+ 	 */
+ 	placeholder?: string;
++	/**
++	 * Amount of time (in milliseconds) to wait after the last keystroke before
++	 * fetching async options. Defaults to `DEFAULT_AUTOCOMPLETE_DEBOUNCE_MS`.
++	 */
++	debounceMs?: number;
++	/**
++	 * Cache async results per search term to avoid redundant fetches.
++	 */
++	cacheResults?: boolean;
++	/**
++	 * Maximum amount of cached searches. Defaults to `DEFAULT_AUTOCOMPLETE_MAX_CACHE_SIZE`.
++	 */
++	maxCacheSize?: number;
++	/**
++	 * Minimum amount of characters required before fetching async options.
++	 */
++	minSearchLength?: number;
++	/**
++	 * Amount of times a failing async fetch is retried before surfacing an error.
++	 */
++	maxRetries?: number;
++	/**
++	 * Base delay (in milliseconds) between retries.
++	 */
++	retryDelay?: number;
++	/**
++	 * How the retry delay progresses. Defaults to `linear`.
++	 */
++	retryBackoff?: AutocompleteRetryBackoff;
++	/**
++	 * Serve cached results immediately while revalidating them in the background.
++	 * Requires `cacheResults` to be enabled.
++	 */
++	staleWhileRevalidate?: boolean;
++	/**
++	 * Options shown when all retries for an async fetch have been exhausted.
++	 */
++	fallbackOptions?: T[];
++	/**
++	 * Minimum amount of time (in milliseconds) the loading state is displayed for.
++	 */
++	loadingMinDuration?: number;
+ }
+ 
+ export default class AutocompletePrompt<T extends OptionLike> extends Prompt<
+ 	T['value'] | T['value'][]
+ > {
++	/**
++	 * Options currently being displayed. When async options are used this is the
++	 * most recently resolved result.
++	 */
+ 	filteredOptions: T[];
+ 	multiple: boolean;
+ 	isNavigating = false;
+ 	selectedValues: Array<T['value']> = [];
++	/**
++	 * Whether an async fetch is currently in flight.
++	 */
++	loading = false;
++	/**
++	 * The error message of the last failed async fetch.
++	 */
++	loadError: string | undefined;
++	/**
++	 * Whether the current search is too short to trigger a fetch.
++	 */
++	searchTooShort = false;
++	/**
++	 * Amount of retries performed for the current async fetch.
++	 */
++	retryCount = 0;
+ 
+ 	focusedValue: T['value'] | undefined;
+ 	#cursor = 0;
+ 	#lastUserInput = '';
+ 	#filterFn: FilterFunction<T>;
+-	#options: T[] | (() => T[]);
++	#options: T[] | AutocompleteOptionsResolver<T>;
+ 	#placeholder: string | undefined;
++	#isAsync = false;
++	#asyncOptions: T[] = [];
++	#cache = new Map<string, T[]>();
++	#debounceMs: number;
++	#cacheResults: boolean;
++	#maxCacheSize: number;
++	#minSearchLength: number;
++	#maxRetries: number;
++	#retryDelay: number;
++	#retryBackoff: AutocompleteRetryBackoff;
++	#staleWhileRevalidate: boolean;
++	#fallbackOptions: T[] | undefined;
++	#loadingMinDuration: number;
++	#debounceTimer: ReturnType<typeof setTimeout> | undefined;
++	#retryTimer: ReturnType<typeof setTimeout> | undefined;
++	#loadingMinDurationTimer: ReturnType<typeof setTimeout> | undefined;
++	#abortController: AbortController | undefined;
++	#idleAbortController: AbortController | undefined;
++	#fetchId = 0;
++	#fetchStartedAt = 0;
+ 
+ 	get cursor(): number {
+ 		return this.#cursor;
+@@ -84,7 +217,7 @@ export default class AutocompletePrompt<T extends OptionLike> extends Prompt<
+ 			return styleText(['inverse', 'hidden'], '_');
+ 		}
+ 		if (this._cursor >= this.userInput.length) {
+-			return `${this.userInput}█`;
++			return `${this.userInput}\u2588`;
+ 		}
+ 		const s1 = this.userInput.slice(0, this._cursor);
+ 		const [s2, ...s3] = this.userInput.slice(this._cursor);
+@@ -92,21 +225,86 @@ export default class AutocompletePrompt<T extends OptionLike> extends Prompt<
+ 	}
+ 
+ 	get options(): T[] {
++		if (this.#isAsync) {
++			return this.#asyncOptions;
++		}
+ 		if (typeof this.#options === 'function') {
+-			return this.#options();
++			// Synchronous resolvers return the options directly
++			return this.#callResolver(this.userInput, this.#idleSignal) as T[];
+ 		}
+ 		return this.#options;
+ 	}
+ 
++	/**
++	 * Signal handed to synchronous resolvers. Never aborted.
++	 */
++	get #idleSignal(): AbortSignal {
++		this.#idleAbortController ??= new AbortController();
++		return this.#idleAbortController.signal;
++	}
++
+ 	constructor(opts: AutocompleteOptions<T>) {
+ 		super(opts);
+ 
+ 		this.#options = opts.options;
+ 		this.#placeholder = opts.placeholder;
+-		const options = this.options;
+-		this.filteredOptions = [...options];
++		this.#debounceMs = opts.debounceMs ?? DEFAULT_AUTOCOMPLETE_DEBOUNCE_MS;
++		this.#cacheResults = opts.cacheResults === true;
++		this.#maxCacheSize = opts.maxCacheSize ?? DEFAULT_AUTOCOMPLETE_MAX_CACHE_SIZE;
++		this.#minSearchLength = opts.minSearchLength ?? 0;
++		this.#maxRetries = opts.maxRetries ?? 0;
++		this.#retryDelay = opts.retryDelay ?? 0;
++		this.#retryBackoff = opts.retryBackoff ?? 'linear';
++		this.#fallbackOptions = opts.fallbackOptions;
++		this.#loadingMinDuration = opts.loadingMinDuration ?? 0;
++		this.#staleWhileRevalidate = opts.staleWhileRevalidate === true && this.#cacheResults;
+ 		this.multiple = opts.multiple === true;
+ 		this.#filterFn = opts.filter ?? defaultFilter;
++		this.filteredOptions = [];
++
++		// Detect async options by invoking the resolver and checking whether the
++		// return value is thenable. The invocation doubles as the first fetch, so its
++		// result is used instead of being discarded.
++		const initialSearch = opts.initialUserInput ?? '';
++		if (typeof opts.options === 'function') {
++			const controller = new AbortController();
++			this.#abortController = controller;
++			const fetchId = ++this.#fetchId;
++			this.#fetchStartedAt = Date.now();
++			let result: T[] | Promise<T[]> | undefined;
++			let failure: { error: unknown } | undefined;
++			try {
++				result = this.#callResolver(initialSearch, controller.signal);
++			} catch (error) {
++				failure = { error };
++			}
++			if (failure !== undefined) {
++				this.loading = true;
++				this.#onFetchError(failure.error, fetchId, initialSearch, controller, 0);
++			} else if (result !== undefined && isThenable<T[]>(result)) {
++				this.#isAsync = true;
++				this.loading = true;
++				// The detection call already fetched the initial search
++				this.#lastUserInput = initialSearch;
++				const promise = Promise.resolve(result);
++				promise.then(
++					(options) => this.#onFetchSuccess(options, fetchId, initialSearch),
++					(error) => this.#onFetchError(error, fetchId, initialSearch, controller, 0)
++				);
++				if (initialSearch !== '' && initialSearch.length < this.#minSearchLength) {
++					// The initial search is too short, so the detection fetch is discarded
++					this.#clearTimers();
++					this.#invalidateFetch();
++					this.loading = false;
++					this.searchTooShort = true;
++				}
++			} else if (result !== undefined) {
++				this.#asyncOptions = result;
++			}
++		}
++
++		const options = this.options;
++		this.filteredOptions = [...options];
+ 		let initialValues: unknown[] | undefined;
+ 		if (opts.initialValue && Array.isArray(opts.initialValue)) {
+ 			if (this.multiple) {
+@@ -147,6 +345,13 @@ export default class AutocompletePrompt<T extends OptionLike> extends Prompt<
+ 		);
+ 	}
+ 
++	/**
++	 * Clears any cached async results.
++	 */
++	clearCache(): void {
++		this.#cache.clear();
++	}
++
+ 	#onKey(_char: string | undefined, key: Key): void {
+ 		const isUpKey = key.name === 'up';
+ 		const isDownKey = key.name === 'down';
+@@ -219,10 +424,20 @@ export default class AutocompletePrompt<T extends OptionLike> extends Prompt<
+ 		}
+ 	}
+ 
++	protected override close(): void {
++		this.#resetAsyncState();
++		super.close();
++	}
++
+ 	#onUserInputChanged(value: string): void {
+ 		if (value !== this.#lastUserInput) {
+ 			this.#lastUserInput = value;
+ 
++			if (this.#isAsync) {
++				this.#onAsyncUserInputChanged(value);
++				return;
++			}
++
+ 			const options = this.options;
+ 
+ 			if (value) {
+@@ -230,21 +445,247 @@ export default class AutocompletePrompt<T extends OptionLike> extends Prompt<
+ 			} else {
+ 				this.filteredOptions = [...options];
+ 			}
+-			const valueCursor = getCursorForValue(this.focusedValue, this.filteredOptions);
+-			this.#cursor = findCursor(valueCursor, 0, this.filteredOptions);
+-			const focusedOption = this.filteredOptions[this.#cursor];
+-			if (focusedOption && !focusedOption.disabled) {
+-				this.focusedValue = focusedOption.value;
+-			} else {
+-				this.focusedValue = undefined;
++			this.#updateCursorAndFocus();
++		}
++	}
++
++	/**
++	 * Handles user input for async options: debounce fetching, serve from cache,
++	 * and bail out early when the search is too short.
++	 */
++	#onAsyncUserInputChanged(value: string): void {
++		// Empty input always fetches, non-empty input needs to satisfy minSearchLength
++		if (value !== '' && value.length < this.#minSearchLength) {
++			this.searchTooShort = true;
++			this.#clearTimers();
++			this.#invalidateFetch();
++			this.loading = false;
++			this.#applyOptions([]);
++			this.#scheduleRender();
++			return;
++		}
++
++		this.searchTooShort = false;
++
++		if (this.#cacheResults) {
++			const cached = this.#cache.get(value);
++			if (cached !== undefined) {
++				this.#applyOptions(cached);
++				if (!this.#staleWhileRevalidate) {
++					this.#clearTimers();
++					this.#invalidateFetch();
++					this.loading = false;
++					this.#scheduleRender();
++					return;
++				}
++				// Serve the cached result while revalidating it in the background
++				this.#scheduleRender();
+ 			}
+-			if (!this.multiple) {
+-				if (this.focusedValue !== undefined) {
+-					this.toggleSelected(this.focusedValue);
+-				} else {
+-					this.deselectAll();
++		}
++
++		this.#scheduleFetch(value);
++	}
++
++	#scheduleFetch(search: string): void {
++		clearTimeout(this.#debounceTimer);
++		this.#debounceTimer = setTimeout(() => {
++			this.#debounceTimer = undefined;
++			this.#startFetch(search);
++		}, this.#debounceMs);
++	}
++
++	#startFetch(search: string): void {
++		clearTimeout(this.#loadingMinDurationTimer);
++		this.#loadingMinDurationTimer = undefined;
++		this.#invalidateFetch();
++		const controller = new AbortController();
++		this.#abortController = controller;
++		const fetchId = ++this.#fetchId;
++		this.#fetchStartedAt = Date.now();
++		this.loading = true;
++		this.loadError = undefined;
++		this.retryCount = 0;
++		this.#invoke(search, controller, fetchId, 0);
++	}
++
++	/**
++	 * Invokes the options resolver, routing the outcome to the success/error handlers.
++	 */
++	#invoke(search: string, controller: AbortController, fetchId: number, attempt: number): void {
++		let result: T[] | Promise<T[]>;
++		try {
++			result = this.#callResolver(search, controller.signal);
++		} catch (error) {
++			this.#onFetchError(error, fetchId, search, controller, attempt);
++			return;
++		}
++
++		if (isThenable<T[]>(result)) {
++			Promise.resolve(result).then(
++				(options) => this.#onFetchSuccess(options, fetchId, search),
++				(error) => this.#onFetchError(error, fetchId, search, controller, attempt)
++			);
++			return;
++		}
++
++		this.#onFetchSuccess(result, fetchId, search);
++	}
++
++	#callResolver(search: string, signal: AbortSignal): T[] | Promise<T[]> {
++		const resolver = this.#options as AutocompleteOptionsResolver<T>;
++		return resolver.call(this, search, { signal });
++	}
++
++	#onFetchSuccess(options: T[], fetchId: number, search: string): void {
++		const apply = () => {
++			this.#loadingMinDurationTimer = undefined;
++			if (fetchId !== this.#fetchId) {
++				return;
++			}
++			if (this.#cacheResults) {
++				this.#cacheResult(search, options);
++			}
++			this.loading = false;
++			this.loadError = undefined;
++			this.#applyOptions(options);
++			this.#scheduleRender();
++		};
++
++		if (this.#loadingMinDuration > 0) {
++			const elapsed = Date.now() - this.#fetchStartedAt;
++			const remaining = this.#loadingMinDuration - elapsed;
++			clearTimeout(this.#loadingMinDurationTimer);
++			this.#loadingMinDurationTimer = setTimeout(apply, Math.max(remaining, 0));
++			return;
++		}
++
++		apply();
++	}
++
++	#onFetchError(
++		error: unknown,
++		fetchId: number,
++		search: string,
++		controller: AbortController,
++		attempt: number
++	): void {
++		// A superseded fetch must never touch the state of the current one
++		if (fetchId !== this.#fetchId) {
++			return;
++		}
++		// Aborted fetches are intentional, ignore them silently
++		if (isAbortError(error)) {
++			this.loading = false;
++			this.#scheduleRender();
++			return;
++		}
++
++		if (attempt < this.#maxRetries) {
++			const nextAttempt = attempt + 1;
++			this.retryCount = nextAttempt;
++			const delay = this.#getRetryDelay(attempt);
++			clearTimeout(this.#retryTimer);
++			this.#retryTimer = setTimeout(() => {
++				this.#retryTimer = undefined;
++				if (fetchId !== this.#fetchId) {
++					return;
+ 				}
++				this.#invoke(search, controller, fetchId, nextAttempt);
++			}, delay);
++			this.#scheduleRender();
++			return;
++		}
++
++		clearTimeout(this.#loadingMinDurationTimer);
++		this.#loadingMinDurationTimer = undefined;
++		this.loading = false;
++		this.loadError = error instanceof Error ? error.message : String(error);
++		const fallbackOptions = this.#fallbackOptions;
++		this.#asyncOptions = fallbackOptions !== undefined ? [...fallbackOptions] : [];
++		this.#applyOptions(this.#asyncOptions);
++		this.#scheduleRender();
++	}
++
++	#getRetryDelay(attempt: number): number {
++		if (this.#retryBackoff === 'exponential') {
++			return this.#retryDelay * 2 ** attempt;
++		}
++		return this.#retryDelay;
++	}
++
++	#applyOptions(options: T[]): void {
++		this.#asyncOptions = options;
++		this.filteredOptions = [...options];
++		this.#updateCursorAndFocus();
++	}
++
++	#updateCursorAndFocus(): void {
++		const valueCursor = getCursorForValue(this.focusedValue, this.filteredOptions);
++		this.#cursor = findCursor(valueCursor, 0, this.filteredOptions);
++		const focusedOption = this.filteredOptions[this.#cursor];
++		if (focusedOption && !focusedOption.disabled) {
++			this.focusedValue = focusedOption.value;
++		} else {
++			this.focusedValue = undefined;
++		}
++		if (!this.multiple) {
++			if (this.focusedValue !== undefined) {
++				this.toggleSelected(this.focusedValue);
++			} else {
++				this.deselectAll();
+ 			}
+ 		}
+ 	}
++
++	#cacheResult(search: string, options: T[]): void {
++		this.#cache.delete(search);
++		this.#cache.set(search, options);
++		while (this.#cache.size > this.#maxCacheSize) {
++			const oldest = this.#cache.keys().next().value;
++			if (oldest === undefined) {
++				break;
++			}
++			this.#cache.delete(oldest);
++		}
++	}
++
++	/**
++	 * Aborts the in-flight fetch and discards any pending result of it.
++	 */
++	#invalidateFetch(): void {
++		this.#abortController?.abort();
++		this.#abortController = undefined;
++		this.#fetchId++;
++	}
++
++	#clearTimers(): void {
++		clearTimeout(this.#debounceTimer);
++		this.#debounceTimer = undefined;
++		clearTimeout(this.#retryTimer);
++		this.#retryTimer = undefined;
++		clearTimeout(this.#loadingMinDurationTimer);
++		this.#loadingMinDurationTimer = undefined;
++	}
++
++	/**
++	 * Aborts in-flight fetches, clears pending timers and resets transient state.
++	 */
++	#resetAsyncState(): void {
++		this.#clearTimers();
++		this.#invalidateFetch();
++		this.loading = false;
++		this.loadError = undefined;
++		this.searchTooShort = false;
++		this.retryCount = 0;
++	}
++
++	/**
++	 * Re-renders the prompt. Only valid once the prompt has been rendered at least once.
++	 */
++	#scheduleRender(): void {
++		if (this.state === 'initial' || this.state === 'submit' || this.state === 'cancel') {
++			return;
++		}
++		this.render();
++	}
+ }
+diff --git a/packages/core/src/prompts/prompt.ts b/packages/core/src/prompts/prompt.ts
+index b30deb0..7c54c4b 100644
+--- a/packages/core/src/prompts/prompt.ts
++++ b/packages/core/src/prompts/prompt.ts
+@@ -270,7 +270,7 @@ export default class Prompt<TValue> {
+ 		this.output.write(cursor.move(-999, lines * -1));
+ 	}
+ 
+-	private render() {
++	protected render() {
+ 		const frame = wrapAnsi(this._render(this) ?? '', process.stdout.columns, {
+ 			hard: true,
+ 			trim: false,
+diff --git a/packages/core/test/prompts/autocomplete-async.test.ts b/packages/core/test/prompts/autocomplete-async.test.ts
+new file mode 100644
+index 0000000..acc0b0c
+--- /dev/null
++++ b/packages/core/test/prompts/autocomplete-async.test.ts
+@@ -0,0 +1,617 @@
++import { describe, expect, test, vi } from 'vitest';
++import type { AutocompleteOptionsResolver } from '../../src/prompts/autocomplete.js';
++import AutocompletePrompt from '../../src/prompts/autocomplete.js';
++import { MockReadable } from '../mock-readable.js';
++import { MockWritable } from '../mock-writable.js';
++
++const opts = [
++	{ value: 'apple', label: 'Apple' },
++	{ value: 'banana', label: 'Banana' },
++	{ value: 'cherry', label: 'Cherry' },
++];
++
++describe('async autocomplete', () => {
++	test('async options detected and loaded', async () => {
++		const input = new MockReadable();
++		const output = new MockWritable();
++		const instance = new AutocompletePrompt({
++			input,
++			output,
++			render: () => 'foo',
++			options: async (search: string) => opts.filter((o) => o.value.includes(search)),
++		});
++		expect(instance.loading).toBe(true);
++		instance.prompt();
++		await vi.waitFor(() => expect(instance.loading).toBe(false));
++		expect(instance.options).toEqual(opts);
++		expect(instance.filteredOptions).toEqual(opts);
++	});
++
++	test('zero-arg async detection + first fetch used', async () => {
++		const input = new MockReadable();
++		const output = new MockWritable();
++		const spy = vi.fn(async () => opts);
++		const instance = new AutocompletePrompt({
++			input,
++			output,
++			render: () => 'foo',
++			options: spy,
++		});
++		instance.prompt();
++		await vi.waitFor(() => expect(instance.options.length).toBe(3));
++		expect(spy).toHaveBeenCalledTimes(1);
++	});
++
++	test('resolver receives search and signal', async () => {
++		const input = new MockReadable();
++		const output = new MockWritable();
++		const seen: Array<[string, unknown]> = [];
++		const instance = new AutocompletePrompt({
++			input,
++			output,
++			render: () => 'foo',
++			debounceMs: 10,
++			options: async (search: string, o: { signal: AbortSignal }) => {
++				seen.push([search, o.signal instanceof AbortSignal]);
++				return opts;
++			},
++		});
++		instance.prompt();
++		await vi.waitFor(() => expect(instance.loading).toBe(false));
++		input.emit('keypress', 'a', { name: 'a' });
++		await vi.waitFor(() => expect(seen.length).toBe(2));
++		expect(seen[1][0]).toBe('a');
++		expect(seen[1][1]).toBe(true);
++	});
++
++	test('debounce', async () => {
++		const input = new MockReadable();
++		const output = new MockWritable();
++		const spy = vi.fn(async () => opts);
++		const instance = new AutocompletePrompt({
++			input,
++			output,
++			render: () => 'foo',
++			options: spy,
++		});
++		instance.prompt();
++		await vi.waitFor(() => expect(instance.loading).toBe(false));
++		expect(spy).toHaveBeenCalledTimes(1);
++		input.emit('keypress', 'a', { name: 'a' });
++		input.emit('keypress', 'b', { name: 'b' });
++		expect(spy).toHaveBeenCalledTimes(1);
++		await vi.waitFor(() => expect(instance.userInput).toBe('ab'));
++		await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(2));
++	});
++
++	test('stale results are ignored, aborts previous', async () => {
++		const input = new MockReadable();
++		const output = new MockWritable();
++		const pending: Array<{ search: string; resolve: (v: any) => void; signal: AbortSignal }> = [];
++		const instance = new AutocompletePrompt({
++			input,
++			output,
++			render: () => 'foo',
++			debounceMs: 5,
++			options: (search: string, { signal }: { signal: AbortSignal }) =>
++				new Promise<{ value: string }[]>((resolve) => {
++					pending.push({ search, resolve, signal });
++				}),
++		});
++		instance.prompt();
++		await vi.waitFor(() => expect(pending.length).toBe(1));
++		input.emit('keypress', 'a', { name: 'a' });
++		await vi.waitFor(() => expect(pending.length).toBe(2));
++		expect(pending[0].signal.aborted).toBe(true);
++		// resolve newest first
++		pending[1].resolve([{ value: 'new' }]);
++		await vi.waitFor(() => expect(instance.filteredOptions).toEqual([{ value: 'new' }]));
++		pending[0].resolve([{ value: 'stale' }]);
++		await new Promise((r) => setTimeout(r, 20));
++		expect(instance.filteredOptions).toEqual([{ value: 'new' }]);
++	});
++
++	test('minSearchLength', async () => {
++		const input = new MockReadable();
++		const output = new MockWritable();
++		const spy = vi.fn(async () => opts);
++		const instance = new AutocompletePrompt({
++			input,
++			output,
++			render: () => 'foo',
++			minSearchLength: 3,
++			options: spy,
++		});
++		instance.prompt();
++		await vi.waitFor(() => expect(instance.loading).toBe(false));
++		expect(spy).toHaveBeenCalledTimes(1);
++		input.emit('keypress', 'a', { name: 'a' });
++		expect(instance.searchTooShort).toBe(true);
++		expect(instance.filteredOptions).toEqual([]);
++		expect(spy).toHaveBeenCalledTimes(1);
++		input.emit('keypress', 'b', { name: 'b' });
++		expect(instance.searchTooShort).toBe(true);
++		input.emit('keypress', 'c', { name: 'c' });
++		expect(instance.searchTooShort).toBe(false);
++		await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(2));
++		// empty always fetches
++		input.emit('keypress', '\u007f', { name: 'backspace' });
++		input.emit('keypress', '\u007f', { name: 'backspace' });
++		input.emit('keypress', '\u007f', { name: 'backspace' });
++		await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(3));
++		expect(instance.userInput).toBe('');
++	});
++
++	test('error handling + fallbackOptions', async () => {
++		const input = new MockReadable();
++		const output = new MockWritable();
++		const instance = new AutocompletePrompt({
++			input,
++			output,
++			render: () => 'foo',
++			fallbackOptions: [{ value: 'fallback' }],
++			options: async () => {
++				throw new Error('nope');
++			},
++		});
++		instance.prompt();
++		await vi.waitFor(() => expect(instance.loading).toBe(false));
++		expect(typeof instance.loadError).toBe('string');
++		expect(instance.loadError).toBe('nope');
++		expect(instance.filteredOptions).toEqual([{ value: 'fallback' }]);
++	});
++
++	test('retries with retryCount', async () => {
++		const input = new MockReadable();
++		const output = new MockWritable();
++		let calls = 0;
++		const instance = new AutocompletePrompt({
++			input,
++			output,
++			render: () => 'foo',
++			maxRetries: 2,
++			retryDelay: 10,
++			options: async () => {
++				calls++;
++				throw new Error('nope');
++			},
++		});
++		instance.prompt();
++		await vi.waitFor(() => expect(instance.loading).toBe(false));
++		expect(calls).toBe(3);
++		expect(instance.retryCount).toBe(2);
++		expect(instance.loadError).toBe('nope');
++	});
++
++	test('cacheResults avoids redundant fetches + clearCache', async () => {
++		const input = new MockReadable();
++		const output = new MockWritable();
++		const spy = vi.fn(async (search: string) => opts.filter((o) => o.value.includes(search)));
++		const instance = new AutocompletePrompt({
++			input,
++			output,
++			render: () => 'foo',
++			debounceMs: 5,
++			cacheResults: true,
++			options: spy,
++		});
++		instance.prompt();
++		await vi.waitFor(() => expect(instance.loading).toBe(false));
++		expect(spy).toHaveBeenCalledTimes(1);
++		input.emit('keypress', 'a', { name: 'a' });
++		await vi.waitFor(() => expect(instance.filteredOptions.length).toBe(2));
++		expect(spy).toHaveBeenCalledTimes(2);
++		input.emit('keypress', '\u007f', { name: 'backspace' });
++		await new Promise((r) => setTimeout(r, 30));
++		expect(spy).toHaveBeenCalledTimes(2);
++		expect(instance.filteredOptions).toEqual(opts);
++		instance.clearCache();
++		input.emit('keypress', 'a', { name: 'a' });
++		await vi.waitFor(() => expect(instance.filteredOptions.length).toBe(2));
++		input.emit('keypress', '\u007f', { name: 'backspace' });
++		await vi.waitFor(() => expect(spy.mock.calls.length).toBeGreaterThan(3));
++	});
++
++	test('staleWhileRevalidate', async () => {
++		const input = new MockReadable();
++		const output = new MockWritable();
++		let calls = 0;
++		let slow: ((v: any) => void) | undefined;
++		const instance = new AutocompletePrompt({
++			input,
++			output,
++			render: () => 'foo',
++			debounceMs: 5,
++			cacheResults: true,
++			staleWhileRevalidate: true,
++			options: async (search: string) => {
++				calls++;
++				if (search === '' && calls === 3) {
++					await new Promise((resolve) => {
++						slow = resolve;
++					});
++					return [{ value: 'refreshed' }];
++				}
++				return search === '' ? [{ value: 'old' }] : [{ value: 'new' }];
++			},
++		});
++		instance.prompt();
++		await vi.waitFor(() => expect(instance.filteredOptions).toEqual([{ value: 'old' }]));
++		expect(instance.loading).toBe(false);
++		expect(calls).toBe(1);
++		input.emit('keypress', 'x', { name: 'x' });
++		await vi.waitFor(() => expect(calls).toBe(2));
++		await vi.waitFor(() => expect(instance.filteredOptions).toEqual([{ value: 'new' }]));
++		input.emit('keypress', '\u007f', { name: 'backspace' });
++		// cache hit for '' -> immediate serve, background refetch
++		await vi.waitFor(() => expect(instance.loading).toBe(true));
++		expect(instance.filteredOptions).toEqual([{ value: 'old' }]);
++		slow?.([{ value: 'refreshed' }]);
++		await vi.waitFor(() => expect(instance.loading).toBe(false));
++		expect(instance.filteredOptions).toEqual([{ value: 'refreshed' }]);
++		expect(calls).toBe(3);
++	});
++
++	test('loadingMinDuration', async () => {
++		const input = new MockReadable();
++		const output = new MockWritable();
++		const instance = new AutocompletePrompt({
++			input,
++			output,
++			render: () => 'foo',
++			debounceMs: 5,
++			loadingMinDuration: 100,
++			options: async () => opts,
++		});
++		instance.prompt();
++		expect(instance.loading).toBe(true);
++		await new Promise((r) => setTimeout(r, 20));
++		expect(instance.loading).toBe(true);
++		expect(instance.filteredOptions).toEqual([]);
++		await vi.waitFor(() => expect(instance.loading).toBe(false), { timeout: 2000 });
++		expect(instance.filteredOptions).toEqual(opts);
++	});
++
++	test('abort error ignored', async () => {
++		const input = new MockReadable();
++		const output = new MockWritable();
++		const instance = new AutocompletePrompt({
++			input,
++			output,
++			render: () => 'foo',
++			options: async () => {
++				const err = new Error('aborted');
++				err.name = 'AbortError';
++				throw err;
++			},
++		});
++		instance.prompt();
++		await vi.waitFor(() => expect(instance.loading).toBe(false));
++		expect(instance.loadError).toBeUndefined();
++	});
++
++	test('submit resets state and aborts', async () => {
++		const input = new MockReadable();
++		const output = new MockWritable();
++		let captured: AbortSignal | undefined;
++		const instance = new AutocompletePrompt({
++			input,
++			output,
++			render: () => 'foo',
++			options: (_s: string, { signal }: { signal: AbortSignal }) => {
++				captured = signal;
++				return new Promise<{ value: string }[]>(() => {});
++			},
++		});
++		const p = instance.prompt();
++		input.emit('keypress', '', { name: 'return' });
++		await p;
++		expect(instance.loading).toBe(false);
++		expect(instance.loadError).toBeUndefined();
++		expect(instance.searchTooShort).toBe(false);
++		expect(instance.retryCount).toBe(0);
++		expect(captured?.aborted).toBe(true);
++	});
++});
++
++describe('async autocomplete edge cases', () => {
++	test('entering searchTooShort aborts in-flight fetch', async () => {
++		const input = new MockReadable();
++		const output = new MockWritable();
++		let signal: AbortSignal | undefined;
++		let resolveFetch: ((v: any) => void) | undefined;
++		const instance = new AutocompletePrompt({
++			input,
++			output,
++			render: () => 'foo',
++			debounceMs: 5,
++			minSearchLength: 3,
++			options: async (search: string, { signal: s }: { signal: AbortSignal }) => {
++				signal = s;
++				if (search === '') {
++					return [{ value: 'initial' }];
++				}
++				return new Promise<{ value: string }[]>((resolve) => {
++					resolveFetch = resolve;
++				});
++			},
++		});
++		instance.prompt();
++		await vi.waitFor(() => expect(instance.filteredOptions).toEqual([{ value: 'initial' }]));
++		input.emit('keypress', 'a', { name: 'a' });
++		input.emit('keypress', 'b', { name: 'b' });
++		input.emit('keypress', 'c', { name: 'c' });
++		await vi.waitFor(() => expect(instance.loading).toBe(true));
++		const inflight = signal;
++		input.emit('keypress', '\u007f', { name: 'backspace' });
++		input.emit('keypress', '\u007f', { name: 'backspace' });
++		expect(instance.searchTooShort).toBe(true);
++		expect(inflight?.aborted).toBe(true);
++		resolveFetch?.([{ value: 'too late' }]);
++		await new Promise((r) => setTimeout(r, 20));
++		expect(instance.filteredOptions).toEqual([]);
++	});
++
++	test('linear vs exponential backoff', async () => {
++		vi.useFakeTimers();
++		try {
++			const input = new MockReadable();
++			const output = new MockWritable();
++			let calls = 0;
++			const instance = new AutocompletePrompt({
++				input,
++				output,
++				render: () => 'foo',
++				maxRetries: 2,
++				retryDelay: 100,
++				retryBackoff: 'exponential',
++				options: async () => {
++					calls++;
++					throw new Error('boom');
++				},
++			});
++			instance.prompt();
++			await vi.advanceTimersByTimeAsync(0);
++			expect(calls).toBe(1);
++			expect(instance.loading).toBe(true);
++			await vi.advanceTimersByTimeAsync(99);
++			expect(calls).toBe(1);
++			await vi.advanceTimersByTimeAsync(1);
++			expect(calls).toBe(2);
++			expect(instance.retryCount).toBe(2);
++			await vi.advanceTimersByTimeAsync(199);
++			expect(calls).toBe(2);
++			await vi.advanceTimersByTimeAsync(1);
++			expect(calls).toBe(3);
++			expect(instance.retryCount).toBe(2);
++			await vi.advanceTimersByTimeAsync(1000);
++			expect(calls).toBe(3);
++			expect(instance.loading).toBe(false);
++			expect(instance.loadError).toBe('boom');
++		} finally {
++			vi.useRealTimers();
++		}
++	});
++
++	test('linear backoff uses constant delay', async () => {
++		vi.useFakeTimers();
++		try {
++			const input = new MockReadable();
++			const output = new MockWritable();
++			let calls = 0;
++			const instance = new AutocompletePrompt({
++				input,
++				output,
++				render: () => 'foo',
++				maxRetries: 2,
++				retryDelay: 100,
++				options: async () => {
++					calls++;
++					throw new Error('boom');
++				},
++			});
++			instance.prompt();
++			await vi.advanceTimersByTimeAsync(0);
++			await vi.advanceTimersByTimeAsync(100);
++			expect(calls).toBe(2);
++			await vi.advanceTimersByTimeAsync(100);
++			expect(calls).toBe(3);
++			await vi.advanceTimersByTimeAsync(100);
++			expect(calls).toBe(3);
++		} finally {
++			vi.useRealTimers();
++		}
++	});
++
++	test('retry keeps loading true', async () => {
++		vi.useFakeTimers();
++		try {
++			const input = new MockReadable();
++			const output = new MockWritable();
++			const instance = new AutocompletePrompt({
++				input,
++				output,
++				render: () => 'foo',
++				maxRetries: 3,
++				retryDelay: 50,
++				options: async () => {
++					throw new Error('boom');
++				},
++			});
++			instance.prompt();
++			await vi.advanceTimersByTimeAsync(0);
++			expect(instance.loading).toBe(true);
++			expect(instance.retryCount).toBe(1);
++			await vi.advanceTimersByTimeAsync(100);
++			expect(instance.loading).toBe(true);
++			expect(instance.retryCount).toBe(3);
++			await vi.advanceTimersByTimeAsync(50);
++			expect(instance.loading).toBe(false);
++			expect(instance.loadError).toBe('boom');
++			expect(instance.filteredOptions).toEqual([]);
++		} finally {
++			vi.useRealTimers();
++		}
++	});
++
++	test('new fetch cancels pending loadingMinDuration timer', async () => {
++		vi.useFakeTimers();
++		try {
++			const input = new MockReadable();
++			const output = new MockWritable();
++			let n = 0;
++			const instance = new AutocompletePrompt({
++				input,
++				output,
++				render: () => 'foo',
++				debounceMs: 10,
++				loadingMinDuration: 100,
++				options: async () => {
++					n++;
++					return [{ value: `option ${n}` }];
++				},
++			});
++			instance.prompt();
++			await vi.advanceTimersByTimeAsync(0);
++			expect(instance.loading).toBe(true);
++			expect(instance.filteredOptions).toEqual([]);
++			await vi.advanceTimersByTimeAsync(50);
++			input.emit('keypress', 'a', { name: 'a' });
++			await vi.advanceTimersByTimeAsync(20);
++			await vi.advanceTimersByTimeAsync(60);
++			expect(instance.loading).toBe(true);
++			await vi.advanceTimersByTimeAsync(50);
++			expect(instance.filteredOptions).toEqual([{ value: 'option 2' }]);
++			expect(instance.loading).toBe(false);
++		} finally {
++			vi.useRealTimers();
++		}
++	});
++
++	test('maxCacheSize evicts oldest entries', async () => {
++		const input = new MockReadable();
++		const output = new MockWritable();
++		const spy = vi.fn(async (search: string) => [{ value: search || 'empty' }]);
++		const instance = new AutocompletePrompt({
++			input,
++			output,
++			render: () => 'foo',
++			debounceMs: 5,
++			cacheResults: true,
++			maxCacheSize: 1,
++			options: spy,
++		});
++		instance.prompt();
++		await vi.waitFor(() => expect(instance.filteredOptions).toEqual([{ value: 'empty' }]));
++		input.emit('keypress', 'a', { name: 'a' });
++		await vi.waitFor(() => expect(instance.filteredOptions).toEqual([{ value: 'a' }]));
++		expect(spy).toHaveBeenCalledTimes(2);
++		// '' was evicted -> refetch
++		input.emit('keypress', '\u007f', { name: 'backspace' });
++		await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(3));
++	});
++
++	test('cancel resets transient state and aborts', async () => {
++		const input = new MockReadable();
++		const output = new MockWritable();
++		let signal: AbortSignal | undefined;
++		const instance = new AutocompletePrompt({
++			input,
++			output,
++			render: () => 'foo',
++			options: (_s: string, { signal: s }: { signal: AbortSignal }) => {
++				signal = s;
++				return new Promise<{ value: string }[]>(() => {});
++			},
++		});
++		const p = instance.prompt();
++		expect(instance.loading).toBe(true);
++		input.emit('keypress', '\x03', { name: 'c', ctrl: true });
++		await p;
++		expect(instance.loading).toBe(false);
++		expect(instance.loadError).toBeUndefined();
++		expect(instance.searchTooShort).toBe(false);
++		expect(instance.retryCount).toBe(0);
++		expect(signal?.aborted).toBe(true);
++	});
++
++	test('no render before prompt() is started', async () => {
++		const input = new MockReadable();
++		const output = new MockWritable();
++		const instance = new AutocompletePrompt({
++			input,
++			output,
++			render: () => 'foo',
++			options: async () => {
++				await new Promise((r) => setTimeout(r, 10));
++				return opts;
++			},
++		});
++		await new Promise((r) => setTimeout(r, 40));
++		expect(instance.options).toEqual(opts);
++		expect(instance.loading).toBe(false);
++		expect(output.buffer).toEqual([]);
++	});
++
++	test('non-thenable thenable-like custom object is awaited', async () => {
++		const input = new MockReadable();
++		const output = new MockWritable();
++		// A custom thenable (not a real promise) must be detected as async
++		const thenable = {} as Record<string, (resolve: (v: unknown) => void) => void>;
++		Object.defineProperty(thenable, 'then', {
++			value: (resolve: (v: unknown) => void) => {
++				setTimeout(() => resolve(opts), 5);
++			},
++		});
++		const instance = new AutocompletePrompt({
++			input,
++			output,
++			render: () => 'foo',
++			options: (() => thenable) as unknown as AutocompleteOptionsResolver<{
++				value: string;
++				label: string;
++			}>,
++		});
++		instance.prompt();
++		await vi.waitFor(() => expect(instance.options).toEqual(opts));
++	});
++});
++
++describe('async autocomplete initial input', () => {
++	test('initial search shorter than minSearchLength is not fetched', async () => {
++		const input = new MockReadable();
++		const output = new MockWritable();
++		const spy = vi.fn(async () => opts);
++		const instance = new AutocompletePrompt({
++			input,
++			output,
++			render: () => 'foo',
++			minSearchLength: 3,
++			initialUserInput: 'ab',
++			options: spy,
++		});
++		instance.prompt();
++		await new Promise((r) => setTimeout(r, 30));
++		expect(spy).toHaveBeenCalledTimes(1);
++		expect(instance.searchTooShort).toBe(true);
++		expect(instance.loading).toBe(false);
++		expect(instance.filteredOptions).toEqual([]);
++	});
++
++	test('initial search is fetched once', async () => {
++		const input = new MockReadable();
++		const output = new MockWritable();
++		const spy = vi.fn(async () => opts);
++		const instance = new AutocompletePrompt({
++			input,
++			output,
++			render: () => 'foo',
++			initialUserInput: 'a',
++			options: spy,
++		});
++		instance.prompt();
++		await vi.waitFor(() => expect(instance.loading).toBe(false));
++		expect(spy).toHaveBeenCalledTimes(1);
++		expect(instance.options).toEqual(opts);
++	});
++});
+diff --git a/packages/prompts/src/autocomplete.ts b/packages/prompts/src/autocomplete.ts
+index bb4dc69..b4a3ff9 100644
+--- a/packages/prompts/src/autocomplete.ts
++++ b/packages/prompts/src/autocomplete.ts
+@@ -1,5 +1,5 @@
+ import { styleText } from 'node:util';
+-import { AutocompletePrompt, settings } from '@clack/core';
++import { AutocompletePrompt, type AutocompleteRetryBackoff, settings } from '@clack/core';
+ import {
+ 	type CommonOptions,
+ 	S_BAR,
+@@ -41,6 +41,44 @@ function getSelectedOptions<T>(values: T[], options: Option<T>[]): Option<T>[] {
+ 	return results;
+ }
+ 
++interface AutocompleteStatusMessages {
++	prompt: {
++		loading: boolean;
++		searchTooShort: boolean;
++		filteredOptions: unknown[];
++	};
++	userInput: string;
++	minSearchLength?: number;
++	loadingMessage?: string;
++	noResultsMessage?: string;
++	style: (message: string) => string;
++}
++
++/**
++ * Renders the status line of an autocomplete prompt: a loading indicator while
++ * async options are in flight, a hint when the search is too short, or the
++ * no-results message.
++ */
++function getStatusMessages({
++	prompt,
++	userInput,
++	minSearchLength,
++	loadingMessage,
++	noResultsMessage,
++	style,
++}: AutocompleteStatusMessages): string[] {
++	if (prompt.loading) {
++		return [style(loadingMessage ?? 'Loading...')];
++	}
++	if (prompt.searchTooShort) {
++		return [style(`Type at least ${minSearchLength ?? 0} characters`)];
++	}
++	if (prompt.filteredOptions.length === 0 && userInput) {
++		return [style(noResultsMessage ?? 'No matches found')];
++	}
++	return [];
++}
++
+ interface AutocompleteSharedOptions<Value> extends CommonOptions {
+ 	/**
+ 	 * The message to display to the user.
+@@ -48,12 +86,71 @@ interface AutocompleteSharedOptions<Value> extends CommonOptions {
+ 	message: string;
+ 	/**
+ 	 * Available options for the autocomplete prompt.
++	 *
++	 * Can be a static list of options, a synchronous function returning a list of
++	 * options, or an async resolver to support search-as-you-type.
+ 	 */
+-	options: Option<Value>[] | ((this: AutocompletePrompt<Option<Value>>) => Option<Value>[]);
++	options:
++		| Option<Value>[]
++		| ((
++				this: AutocompletePrompt<Option<Value>>,
++				search: string,
++				opts: { signal: AbortSignal }
++		  ) => Option<Value>[] | Promise<Option<Value>[]>);
+ 	/**
+ 	 * Maximum number of items to display at once.
+ 	 */
+ 	maxItems?: number;
++	/**
++	 * Amount of time in milliseconds to wait after the last keystroke before
++	 * fetching async options. Defaults to 200ms.
++	 */
++	debounceMs?: number;
++	/**
++	 * Cache async results per search term to avoid redundant fetches.
++	 */
++	cacheResults?: boolean;
++	/**
++	 * Maximum amount of cached searches.
++	 */
++	maxCacheSize?: number;
++	/**
++	 * Minimum amount of characters required before fetching async options.
++	 */
++	minSearchLength?: number;
++	/**
++	 * Amount of times a failing async fetch is retried before surfacing an error.
++	 */
++	maxRetries?: number;
++	/**
++	 * Base delay in milliseconds between retries.
++	 */
++	retryDelay?: number;
++	/**
++	 * How the retry delay progresses. Defaults to `linear`.
++	 */
++	retryBackoff?: AutocompleteRetryBackoff;
++	/**
++	 * Serve cached results immediately while revalidating them in the background.
++	 * Requires `cacheResults` to be enabled.
++	 */
++	staleWhileRevalidate?: boolean;
++	/**
++	 * Options displayed when all retries for an async fetch have been exhausted.
++	 */
++	fallbackOptions?: Option<Value>[];
++	/**
++	 * Minimum amount of time in milliseconds the loading state is displayed for.
++	 */
++	loadingMinDuration?: number;
++	/**
++	 * Message displayed while async options are being fetched.
++	 */
++	loadingMessage?: string;
++	/**
++	 * Message displayed when the search yielded no results.
++	 */
++	noResultsMessage?: string;
+ 	/**
+ 	 * Placeholder text to display when no input is provided.
+ 	 */
+@@ -95,6 +192,16 @@ export const autocomplete = <Value>(opts: AutocompleteOptions<Value>) => {
+ 		input: opts.input,
+ 		output: opts.output,
+ 		validate: opts.validate,
++		debounceMs: opts.debounceMs,
++		cacheResults: opts.cacheResults,
++		maxCacheSize: opts.maxCacheSize,
++		minSearchLength: opts.minSearchLength,
++		maxRetries: opts.maxRetries,
++		retryDelay: opts.retryDelay,
++		retryBackoff: opts.retryBackoff,
++		staleWhileRevalidate: opts.staleWhileRevalidate,
++		fallbackOptions: opts.fallbackOptions,
++		loadingMinDuration: opts.loadingMinDuration,
+ 		render() {
+ 			const hasGuide = opts.withGuide ?? settings.withGuide;
+ 			// Title and message display
+@@ -162,11 +269,15 @@ export const autocomplete = <Value>(opts: AutocompleteOptions<Value>) => {
+ 								)
+ 							: '';
+ 
+-					// No matches message
+-					const noResults =
+-						this.filteredOptions.length === 0 && userInput
+-							? [`${guidePrefix}${styleText('yellow', 'No matches found')}`]
+-							: [];
++					// Status messages (loading, search too short, no matches)
++					const noResults = getStatusMessages({
++						prompt: this,
++						userInput,
++						minSearchLength: opts.minSearchLength,
++						loadingMessage: opts.loadingMessage,
++						noResultsMessage: opts.noResultsMessage,
++						style: (message) => `${guidePrefix}${styleText('yellow', message)}`,
++					});
+ 
+ 					const validationError =
+ 						this.state === 'error' ? [`${guidePrefix}${styleText('yellow', this.error)}`] : [];
+@@ -284,6 +395,16 @@ export const autocompleteMultiselect = <Value>(opts: AutocompleteMultiSelectOpti
+ 		signal: opts.signal,
+ 		input: opts.input,
+ 		output: opts.output,
++		debounceMs: opts.debounceMs,
++		cacheResults: opts.cacheResults,
++		maxCacheSize: opts.maxCacheSize,
++		minSearchLength: opts.minSearchLength,
++		maxRetries: opts.maxRetries,
++		retryDelay: opts.retryDelay,
++		retryBackoff: opts.retryBackoff,
++		staleWhileRevalidate: opts.staleWhileRevalidate,
++		fallbackOptions: opts.fallbackOptions,
++		loadingMinDuration: opts.loadingMinDuration,
+ 		render() {
+ 			// Title and symbol
+ 			const title = `${styleText('gray', S_BAR)}\n${symbol(this.state)}  ${opts.message}\n`;
+@@ -327,11 +448,15 @@ export const autocompleteMultiselect = <Value>(opts: AutocompleteMultiSelectOpti
+ 						`${styleText('dim', 'Type:')} to search`,
+ 					];
+ 
+-					// No results message
+-					const noResults =
+-						this.filteredOptions.length === 0 && userInput
+-							? [`${styleText(barStyle, S_BAR)}  ${styleText('yellow', 'No matches found')}`]
+-							: [];
++					// Status messages (loading, search too short, no matches)
++					const noResults = getStatusMessages({
++						prompt: this,
++						userInput,
++						minSearchLength: opts.minSearchLength,
++						loadingMessage: opts.loadingMessage,
++						noResultsMessage: opts.noResultsMessage,
++						style: (message) => `${styleText(barStyle, S_BAR)}  ${styleText('yellow', message)}`,
++					});
+ 
+ 					const errorMessage =
+ 						this.state === 'error'
+diff --git a/packages/prompts/test/autocomplete-async.test.ts b/packages/prompts/test/autocomplete-async.test.ts
+new file mode 100644
+index 0000000..f45acdd
+--- /dev/null
++++ b/packages/prompts/test/autocomplete-async.test.ts
+@@ -0,0 +1,108 @@
++import { describe, expect, test, vi } from 'vitest';
++import { autocomplete, autocompleteMultiselect } from '../src/autocomplete.js';
++import { MockReadable, MockWritable } from './test-utils.js';
++
++const options = [
++	{ value: 'apple', label: 'Apple' },
++	{ value: 'banana', label: 'Banana' },
++];
++
++describe('async autocomplete wrapper', () => {
++	test('passes through async options and shows loading message', async () => {
++		const input = new MockReadable();
++		const output = new MockWritable();
++		const spy = vi.fn(async (search: string, _opts: { signal: AbortSignal }) => {
++			await new Promise((r) => setTimeout(r, 20));
++			return options.filter((o) => o.label.toLowerCase().includes(search));
++		});
++		const result = autocomplete({
++			message: 'Select a fruit',
++			options: spy,
++			debounceMs: 10,
++			loadingMessage: 'Searching...',
++			input,
++			output,
++		});
++		expect(output.buffer.join('\n')).toContain('Searching...');
++		await vi.waitFor(() => expect(output.buffer.join('\n')).toContain('Apple'));
++		input.emit('keypress', '', { name: 'return' });
++		const value = await result;
++		expect(value).toBe('apple');
++		expect(spy).toHaveBeenCalled();
++		expect(spy.mock.calls[0][0]).toBe('');
++		expect(spy.mock.calls[0][1]).toHaveProperty('signal');
++	});
++
++	test('shows type at least N characters', async () => {
++		const input = new MockReadable();
++		const output = new MockWritable();
++		const result = autocomplete({
++			message: 'Select a fruit',
++			options: async () => options,
++			minSearchLength: 3,
++			debounceMs: 5,
++			input,
++			output,
++		});
++		input.emit('keypress', 'a', { name: 'a' });
++		expect(output.buffer.join('\n')).toContain('Type at least 3 characters');
++		input.emit('keypress', '', { name: 'return' });
++		await result;
++	});
++
++	test('honors noResultsMessage', async () => {
++		const input = new MockReadable();
++		const output = new MockWritable();
++		const result = autocomplete({
++			message: 'Select a fruit',
++			options: async () => [],
++			debounceMs: 5,
++			noResultsMessage: 'Nothing here',
++			input,
++			output,
++		});
++		input.emit('keypress', 'z', { name: 'z' });
++		await vi.waitFor(() => expect(output.buffer.join('\n')).toContain('Nothing here'));
++		input.emit('keypress', '', { name: 'return' });
++		await result;
++	});
++
++	test('multiselect passes through async options', async () => {
++		const input = new MockReadable();
++		const output = new MockWritable();
++		const result = autocompleteMultiselect({
++			message: 'Select fruits',
++			options: async () => options,
++			cacheResults: true,
++			maxCacheSize: 10,
++			maxRetries: 1,
++			retryDelay: 5,
++			retryBackoff: 'exponential',
++			fallbackOptions: [{ value: 'fallback' }],
++			loadingMinDuration: 0,
++			input,
++			output,
++		});
++		await vi.waitFor(() => expect(output.buffer.join('\n')).toContain('Apple'));
++		input.emit('keypress', '', { name: 'return' });
++		await result;
++	});
++
++	test('multiselect shows loading + too short', async () => {
++		const input = new MockReadable();
++		const output = new MockWritable();
++		const result = autocompleteMultiselect({
++			message: 'Select fruits',
++			options: async () => options,
++			minSearchLength: 2,
++			loadingMessage: 'Hold on',
++			input,
++			output,
++		});
++		expect(output.buffer.join('\n')).toContain('Hold on');
++		input.emit('keypress', 'a', { name: 'a' });
++		expect(output.buffer.join('\n')).toContain('Type at least 2 characters');
++		input.emit('keypress', '', { name: 'return' });
++		await result;
++	});
++});

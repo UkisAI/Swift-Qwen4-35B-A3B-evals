@@ -1,0 +1,775 @@
+diff --git a/ast/astutil/walk.go b/ast/astutil/walk.go
+index 19068cb..88a7781 100644
+--- a/ast/astutil/walk.go
++++ b/ast/astutil/walk.go
+@@ -196,6 +196,9 @@ func walkExpr(expr ast.Expr, f WalkFunc) error {
+ 	case *ast.ParenExpr:
+ 		return walkExpr(expr.SubExpr, f)
+ 	case *ast.FuncExpr:
++		if err := walkExprs(expr.ParamExprs, f); err != nil {
++			return err
++		}
+ 		return walkStmt(expr.Stmt, f)
+ 	case *ast.LetsExpr:
+ 		if err := walkExprs(expr.LHSS, f); err != nil {
+diff --git a/ast/expr.go b/ast/expr.go
+index 939ab8f..1a78626 100644
+--- a/ast/expr.go
++++ b/ast/expr.go
+@@ -135,7 +135,11 @@ type FuncExpr struct {
+ 	Name   string
+ 	Stmt   Stmt
+ 	Params []string
+-	VarArg bool
++	// ParamExprs provides the default argument values of the parameters.
++	// The values are in the order of the parameters, a nil value means that
++	// the parameter has no default argument value.
++	ParamExprs []Expr
++	VarArg     bool
+ }
+ 
+ // LetsExpr provide multiple expression of let.
+diff --git a/parser/defaultargs.go b/parser/defaultargs.go
+new file mode 100644
+index 0000000..452602e
+--- /dev/null
++++ b/parser/defaultargs.go
+@@ -0,0 +1,400 @@
++package parser
++
++import (
++	"reflect"
++	"strings"
++
++	"github.com/mattn/anko/ast"
++)
++
++// invalidDefaultArgs is the message of the parse error that is returned for
++// an invalid declaration of a default argument value.
++const invalidDefaultArgs = "invalid default argument declaration"
++
++// scannerState is a snapshot of the read position of a Scanner.
++type scannerState struct {
++	offset   int
++	lineHead int
++	line     int
++}
++
++// state returns a snapshot of the current read position of the scanner.
++func (s *Scanner) state() scannerState {
++	return scannerState{offset: s.offset, lineHead: s.lineHead, line: s.line}
++}
++
++// restore resets the read position of the scanner to a saved state.
++func (s *Scanner) restore(state scannerState) {
++	s.offset = state.offset
++	s.lineHead = state.lineHead
++	s.line = state.line
++}
++
++// defaultArgsScanner scans the source for the default argument values of the
++// parameter lists of function declarations.
++//
++// The parser that is generated for the language does not know about default
++// argument values, so the values are scanned before parsing: they are parsed
++// here and removed from the source that is handed to the parser. The source
++// that is handed to the parser has the same length as the original source,
++// the removed characters are replaced with blanks, so all positions are kept.
++type defaultArgsScanner struct {
++	src    []rune // source that is scanned
++	out    []rune // source without the default argument values, nil if unchanged
++	s      *Scanner
++	values map[ast.Position][]ast.Expr
++}
++
++// extractDefaultArgs scans src for default argument values in the parameter
++// lists of function declarations. It returns the source to parse, the parsed
++// default argument values for every function declaration that has at least
++// one of them, keyed by the position of the func keyword, and an error when
++// the declarations of the default argument values are invalid.
++func extractDefaultArgs(src []rune) ([]rune, map[ast.Position][]ast.Expr, *Error) {
++	if !hasFuncKeyword(src) {
++		// there can not be a parameter list without the func keyword
++		return src, nil, nil
++	}
++
++	d := &defaultArgsScanner{src: src, s: &Scanner{src: src}}
++
++	for {
++		tok, _, pos, err := d.s.Scan()
++		if err != nil || tok == EOF {
++			break
++		}
++		if tok != FUNC {
++			continue
++		}
++		// the position to continue scanning when what follows the keyword
++		// is not the parameter list of a function declaration
++		resume := d.s.state()
++		found, derr := d.scanParams(pos)
++		if derr != nil {
++			return nil, nil, derr
++		}
++		if !found {
++			d.s.restore(resume)
++		}
++	}
++
++	if len(d.values) == 0 {
++		return src, nil, nil
++	}
++	return d.out, d.values, nil
++}
++
++// hasFuncKeyword reports whether src contains the func keyword.
++func hasFuncKeyword(src []rune) bool {
++	return strings.Contains(string(src), "func")
++}
++
++// scanParams scans the parameter list of the function declaration that
++// starts at funcPos. It returns true when a parameter list with at least one
++// default argument value was scanned, and an error when the declaration of
++// the default argument values is invalid.
++func (d *defaultArgsScanner) scanParams(funcPos ast.Position) (bool, *Error) {
++	// the name of the function is optional
++	tok, _, _, err := d.s.Scan()
++	if err != nil {
++		return false, nil
++	}
++	if tok == IDENT {
++		tok, _, _, err = d.s.Scan()
++		if err != nil {
++			return false, nil
++		}
++	}
++	if tok != '(' {
++		return false, nil
++	}
++
++	values := []ast.Expr{}
++	hasDefault := false
++
++	for {
++		tok, _, _, err := d.s.Scan()
++		for err == nil && tok == '\n' {
++			// newlines are allowed in a parameter list
++			tok, _, _, err = d.s.Scan()
++		}
++		if err != nil {
++			return false, nil
++		}
++
++		switch tok {
++		case ')':
++			if hasDefault {
++				d.record(funcPos, values)
++			}
++			return true, nil
++
++		case ',':
++			// separator between the parameters
++			continue
++
++		case VARARG:
++			// a variadic parameter can not have a default argument value
++			state := d.s.state()
++			tok, _, pos, err := d.s.Scan()
++			if err != nil {
++				return false, nil
++			}
++			if tok == '=' {
++				return false, &Error{Message: invalidDefaultArgs, Pos: pos, Fatal: true}
++			}
++			d.s.restore(state)
++			// the variadic parameter must be the last parameter
++			tok, _, _, err = d.s.Scan()
++			if err != nil || tok != ')' {
++				return false, nil
++			}
++			if hasDefault {
++				d.record(funcPos, values)
++			}
++			return true, nil
++
++		case IDENT:
++			// look for a default argument value
++			state := d.s.state()
++			tok, _, pos, err := d.s.Scan()
++			if err != nil {
++				return false, nil
++			}
++			switch tok {
++			case '=', ',', ')', VARARG:
++			default:
++				// not a parameter list
++				return false, nil
++			}
++			if tok != '=' {
++				if hasDefault && tok != VARARG {
++					// a fixed parameter with a default argument value can not
++					// be followed by a fixed parameter without one
++					return false, &Error{Message: invalidDefaultArgs, Pos: pos, Fatal: true}
++				}
++				d.s.restore(state)
++				values = append(values, nil)
++				continue
++			}
++			expr, ok, derr := d.scanValue(state)
++			if derr != nil {
++				return false, derr
++			}
++			if !ok {
++				return false, nil
++			}
++			values = append(values, expr)
++			hasDefault = true
++
++		default:
++			// not a parameter list
++			return false, nil
++		}
++	}
++}
++
++// scanValue scans the value of a default argument value. It starts after the
++// equal sign of the parameter and stops at the comma or the parenthesis that
++// ends the parameter. The value is returned without the blanks around it and
++// it is removed from the source that is handed to the parser.
++func (d *defaultArgsScanner) scanValue(paramState scannerState) (ast.Expr, bool, *Error) {
++	// find the first character of the value
++	d.s.skipBlank()
++	start := d.s.offset
++	valuePos := d.s.pos()
++
++	// find the end of the value
++	depth := 0
++	end := -1
++	for {
++		state := d.s.state()
++		tok, _, _, err := d.s.Scan()
++		if err != nil || tok == EOF {
++			return nil, false, nil
++		}
++		if depth == 0 && (tok == ',' || tok == ')') {
++			end = state.offset
++			// the scanner reads the end of the parameter list again
++			d.s.restore(state)
++			break
++		}
++		switch tok {
++		case '(', '[', '{':
++			depth++
++		case ')', ']', '}':
++			depth--
++			if depth < 0 {
++				return nil, false, nil
++			}
++		}
++	}
++
++	if end <= start {
++		// there is no value
++		return nil, false, nil
++	}
++
++	// remove the value from the source that is handed to the parser,
++	// newlines are kept so that the positions are not changed
++	if d.out == nil {
++		d.out = make([]rune, len(d.src))
++		copy(d.out, d.src)
++	}
++	for i := paramState.offset; i < end; i++ {
++		if d.src[i] != '\n' {
++			d.out[i] = ' '
++		}
++	}
++
++	expr, ok, derr := parseDefaultExpr(d.src[start:end], valuePos)
++	if !ok {
++		return nil, false, derr
++	}
++	return expr, true, nil
++}
++
++// record saves the default argument values of a parameter list. The values
++// are kept in the order of the parameters, a nil value means that the
++// parameter has no default argument value.
++func (d *defaultArgsScanner) record(funcPos ast.Position, values []ast.Expr) {
++	if d.values == nil {
++		d.values = map[ast.Position][]ast.Expr{}
++	}
++	d.values[funcPos] = values
++}
++
++// parseDefaultExpr parses the source of a single default argument value.
++// The start position of the source is used to restore the positions of the
++// parsed expression.
++func parseDefaultExpr(src []rune, start ast.Position) (ast.Expr, bool, *Error) {
++	begin := 0
++	for begin < len(src) && (isBlank(src[begin]) || src[begin] == '\n') {
++		begin++
++	}
++	end := len(src)
++	for end > begin && (isBlank(src[end-1]) || src[end-1] == '\n') {
++		end--
++	}
++	if begin >= end {
++		return nil, false, nil
++	}
++
++	stmt, err := ParseSrc(string(src[begin:end]))
++	if err != nil {
++		if perr, ok := err.(*Error); ok {
++			return nil, false, perr
++		}
++		return nil, false, &Error{Message: err.Error(), Pos: start, Fatal: true}
++	}
++
++	expr, ok := exprFromStmt(stmt)
++	if !ok {
++		return nil, false, &Error{Message: "syntax error", Pos: start, Fatal: true}
++	}
++
++	if begin == 0 && start.Line > 0 {
++		// the positions of the expression are relative to the value,
++		// they can be moved to the positions in the source
++		fixPositions(expr, start)
++	}
++	return expr, true, nil
++}
++
++// exprFromStmt returns the expression of a statement.
++func exprFromStmt(stmt ast.Stmt) (ast.Expr, bool) {
++	stmts, ok := stmt.(*ast.StmtsStmt)
++	if !ok || len(stmts.Stmts) != 1 {
++		return nil, false
++	}
++	switch stmt := stmts.Stmts[0].(type) {
++	case *ast.ExprStmt:
++		return stmt.Expr, true
++	case *ast.LetsStmt:
++		return &ast.LetsExpr{LHSS: stmt.LHSS, RHSS: stmt.RHSS}, true
++	}
++	return nil, false
++}
++
++// fixPositions moves the positions of the expressions of a default argument
++// value to the positions they have in the source they were scanned from.
++func fixPositions(expr ast.Expr, start ast.Position) {
++	walkAST(expr, func(node interface{}) {
++		pos, ok := node.(ast.Pos)
++		if !ok {
++			return
++		}
++		fixed := pos.Position()
++		fixed.Line += start.Line - 1
++		if fixed.Line == start.Line {
++			fixed.Column += start.Column - 1
++		}
++		pos.SetPosition(fixed)
++	})
++}
++
++// attachDefaultArgs sets the default argument values of the functions of a
++// statement.
++func attachDefaultArgs(stmt ast.Stmt, values map[ast.Position][]ast.Expr) {
++	walkAST(stmt, func(node interface{}) {
++		funcExpr, ok := node.(*ast.FuncExpr)
++		if !ok {
++			return
++		}
++		if exprs, ok := values[funcExpr.Position()]; ok {
++			funcExpr.ParamExprs = exprs
++		}
++	})
++}
++
++var posType = reflect.TypeOf((*ast.Pos)(nil)).Elem()
++
++// isTree reports whether the values of the type are parts of the syntax tree.
++func isTree(t reflect.Type) bool {
++	switch t.Kind() {
++	case reflect.Interface:
++		return t.Implements(posType)
++	case reflect.Ptr, reflect.Slice, reflect.Array:
++		return isTree(t.Elem())
++	}
++	return false
++}
++
++// walkAST calls f for the node and for all the nodes below it.
++func walkAST(node interface{}, f func(interface{})) {
++	if node == nil {
++		return
++	}
++	f(node)
++
++	value := reflect.ValueOf(node)
++	if value.Kind() != reflect.Ptr || value.IsNil() {
++		return
++	}
++	walkValue(value.Elem(), f)
++}
++
++// walkValue calls f for the nodes of the fields of a node of the syntax tree.
++func walkValue(value reflect.Value, f func(interface{})) {
++	switch value.Kind() {
++	case reflect.Interface:
++		if !value.IsNil() {
++			walkAST(value.Elem().Interface(), f)
++		}
++	case reflect.Slice, reflect.Array:
++		for i := 0; i < value.Len(); i++ {
++			item := value.Index(i)
++			if item.Kind() == reflect.Interface && !item.IsNil() {
++				walkAST(item.Elem().Interface(), f)
++			}
++		}
++	case reflect.Struct:
++		valueType := value.Type()
++		for i := 0; i < value.NumField(); i++ {
++			field := value.Field(i)
++			if isTree(valueType.Field(i).Type) {
++				walkValue(field, f)
++			}
++		}
++	}
++}
+diff --git a/parser/lexer.go b/parser/lexer.go
+index 4a9e6c1..531c2d2 100644
+--- a/parser/lexer.go
++++ b/parser/lexer.go
+@@ -587,10 +587,25 @@ func (l *Lexer) Error(msg string) {
+ 
+ // Parse provides way to parse the code using Scanner.
+ func Parse(s *Scanner) (ast.Stmt, error) {
++	// the default argument values are parsed before the code is parsed,
++	// so that the parser does not have to know about them
++	src, values, err := extractDefaultArgs(s.src)
++	if err != nil {
++		return nil, err
++	}
++
++	code := s.src
++	s.src = src
++	defer func() { s.src = code }()
++
+ 	l := Lexer{s: s}
+ 	if yyParse(&l) != 0 {
+ 		return nil, l.e
+ 	}
++
++	if len(values) > 0 {
++		attachDefaultArgs(l.stmt, values)
++	}
+ 	return l.stmt, l.e
+ }
+ 
+diff --git a/parser/parser.go.y b/parser/parser.go.y
+index 2998fed..d2c0ec3 100644
+--- a/parser/parser.go.y
++++ b/parser/parser.go.y
+@@ -481,6 +481,10 @@ expr :
+ 		$$ = &ast.NilCoalescingOpExpr{LHS: $1, RHS: $3}
+ 		$$.SetPosition($1.Position())
+ 	}
++/* the parameter lists of the functions can have default argument values,
++   like "func a(b, c = 1)". The generated parser does not know about them,
++   the values are scanned and removed from the source before it is parsed,
++   see defaultargs.go. */
+ 	| FUNC '(' expr_idents ')' '{' compstmt '}'
+ 	{
+ 		$$ = &ast.FuncExpr{Params: $3, Stmt: $6}
+diff --git a/vm/vmDefaultArgs_test.go b/vm/vmDefaultArgs_test.go
+new file mode 100644
+index 0000000..b314220
+--- /dev/null
++++ b/vm/vmDefaultArgs_test.go
+@@ -0,0 +1,139 @@
++package vm
++
++import (
++	"fmt"
++	"testing"
++
++	"github.com/mattn/anko/ast"
++	"github.com/mattn/anko/parser"
++)
++
++// TestDefaultArgumentValuesRun runs the tests for the default argument values.
++func TestDefaultArgumentValuesRun(t *testing.T) {
++	t.Parallel()
++
++	tests := []Test{
++		// the arguments of the parameters with a default argument value can be
++		// left out of the call
++		{Script: `func a(b, c = 2) { return b + c }; a(1)`, RunOutput: int64(3)},
++		{Script: `func a(b, c = 2) { return b + c }; a(1, 5)`, RunOutput: int64(6)},
++		{Script: `func a(b = 1) { return b }; a()`, RunOutput: int64(1)},
++		{Script: `func a(b = 1) { return b }; a(2)`, RunOutput: int64(2)},
++		{Script: `func a(b = 1, c = 2) { return b + c }; a()`, RunOutput: int64(3)},
++		{Script: `func a(b = 1, c = 2) { return b + c }; a(10)`, RunOutput: int64(12)},
++		{Script: `func a(b = 1, c = 2) { return b + c }; a(10, 20)`, RunOutput: int64(30)},
++		{Script: `func a(b, c = 2, d = 3) { return [b, c, d] }; a(1)`, RunOutput: []interface{}{int64(1), int64(2), int64(3)}},
++		{Script: `func a(b, c, d = 3) { return [b, c, d] }; a(1, 2)`, RunOutput: []interface{}{int64(1), int64(2), int64(3)}},
++
++		// the default argument values are run at call time, from left to right,
++		// so they can use the parameters that are already defined
++		{Script: `func a(b, c = b * 2, d = c + 1) { return [b, c, d] }; a(2)`, RunOutput: []interface{}{int64(2), int64(4), int64(5)}},
++		{Script: `func a(b = 1, c = b + 1, d = c + 1) { return [b, c, d] }; a()`, RunOutput: []interface{}{int64(1), int64(2), int64(3)}},
++
++		// the default argument values can use the visible variables
++		{Script: `x = 5; func a(b = x) { return b }; a()`, RunOutput: int64(5)},
++		{Script: `x = 1; func a(b = x) { return b }; c = a(); x = 2; d = a()`, RunOutput: int64(2), Output: map[string]interface{}{"c": int64(1), "d": int64(2)}},
++
++		// the values of the default arguments are values like any other value
++		{Script: `func a(b = "x") { return b }; a()`, RunOutput: "x"},
++		{Script: `func a(b = nil) { return b }; a()`, RunOutput: nil},
++		{Script: `func a(b = [1, 2]) { return b[1] }; a()`, RunOutput: int64(2)},
++		{Script: `func a(b = {"c": 5}) { return b.c }; a()`, RunOutput: int64(5)},
++		{Script: `func a(b = 1 + 2 * 3) { return b }; a()`, RunOutput: int64(7)},
++		{Script: `func a(b = func() { return 7 }()) { return b }; a()`, RunOutput: int64(7)},
++		{Script: `func a(b = 1) { return func() { return b } }; a()()`, RunOutput: int64(1)},
++
++		// a variadic parameter can follow the parameters with default argument values
++		{Script: `func a(b, c = 2, d...) { return [b, c, d] }; a(1)`, RunOutput: []interface{}{int64(1), int64(2), []interface{}{}}},
++		{Script: `func a(b, c = 2, d...) { return [b, c, d] }; a(1, 3)`, RunOutput: []interface{}{int64(1), int64(3), []interface{}{}}},
++		{Script: `func a(b, c = 2, d...) { return [b, c, d] }; a(1, 3, 4, 5)`, RunOutput: []interface{}{int64(1), int64(3), []interface{}{int64(4), int64(5)}}},
++		{Script: `func a(b = 1, c...) { return [b, c] }; c()`, RunError: fmt.Errorf("undefined symbol 'c'")},
++		{Script: `func a(b = 1, c...) { return [b, c] }; a()`, RunOutput: []interface{}{int64(1), []interface{}{}}},
++		{Script: `func a(b = 1, c...) { return [b, c] }; a(2, 3, 4)`, RunOutput: []interface{}{int64(2), []interface{}{int64(3), int64(4)}}},
++
++		// anonymous functions and calls of them
++		{Script: `b = func(c, d = 3) { return c * d }; b(2)`, RunOutput: int64(6)},
++		{Script: `func(c, d = 3) { return c * d }(2)`, RunOutput: int64(6)},
++		{Script: `func(c, d = 3) { return c * d }(2, 4)`, RunOutput: int64(8)},
++
++		// functions that do not have default argument values
++		{Script: `func a(b, c) { return b + c }; a(1, 2)`, RunOutput: int64(3)},
++		{Script: `func a(b, c) { return b + c }; a(1)`, RunError: fmt.Errorf("function wants 2 arguments but received 1")},
++		{Script: `func a(b...) { return b }; a(1, 2)`, RunOutput: []interface{}{int64(1), int64(2)}},
++		{Script: `func a(b, c...) { return c }; a(1)`, RunOutput: []interface{}{}},
++
++		// the default argument values are used by the calls of the function too
++		{Script: `func fib(n, acc = 0) { if n < 2 { return acc }; return fib(n - 1, acc + n) }; fib(10)`, RunOutput: int64(54)},
++		{Script: `func a(b = 1) { return func(c = b + 1) { return c } }; a()()`, RunOutput: int64(2)},
++		{Script: `func a(b = 1) { return func(c = b + 1) { return c } }; a()(10)`, RunOutput: int64(10)},
++		{Script: `module m { func a(b = 4) { return b } }; m.a()`, RunOutput: int64(4)},
++
++		// errors
++		{Script: `func a(b = 1) { return b }; a(1, 2)`, RunError: fmt.Errorf("function wants 1 arguments but received 2")},
++		{Script: `func a(b, c = 2) { return b + c }; a()`, RunError: fmt.Errorf("function wants 2 arguments but received 0")},
++		{Script: `func a(b = c) { return b }; a()`, RunError: fmt.Errorf("undefined symbol 'c'")},
++	}
++
++	runTests(t, tests, nil, nil)
++}
++
++// TestInvalidDefaultArgumentDeclarations runs the tests for the declarations
++// of default argument values that are not allowed.
++func TestInvalidDefaultArgumentDeclarations(t *testing.T) {
++	t.Parallel()
++
++	tests := []Test{
++		// a parameter with a default argument value can not be followed by
++		// a parameter without one
++		{Script: `func a(b = 1, c) { return b }`, ParseError: fmt.Errorf("invalid default argument declaration")},
++		{Script: `func a(b, c = 1, d) { return b }`, ParseError: fmt.Errorf("invalid default argument declaration")},
++		{Script: `func a(b = 1, c = 2, d) { return b }`, ParseError: fmt.Errorf("invalid default argument declaration")},
++		{Script: `func(c, d = 1, e) { return c }`, ParseError: fmt.Errorf("invalid default argument declaration")},
++
++		// a variadic parameter can not have a default argument value
++		{Script: `func a(b... = 1) { return b }`, ParseError: fmt.Errorf("invalid default argument declaration")},
++		{Script: `func a(b, c = 1, d... = 2) { return b }`, ParseError: fmt.Errorf("invalid default argument declaration")},
++
++		// a default argument value has to be an expression
++		{Script: `func a(b = ) { return b }`, ParseError: fmt.Errorf("syntax error")},
++		{Script: `func a(b = 1 +) { return b }`, ParseError: fmt.Errorf("syntax error")},
++		{Script: `func a(b = , c = 1) { return b }`, ParseError: fmt.Errorf("syntax error")},
++	}
++
++	runTests(t, tests, nil, nil)
++}
++
++// TestDefaultArgumentValuesTree checks the syntax tree of the default argument
++// values of a function.
++func TestDefaultArgumentValuesTree(t *testing.T) {
++	t.Parallel()
++
++	stmt, err := parser.ParseSrc("func a(b, c = 1, d = 2) { return b }")
++	if err != nil {
++		t.Fatalf("ParseSrc error - received: %v", err)
++	}
++
++	var funcExpr *ast.FuncExpr
++	for _, stmt := range stmt.(*ast.StmtsStmt).Stmts {
++		exprStmt, ok := stmt.(*ast.ExprStmt)
++		if !ok {
++			t.Fatalf("statement is not an expression statement - received: %v", stmt)
++		}
++		funcExpr, ok = exprStmt.Expr.(*ast.FuncExpr)
++		if !ok {
++			t.Fatalf("expression is not a function - received: %v", exprStmt.Expr)
++		}
++	}
++
++	if len(funcExpr.ParamExprs) != len(funcExpr.Params) {
++		t.Fatalf("parameter values are not for every parameter - received: %v - expected: %v", len(funcExpr.ParamExprs), len(funcExpr.Params))
++	}
++	for i, expr := range funcExpr.ParamExprs {
++		if i < 1 && expr != nil {
++			t.Errorf("parameter %v has a default argument value - received: %v", funcExpr.Params[i], expr)
++		}
++		if i > 0 && expr == nil {
++			t.Errorf("parameter %v has no default argument value", funcExpr.Params[i])
++		}
++	}
++}
+diff --git a/vm/vmExprFunction.go b/vm/vmExprFunction.go
+index 37c15d9..b0e7138 100644
+--- a/vm/vmExprFunction.go
++++ b/vm/vmExprFunction.go
+@@ -13,18 +13,44 @@ import (
+ func (runInfo *runInfoStruct) funcExpr() {
+ 	funcExpr := runInfo.expr.(*ast.FuncExpr)
+ 
++	// number of parameters of the function
++	numParams := len(funcExpr.Params)
++	// number of the parameters that are not the variadic one
++	numFixed := numParams
++	if funcExpr.VarArg {
++		numFixed--
++	}
++	// number of parameters without a default argument value
++	numRequired := numFixed
++	// number of parameters with a default argument value
++	numOptional := 0
++	for i := 0; i < numFixed; i++ {
++		if i < len(funcExpr.ParamExprs) && funcExpr.ParamExprs[i] != nil {
++			numRequired = i
++			numOptional = numFixed - i
++			break
++		}
++	}
++	// the parameters with a default argument value are received in a slice,
++	// as the variadic parameter is, so that a call can leave them out
++	numVariadic := funcExpr.VarArg || numOptional > 0
++
+ 	// create the inTypes needed by reflect.FuncOf
+-	inTypes := make([]reflect.Type, len(funcExpr.Params)+1)
++	inTypes := make([]reflect.Type, numRequired+2)
+ 	// for runVMFunction first arg is always context
+ 	inTypes[0] = contextType
+ 	for i := 1; i < len(inTypes); i++ {
+ 		inTypes[i] = reflectValueType
+ 	}
+-	if funcExpr.VarArg {
++	if numVariadic {
++		// the last arg has the values of the parameters with a default
++		// argument value, and of the variadic parameter when there is one
+ 		inTypes[len(inTypes)-1] = interfaceSliceType
++	} else {
++		inTypes = inTypes[:len(inTypes)-1]
+ 	}
+ 	// create funcType, output is always slice of reflect.Type with two values
+-	funcType := reflect.FuncOf(inTypes, []reflect.Type{reflectValueType, reflectValueType}, funcExpr.VarArg)
++	funcType := reflect.FuncOf(inTypes, []reflect.Type{reflectValueType, reflectValueType}, numVariadic)
+ 
+ 	// for adding env into saved function
+ 	envFunc := runInfo.env
+@@ -34,28 +60,58 @@ func (runInfo *runInfoStruct) funcExpr() {
+ 	// returns slice of reflect.Type with two values:
+ 	// return value of the function and error value of the run
+ 	runVMFunction := func(in []reflect.Value) []reflect.Value {
+-		runInfo := runInfoStruct{ctx: in[0].Interface().(context.Context), options: runInfo.options, env: envFunc.NewEnv(), stmt: funcExpr.Stmt, rv: nilValue}
++		newEnv := envFunc.NewEnv()
++		runInfo := runInfoStruct{ctx: in[0].Interface().(context.Context), options: runInfo.options, env: newEnv, stmt: funcExpr.Stmt, rv: nilValue}
+ 
+-		// add Params to newEnv, except last Params
+-		for i := 0; i < len(funcExpr.Params)-1; i++ {
++		// add Params to newEnv, except the ones with a default argument value
++		for i := 0; i < numRequired; i++ {
+ 			runInfo.rv = in[i+1].Interface().(reflect.Value)
+-			runInfo.env.DefineValue(funcExpr.Params[i], runInfo.rv)
++			newEnv.DefineValue(funcExpr.Params[i], runInfo.rv)
+ 		}
+-		// add last Params to newEnv
+-		if len(funcExpr.Params) > 0 {
+-			if funcExpr.VarArg {
+-				// function is variadic, add last Params to newEnv without convert to Interface and then reflect.Value
+-				runInfo.rv = in[len(funcExpr.Params)]
+-				runInfo.env.DefineValue(funcExpr.Params[len(funcExpr.Params)-1], runInfo.rv)
+-			} else {
+-				// function is not variadic, add last Params to newEnv
+-				runInfo.rv = in[len(funcExpr.Params)].Interface().(reflect.Value)
+-				runInfo.env.DefineValue(funcExpr.Params[len(funcExpr.Params)-1], runInfo.rv)
++
++		if numVariadic {
++			// the slice has the values of the optional parameters, and of the
++			// variadic parameter when there is one
++			values := in[numRequired+1].Interface().([]interface{})
++
++			for i := 0; i < numOptional; i++ {
++				if i < len(values) {
++					// the call has an argument for the parameter
++					runInfo.rv = valueFromInterface(values[i])
++					newEnv.DefineValue(funcExpr.Params[numRequired+i], runInfo.rv)
++					continue
++				}
++				// the call left the argument out, so the value of the
++				// parameter is the default argument value, which is run
++				// here, so it can use the parameters that are already
++				// defined and the visible variables
++				runInfo.expr = funcExpr.ParamExprs[numRequired+i]
++				runInfo.invokeExpr()
++				if runInfo.err != nil {
++					break
++				}
++				newEnv.DefineValue(funcExpr.Params[numRequired+i], runInfo.rv)
++			}
++
++			if runInfo.err == nil && funcExpr.VarArg {
++				// add last Params to newEnv without convert to Interface and then reflect.Value
++				rest := []interface{}{}
++				if numOptional < len(values) {
++					rest = values[numOptional:]
++				}
++				runInfo.rv = reflect.ValueOf(rest)
++				newEnv.DefineValue(funcExpr.Params[numParams-1], runInfo.rv)
++			}
++			if runInfo.err == nil && !funcExpr.VarArg && len(values) > numOptional {
++				// the call has more arguments than the function has parameters
++				runInfo.err = newStringError(funcExpr, fmt.Sprintf("function wants %v arguments but received %v", numFixed, numRequired+len(values)))
+ 			}
+ 		}
+ 
+ 		// run function statements
+-		runInfo.runSingleStmt()
++		if runInfo.err == nil {
++			runInfo.runSingleStmt()
++		}
+ 		if runInfo.err != nil && runInfo.err != ErrReturn {
+ 			runInfo.err = newError(funcExpr, runInfo.err)
+ 			// return nil value and error
+@@ -78,6 +134,21 @@ func (runInfo *runInfoStruct) funcExpr() {
+ 	}
+ }
+ 
++// valueFromInterface makes the reflect.Value of a value of the VM from a
++// value of an argument of a call.
++func valueFromInterface(value interface{}) reflect.Value {
++	switch value := value.(type) {
++	case nil:
++		return nilValue
++	case reflect.Value:
++		// the values of the arguments can be wrapped in a reflect.Value,
++		// like the values of the calls of the functions of the VM that are
++		// converted to the type of a Go function
++		return value
++	}
++	return reflect.ValueOf(value)
++}
++
+ // anonCallExpr handles ast.AnonCallExpr which calls a function anonymously
+ func (runInfo *runInfoStruct) anonCallExpr() {
+ 	anonCallExpr := runInfo.expr.(*ast.AnonCallExpr)

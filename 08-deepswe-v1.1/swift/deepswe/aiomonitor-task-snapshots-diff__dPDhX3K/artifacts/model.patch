@@ -1,0 +1,1623 @@
+diff --git a/README.rst b/README.rst
+index cd4fc96..50474bf 100644
+--- a/README.rst
++++ b/README.rst
+@@ -133,6 +133,7 @@ Now you can type commands, for instance, ``help``::
+       ps (p)                  Show task table
+       ps-terminated (pst,pt)  List recently terminated/cancelled tasks
+       signal                  Send a Unix signal
++      snapshot (snap)         Take and compare the snapshots of task states
+       stacktrace (st,stack)   Print a stack trace from the event loop thread
+       where (w)               Show stack frames and the task creation chain of a task
+       where-terminated (wt)   Show stack frames and the termination/cancellation chain of a task
+diff --git a/aiomonitor/monitor.py b/aiomonitor/monitor.py
+index 5a2ad70..fb5b4cb 100644
+--- a/aiomonitor/monitor.py
++++ b/aiomonitor/monitor.py
+@@ -42,6 +42,9 @@ from .types import (
+     FormattedLiveTaskInfo,
+     FormattedStackItem,
+     FormattedTerminatedTaskInfo,
++    Snapshot,
++    SnapshotDiff,
++    SnapshotSummary,
+     TerminatedTaskInfo,
+ )
+ from .utils import (
+@@ -110,6 +113,8 @@ class Monitor:
+     _canceller_chain: Dict[str, str]
+     _canceller_stacks: Dict[str, List[traceback.FrameSummary] | None]
+     _cancellation_chain_queue: janus.Queue[CancellationChain]
++    _snapshots: Dict[int, Snapshot]
++    _latest_snapshot_id: int
+ 
+     def __init__(
+         self,
+@@ -122,6 +127,7 @@ class Monitor:
+         console_enabled: bool = True,
+         hook_task_factory: bool = False,
+         max_termination_history: int = 1000,
++        max_snapshots: int = 10,
+         locals: Optional[Dict[str, Any]] = None,
+     ) -> None:
+         self._monitored_loop = loop or asyncio.get_running_loop()
+@@ -158,6 +164,10 @@ class Monitor:
+         self._terminated_history = []
+         self._max_termination_history = max_termination_history
+ 
++        self._snapshots: Dict[int, Snapshot] = {}
++        self._latest_snapshot_id = 0
++        self._max_snapshots = max_snapshots
++
+         self._ui_started = threading.Event()
+         self._ui_thread = threading.Thread(target=self._ui_main, args=(), daemon=True)
+ 
+@@ -233,56 +243,83 @@ class Monitor:
+             self._ui_thread.join()
+             self._closed = True
+ 
++    def _format_live_task_info(
++        self, task: "asyncio.Task[Any]", filter_: str, persistent: bool
++    ) -> Optional[FormattedLiveTaskInfo]:
++        """
++        Format the information of a single running task,
++        or return None if it should be skipped by the given filter.
++        """
++        taskid = str(id(task))
++        if isinstance(task, TracedTask):
++            coro_repr = _format_coroutine(task._orig_coro).partition(" ")[0]
++            if persistent and task._orig_coro not in persistent_coro:
++                return None
++        else:
++            coro_repr = _format_coroutine(task.get_coro()).partition(" ")[0]
++            if persistent:
++                # untracked tasks should be skipped when showing persistent ones only
++                return None
++        if filter_ and (filter_ not in coro_repr and filter_ not in task.get_name()):
++            return None
++        creation_stack = self._created_tracebacks.get(task)
++        # Some values are masked as "-" when they are unavailable
++        # if it's the root task/coro or if the task factory is not applied.
++        if not creation_stack:
++            created_location = "-"
++        else:
++            creation_stack = _filter_stack(creation_stack)
++            fn = _format_filename(creation_stack[-1].filename)
++            lineno = creation_stack[-1].lineno
++            created_location = f"{fn}:{lineno}"
++        if isinstance(task, TracedTask):
++            running_since = _format_timedelta(
++                timedelta(
++                    seconds=(time.perf_counter() - task._started_at),
++                )
++            )
++        else:
++            running_since = "-"
++        return FormattedLiveTaskInfo(
++            taskid,
++            task._state,
++            task.get_name(),
++            coro_repr,
++            created_location,
++            running_since,
++        )
++
+     def format_running_task_list(
+         self, filter_: str, persistent: bool
+     ) -> Sequence[FormattedLiveTaskInfo]:
+         all_running_tasks = asyncio.all_tasks(loop=self._monitored_loop)
+         tasks = []
+         for task in sorted(all_running_tasks, key=id):
+-            taskid = str(id(task))
+-            if isinstance(task, TracedTask):
+-                coro_repr = _format_coroutine(task._orig_coro).partition(" ")[0]
+-                if persistent and task._orig_coro not in persistent_coro:
+-                    continue
+-            else:
+-                coro_repr = _format_coroutine(task.get_coro()).partition(" ")[0]
+-                if persistent:
+-                    # untracked tasks should be skipped when showing persistent ones only
+-                    continue
+-            if filter_ and (
+-                filter_ not in coro_repr and filter_ not in task.get_name()
+-            ):
+-                continue
+-            creation_stack = self._created_tracebacks.get(task)
+-            # Some values are masked as "-" when they are unavailable
+-            # if it's the root task/coro or if the task factory is not applied.
+-            if not creation_stack:
+-                created_location = "-"
+-            else:
+-                creation_stack = _filter_stack(creation_stack)
+-                fn = _format_filename(creation_stack[-1].filename)
+-                lineno = creation_stack[-1].lineno
+-                created_location = f"{fn}:{lineno}"
+-            if isinstance(task, TracedTask):
+-                running_since = _format_timedelta(
+-                    timedelta(
+-                        seconds=(time.perf_counter() - task._started_at),
+-                    )
+-                )
+-            else:
+-                running_since = "-"
+-            tasks.append(
+-                FormattedLiveTaskInfo(
+-                    taskid,
+-                    task._state,
+-                    task.get_name(),
+-                    coro_repr,
+-                    created_location,
+-                    running_since,
+-                )
+-            )
++            info = self._format_live_task_info(task, filter_, persistent)
++            if info is not None:
++                tasks.append(info)
+         return tasks
+ 
++    def _format_terminated_task_info(
++        self, item: TerminatedTaskInfo
++    ) -> FormattedTerminatedTaskInfo:
++        """
++        Format the information of a single terminated task.
++        """
++        started_since = _format_timedelta(
++            timedelta(seconds=time.perf_counter() - item.started_at)
++        )
++        terminated_since = _format_timedelta(
++            timedelta(seconds=time.perf_counter() - item.terminated_at)
++        )
++        return FormattedTerminatedTaskInfo(
++            str(item.id),
++            item.name,
++            item.coro,
++            started_since,
++            terminated_since,
++        )
++
+     def format_terminated_task_list(
+         self, filter_: str, persistent: bool
+     ) -> Sequence[FormattedTerminatedTaskInfo]:
+@@ -297,21 +334,7 @@ class Monitor:
+                 continue
+             if filter_ and (filter_ not in item.coro and filter_ not in item.name):
+                 continue
+-            started_since = _format_timedelta(
+-                timedelta(seconds=time.perf_counter() - item.started_at)
+-            )
+-            terminated_since = _format_timedelta(
+-                timedelta(seconds=time.perf_counter() - item.terminated_at)
+-            )
+-            tasks.append(
+-                FormattedTerminatedTaskInfo(
+-                    str(item.id),
+-                    item.name,
+-                    item.coro,
+-                    started_since,
+-                    terminated_since,
+-                )
+-            )
++            tasks.append(self._format_terminated_task_info(item))
+         return tasks
+ 
+     async def cancel_monitored_task(self, task_id: str | int) -> str:
+@@ -339,16 +362,23 @@ class Monitor:
+         self,
+         task_id: str | int,
+     ) -> Sequence[FormattedStackItem]:
+-        depth = 0
+         task_id_ = int(task_id)
+         task = task_by_id(task_id_, self._monitored_loop)
+         if task is None:
+             raise MissingTask(task_id_)
++        return self._format_task_stack(task)
++
++    def _format_task_stack(
++        self,
++        task: "asyncio.Task[Any]",
++    ) -> Sequence[FormattedStackItem]:
++        depth = 0
++        ancestor_task: Optional["asyncio.Task[Any]"] = task
+         task_chain: List[asyncio.Task[Any]] = []
+-        while task is not None:
+-            task_chain.append(task)
+-            task_ref = self._created_traceback_chains.get(task)
+-            task = task_ref() if task_ref is not None else None
++        while ancestor_task is not None:
++            task_chain.append(ancestor_task)
++            task_ref = self._created_traceback_chains.get(ancestor_task)
++            ancestor_task = task_ref() if task_ref is not None else None
+         prev_task = None
+         formatted_stack_list = []
+         for task in reversed(task_chain):
+@@ -502,6 +532,195 @@ class Monitor:
+             )
+         return formatted_stack_list
+ 
++    # ------------------------------------------------------------------
++    # Snapshots: freezing and comparing task states over time
++    # ------------------------------------------------------------------
++
++    def _resolve_snapshot_id(self, snapshot_id: str | int) -> int:
++        try:
++            return int(snapshot_id)
++        except (TypeError, ValueError):
++            raise KeyError(f"Invalid snapshot ID: {snapshot_id}") from None
++
++    def _get_snapshot(self, snapshot_id: str | int) -> Snapshot:
++        """
++        Retrieve a captured snapshot by its ID.
++        It raises :class:`KeyError` if the snapshot does not exist.
++        """
++        snapshot_id_ = self._resolve_snapshot_id(snapshot_id)
++        try:
++            return self._snapshots[snapshot_id_]
++        except KeyError:
++            raise KeyError(f"No snapshot {snapshot_id_}") from None
++
++    def _capture_snapshot(
++        self,
++        name: Optional[str] = None,
++        exclude_task_id: Optional[int] = None,
++    ) -> int:
++        """
++        Capture the current running/terminated task states synchronously.
++        It must be called from the monitored event loop thread.
++        """
++        running_tasks: List[FormattedLiveTaskInfo] = []
++        task_stacks: Dict[str, List[FormattedStackItem]] = {}
++        for task in sorted(asyncio.all_tasks(loop=self._monitored_loop), key=id):
++            if exclude_task_id is not None and id(task) == exclude_task_id:
++                # Skip the transient task which is performing this capture.
++                continue
++            info = self._format_live_task_info(task, "", False)
++            if info is None:
++                continue
++            running_tasks.append(info)
++            # Freeze the stack frames as they are now,
++            # keeping the section headers of the creation chain.
++            task_stacks[info.task_id] = list(self._format_task_stack(task))
++        terminated_tasks = [
++            self._format_terminated_task_info(item)
++            for item in sorted(
++                self._terminated_tasks.values(),
++                key=lambda info: info.terminated_at,
++                reverse=True,
++            )
++        ]
++        self._latest_snapshot_id += 1
++        snapshot_id = self._latest_snapshot_id
++        self._snapshots[snapshot_id] = Snapshot(
++            id=snapshot_id,
++            name=name if name is not None else "",
++            captured_at=time.perf_counter(),
++            running_tasks=running_tasks,
++            terminated_tasks=terminated_tasks,
++            task_stacks=task_stacks,
++        )
++        self._evict_snapshots()
++        return snapshot_id
++
++    def _evict_snapshots(self) -> None:
++        """
++        Discard the oldest snapshots when exceeding ``max_snapshots``.
++        The unnamed snapshots are evicted first, preserving the named ones.
++        """
++        while len(self._snapshots) > self._max_snapshots:
++            evictable_ids = sorted(
++                sid for sid, snapshot in self._snapshots.items() if not snapshot.name
++            )
++            if not evictable_ids:
++                # Preserve all named snapshots.
++                break
++            del self._snapshots[evictable_ids[0]]
++
++    async def capture_snapshot(self, name: Optional[str] = None) -> int:
++        """
++        Freeze the states of the currently running and terminated tasks
++        as a new snapshot, and return the auto-incremented snapshot ID.
++
++        :param name: An optional name to keep the snapshot from being
++            evicted automatically.
++        """
++
++        async def _capture(exclude_self: bool) -> int:
++            # When it is invoked from another thread, a temporary task is created
++            # in the monitored event loop to perform this capture;
++            # such a transient task should be excluded from the snapshot.
++            exclude_task_id = id(asyncio.current_task()) if exclude_self else None
++            return self._capture_snapshot(name, exclude_task_id=exclude_task_id)
++
++        if self._monitored_loop == asyncio.get_running_loop():
++            return await _capture(False)
++        else:
++            fut = asyncio.wrap_future(
++                asyncio.run_coroutine_threadsafe(
++                    _capture(True),
++                    loop=self._monitored_loop,
++                )
++            )
++            return await fut
++
++    def list_snapshots(self) -> Sequence[SnapshotSummary]:
++        """
++        List the captured snapshots with their brief summaries.
++        """
++        return [
++            SnapshotSummary(
++                id=snapshot.id,
++                name=snapshot.name,
++                running_count=len(snapshot.running_tasks),
++                terminated_count=len(snapshot.terminated_tasks),
++            )
++            for snapshot in sorted(
++                self._snapshots.values(),
++                key=lambda snapshot: snapshot.id,
++            )
++        ]
++
++    def get_snapshot(self, snapshot_id: str | int) -> Snapshot:
++        """
++        Retrieve a captured snapshot by its ID.
++        It raises :class:`KeyError` if the snapshot does not exist.
++        """
++        return self._get_snapshot(snapshot_id)
++
++    def delete_snapshot(self, snapshot_id: str | int) -> None:
++        """
++        Remove a captured snapshot by its ID.
++        It raises :class:`KeyError` if the snapshot does not exist.
++        """
++        snapshot_id_ = self._resolve_snapshot_id(snapshot_id)
++        try:
++            del self._snapshots[snapshot_id_]
++        except KeyError:
++            raise KeyError(f"No snapshot {snapshot_id_}") from None
++
++    def format_snapshot_task_list(
++        self,
++        snapshot_id: str | int,
++    ) -> Sequence[FormattedLiveTaskInfo]:
++        """
++        List the running tasks frozen in the indicated snapshot.
++        """
++        return self._get_snapshot(snapshot_id).running_tasks
++
++    def format_snapshot_terminated_task_list(
++        self,
++        snapshot_id: str | int,
++    ) -> Sequence[FormattedTerminatedTaskInfo]:
++        """
++        List the terminated tasks frozen in the indicated snapshot.
++        """
++        return self._get_snapshot(snapshot_id).terminated_tasks
++
++    def format_snapshot_task_stack(
++        self,
++        snapshot_id: str | int,
++        task_id: str | int,
++    ) -> Sequence[FormattedStackItem]:
++        """
++        Show the stack frames frozen in the indicated snapshot for a task.
++        """
++        snapshot = self._get_snapshot(snapshot_id)
++        try:
++            return snapshot.task_stacks[str(task_id)]
++        except KeyError:
++            raise KeyError(f"No task {task_id} in the snapshot {snapshot.id}") from None
++
++    def format_snapshot_diff(
++        self,
++        snapshot_id_1: str | int,
++        snapshot_id_2: str | int,
++    ) -> SnapshotDiff:
++        """
++        Compare the running tasks of two snapshots by the task object IDs.
++        """
++        snapshot_1 = self._get_snapshot(snapshot_id_1)
++        snapshot_2 = self._get_snapshot(snapshot_id_2)
++        tasks_1 = {info.task_id: info for info in snapshot_1.running_tasks}
++        tasks_2 = {info.task_id: info for info in snapshot_2.running_tasks}
++        added = [info for task_id, info in tasks_2.items() if task_id not in tasks_1]
++        removed = [info for task_id, info in tasks_1.items() if task_id not in tasks_2]
++        common = [info for task_id, info in tasks_2.items() if task_id in tasks_1]
++        return SnapshotDiff(added=added, removed=removed, common=common)
++
+     async def _coro_wrapper(self, coro: Awaitable[T_co]) -> T_co:
+         myself = asyncio.current_task()
+         assert isinstance(myself, TracedTask)
+@@ -636,6 +855,7 @@ def start_monitor(
+     console_enabled: bool = True,
+     hook_task_factory: bool = False,
+     max_termination_history: Optional[int] = None,
++    max_snapshots: Optional[int] = None,
+     locals: Optional[Dict[str, Any]] = None,
+ ) -> Monitor:
+     """
+@@ -665,6 +885,11 @@ def start_monitor(
+             if max_termination_history is not None
+             else get_default_args(monitor_cls.__init__)["max_termination_history"]
+         ),
++        max_snapshots=(
++            max_snapshots
++            if max_snapshots is not None
++            else get_default_args(monitor_cls.__init__)["max_snapshots"]
++        ),
+         locals=locals,
+     )
+     m.start()
+diff --git a/aiomonitor/termui/commands.py b/aiomonitor/termui/commands.py
+index dfcf9d6..fbd9c4f 100644
+--- a/aiomonitor/termui/commands.py
++++ b/aiomonitor/termui/commands.py
+@@ -10,7 +10,7 @@ import sys
+ import textwrap
+ import traceback
+ from contextvars import copy_context
+-from typing import TYPE_CHECKING, List, TextIO, Tuple
++from typing import TYPE_CHECKING, List, Sequence, TextIO, Tuple
+ 
+ import click
+ from prompt_toolkit import PromptSession
+@@ -23,9 +23,15 @@ from terminaltables import AsciiTable
+ from .. import console
+ from ..context import command_done, current_monitor, current_stdout
+ from ..exceptions import MissingTask
++from ..types import (
++    FormattedLiveTaskInfo,
++    FormattedTerminatedTaskInfo,
++)
+ from .completion import (
+     ClickCompleter,
+     complete_signal_names,
++    complete_snapshot_id,
++    complete_snapshot_task_id,
+     complete_task_id,
+     complete_trace_id,
+ )
+@@ -532,3 +538,240 @@ def do_where_terminated(ctx: click.Context, trace_id: str) -> None:
+         else:
+             stdout.write(textwrap.indent(item_text.strip("\n"), "  "))
+             stdout.write("\n")
++
++
++def _print_live_task_table(
++    stdout: TextIO,
++    tasks: Sequence[FormattedLiveTaskInfo],
++    count_label: str = "tasks running",
++) -> None:
++    headers = (
++        "Task ID",
++        "State",
++        "Name",
++        "Coroutine",
++        "Created Location",
++        "Since",
++    )
++    table_data: List[Tuple[str, str, str, str, str, str]] = [headers]
++    for task in tasks:
++        table_data.append((
++            task.task_id,
++            task.state,
++            task.name,
++            task.coro,
++            task.created_location,
++            task.since,
++        ))
++    table = AsciiTable(table_data)
++    table.inner_row_border = False
++    table.inner_column_border = False
++    stdout.write(f"{len(tasks)} {count_label}\n")
++    stdout.write(table.table)
++    stdout.write("\n")
++    stdout.flush()
++
++
++def _print_terminated_task_table(
++    stdout: TextIO,
++    tasks: Sequence[FormattedTerminatedTaskInfo],
++) -> None:
++    headers = (
++        "Trace ID",
++        "Name",
++        "Coro",
++        "Since Started",
++        "Since Terminated",
++    )
++    table_data: List[Tuple[str, str, str, str, str]] = [headers]
++    for task in tasks:
++        table_data.append((
++            task.task_id,
++            task.name,
++            task.coro,
++            task.started_since,
++            task.terminated_since,
++        ))
++    table = AsciiTable(table_data)
++    table.inner_row_border = False
++    table.inner_column_border = False
++    stdout.write(f"{len(tasks)} tasks terminated\n")
++    stdout.write(table.table)
++    stdout.write("\n")
++    stdout.flush()
++
++
++@monitor_cli.group(
++    name="snapshot",
++    aliases=["snap"],
++    invoke_without_command=True,
++    add_help_option=False,
++)
++@click.pass_context
++@custom_help_option
++def do_snapshot(ctx: click.Context) -> None:
++    """Take and compare the snapshots of task states"""
++    if ctx.invoked_subcommand is None:
++        # As `invoke_without_command` is enabled, we need to show the help
++        # message explicitly and notify the completion of this command.
++        click.echo(ctx.get_help())
++        command_done.get().set()
++
++
++@do_snapshot.command(name="save")
++@click.option("-n", "--name", type=str, default="", help="an optional snapshot name")
++@custom_help_option
++def do_snapshot_save(ctx: click.Context, name: str) -> None:
++    """Capture a snapshot of the current task states"""
++    self: Monitor = ctx.obj
++
++    @auto_async_command_done
++    async def _save(ctx: click.Context) -> None:
++        snapshot_id = await self.capture_snapshot(name if name else None)
++        if name:
++            print_ok(f"Saved snapshot {snapshot_id} (name: {name})")
++        else:
++            print_ok(f"Saved snapshot {snapshot_id}")
++
++    # Since we are already inside the UI's event loop,
++    # spawn the async command function as a new task and let it
++    # set `command_done_event` internally.
++    task = self._ui_loop.create_task(_save(ctx))
++    self._termui_tasks.add(task)
++
++
++@do_snapshot.command(name="list", aliases=["ls"])
++@custom_help_option
++@auto_command_done
++def do_snapshot_list(ctx: click.Context) -> None:
++    """List the captured snapshots"""
++    headers = (
++        "Snapshot ID",
++        "Name",
++        "Running Tasks",
++        "Terminated Tasks",
++    )
++    self: Monitor = ctx.obj
++    stdout = _get_current_stdout()
++    snapshots = self.list_snapshots()
++    table_data: List[Tuple[str, str, str, str]] = [headers]
++    for snapshot in snapshots:
++        table_data.append((
++            str(snapshot.id),
++            snapshot.name,
++            str(snapshot.running_count),
++            str(snapshot.terminated_count),
++        ))
++    table = AsciiTable(table_data)
++    table.inner_row_border = False
++    table.inner_column_border = False
++    s = "" if len(snapshots) == 1 else "s"
++    stdout.write(f"{len(snapshots)} snapshot{s} captured\n")
++    stdout.write(table.table)
++    stdout.write("\n")
++    stdout.flush()
++
++
++@do_snapshot.command(name="show")
++@click.argument("snapshot_id", shell_complete=complete_snapshot_id)
++@custom_help_option
++@auto_command_done
++def do_snapshot_show(ctx: click.Context, snapshot_id: str) -> None:
++    """Show the task list frozen in a snapshot"""
++    self: Monitor = ctx.obj
++    stdout = _get_current_stdout()
++    try:
++        tasks = self.format_snapshot_task_list(snapshot_id)
++        terminated_tasks = self.format_snapshot_terminated_task_list(snapshot_id)
++    except KeyError:
++        print_fail(f"No snapshot {snapshot_id}")
++        return
++    _print_live_task_table(stdout, tasks)
++    if terminated_tasks:
++        _print_terminated_task_table(stdout, terminated_tasks)
++
++
++@do_snapshot.command(name="where")
++@click.argument("snapshot_id", shell_complete=complete_snapshot_id)
++@click.argument("task_id", shell_complete=complete_snapshot_task_id)
++@custom_help_option
++@auto_command_done
++def do_snapshot_where(ctx: click.Context, snapshot_id: str, task_id: str) -> None:
++    """Show the frozen stack frames of a task in a snapshot"""
++    self: Monitor = ctx.obj
++    stdout = _get_current_stdout()
++    try:
++        self.get_snapshot(snapshot_id)
++    except KeyError:
++        print_fail(f"No snapshot {snapshot_id}")
++        return
++    try:
++        formatted_stack_list = self.format_snapshot_task_stack(snapshot_id, task_id)
++    except KeyError:
++        print_fail(f"No task {task_id} in the snapshot {snapshot_id}")
++        return
++    for item_type, item_text in formatted_stack_list:
++        if item_type == "header":
++            stdout.write("\n")
++            print_formatted_text(
++                FormattedText([
++                    ("ansiwhite", item_text),
++                ])
++            )
++        else:
++            stdout.write(textwrap.indent(item_text.strip("\n"), "  "))
++            stdout.write("\n")
++
++
++@do_snapshot.command(name="diff")
++@click.argument("snapshot_id_1", shell_complete=complete_snapshot_id)
++@click.argument("snapshot_id_2", shell_complete=complete_snapshot_id)
++@custom_help_option
++@auto_command_done
++def do_snapshot_diff(
++    ctx: click.Context,
++    snapshot_id_1: str,
++    snapshot_id_2: str,
++) -> None:
++    """Compare the running tasks of two snapshots"""
++    self: Monitor = ctx.obj
++    stdout = _get_current_stdout()
++    for snapshot_id in (snapshot_id_1, snapshot_id_2):
++        try:
++            self.get_snapshot(snapshot_id)
++        except KeyError:
++            print_fail(f"No snapshot {snapshot_id}")
++            return
++    try:
++        diff = self.format_snapshot_diff(snapshot_id_1, snapshot_id_2)
++    except KeyError as e:
++        print_fail(f"No snapshot {e.args[0]}")
++        return
++    stdout.write(
++        f"Diff of the snapshot {snapshot_id_1} and the snapshot {snapshot_id_2}: "
++        f"{len(diff.added)} added, "
++        f"{len(diff.removed)} removed, "
++        f"{len(diff.common)} common tasks\n"
++    )
++    for title, tasks in (
++        ("Added tasks", diff.added),
++        ("Removed tasks", diff.removed),
++        ("Common tasks", diff.common),
++    ):
++        stdout.write(f"\n{title}\n")
++        _print_live_task_table(stdout, tasks, count_label=title.lower())
++
++
++@do_snapshot.command(name="delete")
++@click.argument("snapshot_id", shell_complete=complete_snapshot_id)
++@custom_help_option
++@auto_command_done
++def do_snapshot_delete(ctx: click.Context, snapshot_id: str) -> None:
++    """Delete a captured snapshot"""
++    self: Monitor = ctx.obj
++    try:
++        self.delete_snapshot(snapshot_id)
++    except KeyError:
++        print_fail(f"No snapshot {snapshot_id}")
++        return
++    print_ok(f"Deleted snapshot {snapshot_id}")
+diff --git a/aiomonitor/termui/completion.py b/aiomonitor/termui/completion.py
+index 7c4938b..b8ba402 100644
+--- a/aiomonitor/termui/completion.py
++++ b/aiomonitor/termui/completion.py
+@@ -82,6 +82,41 @@ def complete_trace_id(
+     ][:10]
+ 
+ 
++def complete_snapshot_id(
++    ctx: click.Context,
++    param: click.Parameter,
++    incomplete: str,
++) -> Iterable[str]:
++    try:
++        self: Monitor = current_monitor.get()
++    except LookupError:
++        return []
++    return [
++        snapshot_id
++        for snapshot_id in map(str, sorted(self._snapshots.keys()))
++        if snapshot_id.startswith(incomplete)
++    ][:10]
++
++
++def complete_snapshot_task_id(
++    ctx: click.Context,
++    param: click.Parameter,
++    incomplete: str,
++) -> Iterable[str]:
++    try:
++        self: Monitor = current_monitor.get()
++    except LookupError:
++        return []
++    snapshot_id = ctx.params.get("snapshot_id")
++    if snapshot_id is None:
++        return []
++    try:
++        tasks = self.format_snapshot_task_list(snapshot_id)
++    except KeyError:
++        return []
++    return [task.task_id for task in tasks if task.task_id.startswith(incomplete)][:10]
++
++
+ def complete_signal_names(
+     ctx: click.Context,
+     param: click.Parameter,
+diff --git a/aiomonitor/types.py b/aiomonitor/types.py
+index 04e5b04..f470b70 100644
+--- a/aiomonitor/types.py
++++ b/aiomonitor/types.py
+@@ -3,7 +3,7 @@ from __future__ import annotations
+ import sys
+ import traceback
+ from dataclasses import dataclass
+-from typing import List, NamedTuple, Optional
++from typing import Dict, List, NamedTuple, Optional
+ 
+ if sys.version_info >= (3, 11):
+     from enum import StrEnum
+@@ -59,3 +59,42 @@ class CancellationChain:
+     target_id: str
+     canceller_id: str
+     canceller_stack: Optional[List[traceback.FrameSummary]] = None
++
++
++@dataclass
++class SnapshotSummary:
++    """
++    A brief description of a captured snapshot, used for listing.
++    """
++
++    id: int
++    name: str
++    running_count: int
++    terminated_count: int
++
++
++@dataclass
++class Snapshot:
++    """
++    A frozen record of the running and terminated task states
++    at the moment when it is captured.
++    """
++
++    id: int
++    name: str
++    captured_at: float
++    running_tasks: List[FormattedLiveTaskInfo]
++    terminated_tasks: List[FormattedTerminatedTaskInfo]
++    task_stacks: Dict[str, List[FormattedStackItem]]
++
++
++@dataclass
++class SnapshotDiff:
++    """
++    The difference of the running task states between two snapshots,
++    compared by the task object IDs.
++    """
++
++    added: List[FormattedLiveTaskInfo]
++    removed: List[FormattedLiveTaskInfo]
++    common: List[FormattedLiveTaskInfo]
+diff --git a/aiomonitor/webui/app.py b/aiomonitor/webui/app.py
+index d11a766..491246b 100644
+--- a/aiomonitor/webui/app.py
++++ b/aiomonitor/webui/app.py
+@@ -2,10 +2,11 @@ from __future__ import annotations
+ 
+ import asyncio
+ import dataclasses
++import json
+ import sys
+ from importlib.metadata import version
+ from pathlib import Path
+-from typing import TYPE_CHECKING, Dict, Mapping, Tuple
++from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Sequence, Tuple
+ 
+ if sys.version_info >= (3, 11):
+     from enum import StrEnum
+@@ -16,6 +17,10 @@ from aiohttp import web
+ from jinja2 import Environment, PackageLoader, select_autoescape
+ from pydantic import Field
+ 
++from ..types import (
++    FormattedLiveTaskInfo,
++    FormattedTerminatedTaskInfo,
++)
+ from .utils import APIParams, check_params
+ 
+ if TYPE_CHECKING:
+@@ -46,6 +51,27 @@ class ListFilterParams(APIParams):
+     persistent: bool = Field(default=False)
+ 
+ 
++class SnapshotSaveParams(APIParams):
++    name: str = Field(default="")
++
++
++class SnapshotIdParams(APIParams):
++    snapshot_id: str
++
++
++class SnapshotTaskListParams(SnapshotIdParams):
++    task_type: TaskTypes = Field(default=TaskTypes.RUNNING)
++
++
++class SnapshotTaskIdParams(SnapshotIdParams):
++    task_id: str
++
++
++class SnapshotDiffParams(APIParams):
++    snapshot_id_1: str
++    snapshot_id_2: str
++
++
+ @dataclasses.dataclass
+ class NavigationItem:
+     title: str
+@@ -57,6 +83,10 @@ nav_menus: Mapping[str, NavigationItem] = {
+         title="Dashboard",
+         current=False,
+     ),
++    "/snapshots": NavigationItem(
++        title="Snapshots",
++        current=False,
++    ),
+     "/about": NavigationItem(
+         title="About",
+         current=False,
+@@ -101,6 +131,45 @@ async def show_list_page(request: web.Request) -> web.Response:
+         return web.Response(body=output, content_type="text/html")
+ 
+ 
++async def show_snapshot_list_page(request: web.Request) -> web.Response:
++    ctx: WebUIContext = request.app[ctx_key]
++    nav_info, nav_items = get_navigation_info(request.path)
++    template = ctx.jenv.get_template("snapshots.html")
++    output = template.render(
++        navigation=nav_items,
++        page={
++            "title": nav_info.title,
++        },
++    )
++    return web.Response(body=output, content_type="text/html")
++
++
++async def show_snapshot_trace_page(request: web.Request) -> web.Response:
++    ctx: WebUIContext = request.app[ctx_key]
++    template = ctx.jenv.get_template("trace.html")
++    async with check_params(request, SnapshotTaskIdParams) as params:
++        try:
++            trace_data = ctx.monitor.format_snapshot_task_stack(
++                params.snapshot_id,
++                params.task_id,
++            )
++        except KeyError as e:
++            raise web.HTTPNotFound(
++                content_type="application/json",
++                body=json.dumps({"msg": "No such snapshot or task", "detail": str(e)}),
++            ) from None
++        output = template.render(
++            navigation=nav_menus,
++            page={
++                "title": (
++                    f"Snapshot {params.snapshot_id} task trace for {params.task_id}"
++                ),
++            },
++            trace_data=trace_data,
++        )
++        return web.Response(body=output, content_type="text/html")
++
++
+ async def show_about_page(request: web.Request) -> web.Response:
+     ctx: WebUIContext = request.app[ctx_key]
+     nav_info, nav_items = get_navigation_info(request.path)
+@@ -158,6 +227,40 @@ async def get_task_count(request: web.Request) -> web.Response:
+         )
+ 
+ 
++def _serialize_live_task_info(
++    t: FormattedLiveTaskInfo,
++) -> Dict[str, Any]:
++    return {
++        "task_id": t.task_id,
++        "state": t.state,
++        "name": t.name,
++        "coro": t.coro,
++        "created_location": t.created_location,
++        "since": t.since,
++        "is_root": t.created_location == "-",
++    }
++
++
++def _serialize_terminated_task_info(
++    t: FormattedTerminatedTaskInfo,
++) -> Dict[str, Any]:
++    return {
++        "task_id": t.task_id,
++        "name": t.name,
++        "coro": t.coro,
++        "started_since": t.started_since,
++        "terminated_since": t.terminated_since,
++    }
++
++
++def _serialize_stack_items(
++    items: Sequence[Tuple[Any, str]],
++) -> List[Dict[str, str]]:
++    return [
++        {"type": str(item_type), "content": content} for item_type, content in items
++    ]
++
++
+ async def get_live_task_list(request: web.Request) -> web.Response:
+     ctx: WebUIContext = request.app[ctx_key]
+     async with check_params(request, ListFilterParams) as params:
+@@ -166,20 +269,7 @@ async def get_live_task_list(request: web.Request) -> web.Response:
+             params.persistent,
+         )
+         return web.json_response(
+-            data={
+-                "tasks": [
+-                    {
+-                        "task_id": t.task_id,
+-                        "state": t.state,
+-                        "name": t.name,
+-                        "coro": t.coro,
+-                        "created_location": t.created_location,
+-                        "since": t.since,
+-                        "is_root": t.created_location == "-",
+-                    }
+-                    for t in tasks
+-                ]
+-            }
++            data={"tasks": [_serialize_live_task_info(t) for t in tasks]}
+         )
+ 
+ 
+@@ -191,18 +281,7 @@ async def get_terminated_task_list(request: web.Request) -> web.Response:
+             params.persistent,
+         )
+         return web.json_response(
+-            data={
+-                "tasks": [
+-                    {
+-                        "task_id": t.task_id,
+-                        "name": t.name,
+-                        "coro": t.coro,
+-                        "started_since": t.started_since,
+-                        "terminated_since": t.terminated_since,
+-                    }
+-                    for t in tasks
+-                ]
+-            }
++            data={"tasks": [_serialize_terminated_task_info(t) for t in tasks]}
+         )
+ 
+ 
+@@ -224,6 +303,121 @@ async def cancel_task(request: web.Request) -> web.Response:
+             )
+ 
+ 
++async def save_snapshot(request: web.Request) -> web.Response:
++    ctx: WebUIContext = request.app[ctx_key]
++    async with check_params(request, SnapshotSaveParams) as params:
++        snapshot_id = await ctx.monitor.capture_snapshot(params.name or None)
++        return web.json_response(
++            data={
++                "id": snapshot_id,
++                "msg": f"Successfully captured the snapshot {snapshot_id}",
++            }
++        )
++
++
++async def get_snapshot_list(request: web.Request) -> web.Response:
++    ctx: WebUIContext = request.app[ctx_key]
++    return web.json_response(
++        data={
++            "snapshots": [
++                dataclasses.asdict(snapshot)
++                for snapshot in ctx.monitor.list_snapshots()
++            ]
++        }
++    )
++
++
++async def get_snapshot_task_list(request: web.Request) -> web.Response:
++    ctx: WebUIContext = request.app[ctx_key]
++    async with check_params(request, SnapshotTaskListParams) as params:
++        try:
++            if params.task_type == TaskTypes.TERMINATED:
++                tasks: Sequence[Any] = ctx.monitor.format_snapshot_terminated_task_list(
++                    params.snapshot_id
++                )
++                serialized_tasks = [_serialize_terminated_task_info(t) for t in tasks]
++            else:
++                tasks = ctx.monitor.format_snapshot_task_list(params.snapshot_id)
++                serialized_tasks = [_serialize_live_task_info(t) for t in tasks]
++        except KeyError as e:
++            return web.json_response(
++                status=404,
++                data={"msg": f"No snapshot {params.snapshot_id}", "detail": str(e)},
++            )
++        return web.json_response(
++            data={"snapshot_id": params.snapshot_id, "tasks": serialized_tasks}
++        )
++
++
++async def get_snapshot_task_trace(request: web.Request) -> web.Response:
++    ctx: WebUIContext = request.app[ctx_key]
++    async with check_params(request, SnapshotTaskIdParams) as params:
++        try:
++            ctx.monitor.get_snapshot(params.snapshot_id)
++        except KeyError as e:
++            return web.json_response(
++                status=404,
++                data={"msg": f"No snapshot {params.snapshot_id}", "detail": str(e)},
++            )
++        try:
++            trace_data = ctx.monitor.format_snapshot_task_stack(
++                params.snapshot_id,
++                params.task_id,
++            )
++        except KeyError as e:
++            return web.json_response(
++                status=404,
++                data={"msg": f"No task {params.task_id}", "detail": str(e)},
++            )
++        return web.json_response(
++            data={
++                "task_id": params.task_id,
++                "trace_data": _serialize_stack_items(trace_data),
++            }
++        )
++
++
++async def get_snapshot_diff(request: web.Request) -> web.Response:
++    ctx: WebUIContext = request.app[ctx_key]
++    async with check_params(request, SnapshotDiffParams) as params:
++        for snapshot_id in (params.snapshot_id_1, params.snapshot_id_2):
++            try:
++                ctx.monitor.get_snapshot(snapshot_id)
++            except KeyError as e:
++                return web.json_response(
++                    status=404,
++                    data={"msg": f"No snapshot {snapshot_id}", "detail": str(e)},
++                )
++        diff = ctx.monitor.format_snapshot_diff(
++            params.snapshot_id_1,
++            params.snapshot_id_2,
++        )
++        return web.json_response(
++            data={
++                "added": [_serialize_live_task_info(t) for t in diff.added],
++                "removed": [_serialize_live_task_info(t) for t in diff.removed],
++                "common": [_serialize_live_task_info(t) for t in diff.common],
++            }
++        )
++
++
++async def delete_snapshot(request: web.Request) -> web.Response:
++    ctx: WebUIContext = request.app[ctx_key]
++    async with check_params(request, SnapshotIdParams) as params:
++        try:
++            ctx.monitor.delete_snapshot(params.snapshot_id)
++        except KeyError as e:
++            return web.json_response(
++                status=404,
++                data={"msg": f"No snapshot {params.snapshot_id}", "detail": str(e)},
++            )
++        return web.json_response(
++            data={
++                "msg": f"Successfully deleted the snapshot {params.snapshot_id}",
++            }
++        )
++
++
+ async def init_webui(monitor: Monitor) -> web.Application:
+     jenv = Environment(
+         loader=PackageLoader("aiomonitor.webui"), autoescape=select_autoescape()
+@@ -234,13 +428,21 @@ async def init_webui(monitor: Monitor) -> web.Application:
+         jenv=jenv,
+     )
+     app.router.add_route("GET", "/", show_list_page)
++    app.router.add_route("GET", "/snapshots", show_snapshot_list_page)
+     app.router.add_route("GET", "/about", show_about_page)
+     app.router.add_route("GET", "/trace-running", show_trace_page)
+     app.router.add_route("GET", "/trace-terminated", show_trace_page)
++    app.router.add_route("GET", "/trace-snapshot", show_snapshot_trace_page)
+     app.router.add_route("GET", "/api/version", get_version)
+     app.router.add_route("POST", "/api/task-count", get_task_count)
+     app.router.add_route("POST", "/api/live-tasks", get_live_task_list)
+     app.router.add_route("POST", "/api/terminated-tasks", get_terminated_task_list)
+     app.router.add_route("DELETE", "/api/task", cancel_task)
++    app.router.add_route("POST", "/api/snapshot/save", save_snapshot)
++    app.router.add_route("GET", "/api/snapshot/list", get_snapshot_list)
++    app.router.add_route("POST", "/api/snapshot/tasks", get_snapshot_task_list)
++    app.router.add_route("POST", "/api/snapshot/trace", get_snapshot_task_trace)
++    app.router.add_route("POST", "/api/snapshot/diff", get_snapshot_diff)
++    app.router.add_route("DELETE", "/api/snapshot", delete_snapshot)
+     app.router.add_static("/static", Path(__file__).parent / "static")
+     return app
+diff --git a/aiomonitor/webui/templates/snapshots.html b/aiomonitor/webui/templates/snapshots.html
+new file mode 100644
+index 0000000..b91aeb9
+--- /dev/null
++++ b/aiomonitor/webui/templates/snapshots.html
+@@ -0,0 +1,127 @@
++{% extends "layout.html" %}
++{% block content %}
++<div class="flex space-x-2 divide-x divide-gray-200">
++  <div class="py-2 px-2">
++    <div class="relative">
++      <input type="text" id="snapshot-name" placeholder="Snapshot name (optional)"
++        class="inline-flex w-60 rounded-md border-0 py-1 px-2 text-gray-900 ring-1 ring-inset ring-gray-300 placeholder:text-gray-400 focus:ring-2 focus:ring-inset focus:ring-indigo-600 sm:text-sm sm:leading-6"
++      >
++    </div>
++  </div>
++  <div class="py-2 px-2">
++    <button type="button"
++      class="notify-result cursor-pointer rounded bg-indigo-600 px-2 py-1 text-xs font-semibold text-white shadow-sm hover:bg-indigo-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
++      hx-post="/api/snapshot/save"
++      hx-vals="js:{name: document.getElementById('snapshot-name').value}"
++      hx-swap="none"
++      hx-on::after-request="htmx.trigger(document.getElementById('snapshot-list-body'), 'refresh', {});"
++    >Save snapshot</button>
++  </div>
++</div>
++<div class="px-4 sm:px-6 lg:px-8">
++  <div class="mt-4 flow-root">
++    <div class="-mx-4 -my-2 overflow-x-auto sm:-mx-6 lg:-mx-8">
++      <div class="inline-block min-w-full px-0 py-2 align-middle">
++        <table class="min-w-full divide-y divide-gray-300">
++          <thead>
++            <tr>
++              <th scope="col" class="py-2.5 pl-4 pr-3 text-left text-sm font-semibold text-gray-900 sm:pl-0">Snapshot ID</th>
++              <th scope="col" class="px-1 py-2.5 text-left text-sm font-semibold text-gray-900">Name</th>
++              <th scope="col" class="px-1 py-2.5 text-left text-sm font-semibold text-gray-900">Running Tasks</th>
++              <th scope="col" class="px-1 py-2.5 text-left text-sm font-semibold text-gray-900">Terminated Tasks</th>
++              <th scope="col" class="relative py-3.5 pl-3 pr-4 sm:pr-0">
++                <span class="sr-only">Action</span>
++              </th>
++            </tr>
++          </thead>
++          <tbody id="snapshot-list-body" class="divide-y divide-gray-200"
++            hx-trigger="load,every 5s,refresh from:body"
++            hx-get="/api/snapshot/list"
++            hx-swap="innerHTML"
++            mustache-template="snapshot-list"
++          >
++          </tbody>
++        </table>
++      </div>
++    </div>
++  </div>
++</div>
++
++{% raw %}
++<template id="snapshot-list">
++{{# snapshots}}
++<tr>
++  <td class="whitespace-nowrap px-1 py-2 text-sm font-medium text-gray-900">{{ id }}</td>
++  <td class="whitespace-nowrap px-1 py-2 text-sm text-gray-500">{{ name }}</td>
++  <td class="whitespace-nowrap px-1 py-2 text-sm text-gray-500">{{ running_count }}</td>
++  <td class="whitespace-nowrap px-1 py-2 text-sm text-gray-500">{{ terminated_count }}</td>
++  <td class="relative whitespace-nowrap px-1 py-2 text-right text-sm font-medium sm:pr-0">
++    <button
++      type="button"
++      class="cursor-pointer rounded bg-indigo-600 px-2 py-1 text-xs font-semibold text-white shadow-sm hover:bg-indigo-500"
++      hx-post="/api/snapshot/tasks"
++      hx-vals='{"snapshot_id": "{{ id }}"}'
++      hx-target="#snapshot-task-body"
++      hx-swap="innerHTML"
++      mustache-template="snapshot-task-list"
++    >Show tasks</button>
++    <button
++      type="button"
++      class="notify-result cursor-pointer rounded bg-rose-600 px-2 py-1 text-xs font-semibold text-white shadow-sm hover:bg-rose-500"
++      hx-delete="/api/snapshot"
++      hx-vals='{"snapshot_id": "{{ id }}"}'
++      hx-swap="none"
++      hx-on::after-request="htmx.trigger(document.getElementById('snapshot-list-body'), 'refresh', {});"
++    >Delete</button>
++  </td>
++</tr>
++{{/ snapshots}}
++</template>
++
++<template id="snapshot-task-list">
++{{# tasks}}
++<tr>
++  <td class="whitespace-nowrap px-1 py-2 text-sm font-medium text-gray-900">{{ task_id }}</td>
++  <td class="whitespace-nowrap px-1 py-2 text-sm text-gray-500">{{ state }}</td>
++  <td class="whitespace-nowrap px-1 py-2 text-sm text-gray-500">{{ name }}</td>
++  <td class="whitespace-nowrap px-1 py-2 font-mono text-xs text-gray-500">{{ coro }}</td>
++  <td class="break-all px-1 py-2 font-mono text-xs text-gray-500">{{ created_location }}</td>
++  <td class="whitespace-nowrap px-1 py-2 font-mono text-sm text-gray-500">{{ since }}</td>
++  <td class="relative whitespace-nowrap px-1 py-2 text-right text-sm font-medium sm:pr-0">
++    <a
++      type="button"
++      class="cursor-pointer rounded bg-indigo-600 px-2 py-1 text-xs font-semibold text-white shadow-sm hover:bg-indigo-500"
++      href="/trace-snapshot?snapshot_id={{ snapshot_id }}&amp;task_id={{ task_id }}"
++    >Trace</a>
++  </td>
++</tr>
++{{/ tasks}}
++</template>
++{% endraw %}
++
++<div class="px-4 sm:px-6 lg:px-8">
++  <div class="mt-8 flow-root">
++    <div class="-mx-4 -my-2 overflow-x-auto sm:-mx-6 lg:-mx-8">
++      <div class="inline-block min-w-full px-0 py-2 align-middle">
++        <table class="min-w-full divide-y divide-gray-300">
++          <thead>
++            <tr>
++              <th scope="col" class="py-2.5 pl-4 pr-3 text-left text-sm font-semibold text-gray-900 sm:pl-0">Task ID</th>
++              <th scope="col" class="px-1 py-2.5 text-left text-sm font-semibold text-gray-900">State</th>
++              <th scope="col" class="px-1 py-2.5 text-left text-sm font-semibold text-gray-900">Name</th>
++              <th scope="col" class="px-1 py-2.5 text-left text-sm font-semibold text-gray-900">Coroutine</th>
++              <th scope="col" class="px-1 py-2.5 text-left text-sm font-semibold text-gray-900">Created Location</th>
++              <th scope="col" class="px-1 py-2.5 text-left text-sm font-semibold text-gray-900">Since</th>
++              <th scope="col" class="relative py-3.5 pl-3 pr-4 sm:pr-0">
++                <span class="sr-only">Action</span>
++              </th>
++            </tr>
++          </thead>
++          <tbody id="snapshot-task-body" class="divide-y divide-gray-200">
++          </tbody>
++        </table>
++      </div>
++    </div>
++  </div>
++</div>
++{% endblock %}
+diff --git a/changes/456.feature b/changes/456.feature
+new file mode 100644
+index 0000000..d494f81
+--- /dev/null
++++ b/changes/456.feature
+@@ -0,0 +1 @@
++Added the task snapshot feature to freeze and compare the running/terminated task states over time, available from the terminal UI (``snapshot`` command group), the web UI (the ``/snapshots`` page and the ``/api/snapshot/`` endpoints), and the Python API of :class:`~aiomonitor.monitor.Monitor`
+diff --git a/docs/reference/monitor.rst b/docs/reference/monitor.rst
+index b5ff331..864ea3e 100644
+--- a/docs/reference/monitor.rst
++++ b/docs/reference/monitor.rst
+@@ -43,3 +43,19 @@ The Monitor
+    .. autoproperty:: host
+ 
+    .. autoproperty:: port
++
++   .. automethod:: capture_snapshot()
++
++   .. automethod:: list_snapshots()
++
++   .. automethod:: get_snapshot()
++
++   .. automethod:: delete_snapshot()
++
++   .. automethod:: format_snapshot_task_list()
++
++   .. automethod:: format_snapshot_terminated_task_list()
++
++   .. automethod:: format_snapshot_task_stack()
++
++   .. automethod:: format_snapshot_diff()
+diff --git a/docs/tutorial.rst b/docs/tutorial.rst
+index 96aa83d..f3ba1b3 100644
+--- a/docs/tutorial.rst
++++ b/docs/tutorial.rst
+@@ -76,6 +76,7 @@ Once connection established, one can type commands, for instance ``help``::
+       ps (p)                  Show task table
+       ps-terminated (pst,pt)  List recently terminated/cancelled tasks
+       signal                  Send a Unix signal
++      snapshot (snap)         Take and compare the snapshots of task states
+       stacktrace (st,stack)   Print a stack trace from the event loop thread
+       where (w)               Show stack frames and the task creation chain of a task
+       where-terminated (wt)   Show stack frames and the termination/cancellation chain of a task
+@@ -157,6 +158,47 @@ including their recursive stack traces.  You can also cancel specific tasks ther
+ To see the recursive task creation and termination history, you should pass
+ ``hook_task_factory=True`` to the ``start_monitor()`` function.
+ 
++The "Snapshots" navigation menu provides the same capability in a static way:
++it lets you freeze the current task states, and then compare them later to find
++out which tasks were added or removed in between.
++
++
++.. _task-snapshots:
++
++Task snapshots
++--------------
++
++Task snapshots are the frozen records of the running and terminated task states
++at a specific moment.  You can capture, list, inspect, compare, and delete them
++both in the terminal UI and the web UI, or programmatically using the Python API.
++
++.. code::
++
++    monitor >>> snapshot save --name before-restart
++    ✓ Saved snapshot 1 (name: before-restart)
++    monitor >>> snapshot save
++    ✓ Saved snapshot 2
++    monitor >>> snapshot ls
++    2 snapshots captured
++    +--------------------------------------------------------------+
++    | Snapshot ID  Name            Running Tasks  Terminated Tasks |
++    +--------------------------------------------------------------+
++    | 1            before-restart  3              0                |
++    | 2                            4              0                |
++    +--------------------------------------------------------------+
++    monitor >>> snapshot show 1
++    monitor >>> snapshot where 1 140000012345678
++    monitor >>> snapshot diff 1 2
++    monitor >>> snapshot delete 1
++
++The same functionality is available as the Python API of :class:`~aiomonitor.monitor.Monitor`:
++``capture_snapshot()``, ``list_snapshots()``, ``get_snapshot()``, ``delete_snapshot()``,
++``format_snapshot_task_list()``, ``format_snapshot_terminated_task_list()``,
++``format_snapshot_task_stack()``, and ``format_snapshot_diff()``.
++The oldest snapshots exceeding ``max_snapshots`` (10 by default) are evicted
++automatically, and the unnamed ones are evicted first so that you can preserve
++the important snapshots by giving them names.
++
+ 
+ .. _cust-commands:
+ 
+diff --git a/tests/test_monitor.py b/tests/test_monitor.py
+index 9ef832d..e1481e3 100644
+--- a/tests/test_monitor.py
++++ b/tests/test_monitor.py
+@@ -286,3 +286,234 @@ async def test_custom_monitor_command(monitor: Monitor):
+ 
+     resp = await invoke_command(monitor, ["something", "someargument"])
+     assert "doing something with someargument" in resp
++
++
++async def _create_sleeping_task(mon: Monitor, name: str) -> asyncio.Task[None]:
++    async def sleeper():
++        await asyncio.sleep(100)
++
++    task = mon._monitored_loop.create_task(sleeper(), name=name)
++    await asyncio.sleep(0.05)
++    return task
++
++
++@pytest.mark.asyncio
++async def test_snapshot_api(monitor: Monitor) -> None:
++    task1 = await _create_sleeping_task(monitor, "task1")
++    snapshot_id_1 = await monitor.capture_snapshot()
++    assert snapshot_id_1 == 1
++    snapshot_id_2 = await monitor.capture_snapshot("first")
++    assert snapshot_id_2 == 2
++    summaries = monitor.list_snapshots()
++    assert [summary.id for summary in summaries] == [snapshot_id_1, snapshot_id_2]
++    assert summaries[0].name == ""
++    assert summaries[1].name == "first"
++    assert summaries[0].running_count > 0
++    assert summaries[0].terminated_count == 0
++    tasks = monitor.format_snapshot_task_list(snapshot_id_1)
++    assert any(task.task_id == str(id(task1)) for task in tasks)
++    stack = monitor.format_snapshot_task_stack(snapshot_id_1, str(id(task1)))
++    assert stack[0].type == "header"
++    assert "Stack of" in stack[0].content
++    # A second task appears in the newer snapshot.
++    task2 = await _create_sleeping_task(monitor, "task2")
++    snapshot_id_3 = await monitor.capture_snapshot()
++    diff = monitor.format_snapshot_diff(snapshot_id_1, snapshot_id_3)
++    assert len(diff.added) == 1
++    assert len(diff.removed) == 0
++    assert len(diff.common) == len(tasks)
++    assert diff.added[0].name == "task2"
++    # Errors for the missing snapshots and tasks
++    with pytest.raises(KeyError):
++        monitor.get_snapshot(999)
++    with pytest.raises(KeyError):
++        monitor.delete_snapshot(999)
++    with pytest.raises(KeyError):
++        monitor.format_snapshot_task_list(999)
++    with pytest.raises(KeyError):
++        monitor.format_snapshot_terminated_task_list(999)
++    with pytest.raises(KeyError):
++        monitor.format_snapshot_task_stack(999, str(id(task1)))
++    with pytest.raises(KeyError):
++        monitor.format_snapshot_task_stack(snapshot_id_3, "12345")
++    with pytest.raises(KeyError):
++        monitor.format_snapshot_diff(snapshot_id_3, 999)
++    with pytest.raises(KeyError):
++        monitor.format_snapshot_diff(999, snapshot_id_3)
++    # Deletion
++    monitor.delete_snapshot(snapshot_id_1)
++    assert [summary.id for summary in monitor.list_snapshots()] == [
++        snapshot_id_2,
++        snapshot_id_3,
++    ]
++    with pytest.raises(KeyError):
++        monitor.delete_snapshot(snapshot_id_1)
++    task1.cancel()
++    task2.cancel()
++
++
++@pytest.mark.asyncio
++async def test_snapshot_terminated_tasks_and_timing(event_loop) -> None:
++    with Monitor(event_loop, console_enabled=False) as monitor:
++        task1 = await _create_sleeping_task(monitor, "task1")
++        snapshot_id = await monitor.capture_snapshot()
++        # Since the task factory is not hooked, the timing fields are masked as "-".
++        task_info = next(
++            t
++            for t in monitor.format_snapshot_task_list(snapshot_id)
++            if t.task_id == str(id(task1))
++        )
++        assert task_info.since == "-"
++        task1.cancel()
++        await asyncio.sleep(0.1)
++
++    with Monitor(event_loop, console_enabled=False, hook_task_factory=True) as monitor:
++        task1 = await _create_sleeping_task(monitor, "task1")
++        await asyncio.sleep(0.1)
++        snapshot_id_1 = await monitor.capture_snapshot()
++        task_info = next(
++            t
++            for t in monitor.format_snapshot_task_list(snapshot_id_1)
++            if t.task_id == str(id(task1))
++        )
++        # The real timing information is kept when the task factory is hooked.
++        assert task_info.since != "-"
++        task1.cancel()
++        await asyncio.sleep(0.1)
++        snapshot_id_2 = await monitor.capture_snapshot()
++        assert monitor.format_snapshot_terminated_task_list(snapshot_id_1) == []
++        terminated_tasks = monitor.format_snapshot_terminated_task_list(snapshot_id_2)
++        assert len(terminated_tasks) == 1
++        assert terminated_tasks[0].name == "task1"
++        assert terminated_tasks[0].terminated_since != "-"
++        summaries = monitor.list_snapshots()
++        assert [summary.terminated_count for summary in summaries] == [0, 1]
++
++
++@pytest.mark.asyncio
++async def test_snapshot_eviction(event_loop) -> None:
++    with Monitor(event_loop, console_enabled=False, max_snapshots=3) as monitor:
++        for _ in range(5):
++            await monitor.capture_snapshot()
++        assert [s.id for s in monitor.list_snapshots()] == [3, 4, 5]
++        # The named snapshots are preserved.
++        await monitor.capture_snapshot("kept")
++        for _ in range(5):
++            await monitor.capture_snapshot()
++        summaries = monitor.list_snapshots()
++        assert [s.name for s in summaries] == ["kept", "", ""]
++    with start_monitor(event_loop, console_enabled=False, max_snapshots=2) as monitor:
++        assert monitor._max_snapshots == 2
++        for _ in range(4):
++            await monitor.capture_snapshot()
++        assert [s.id for s in monitor.list_snapshots()] == [3, 4]
++
++
++@pytest.mark.asyncio
++async def test_snapshot_commands(monitor: Monitor) -> None:
++    resp = await invoke_command(monitor, ["snapshot", "--help"])
++    assert "save" in resp
++    resp = await invoke_command(monitor, ["snapshot", "save"])
++    assert "Saved snapshot 1" in resp
++    resp = await invoke_command(monitor, ["snapshot", "save", "--name", "mysnap"])
++    assert "mysnap" in resp
++    resp = await invoke_command(monitor, ["snapshot", "ls"])
++    assert "Snapshot ID" in resp
++    task1 = await _create_sleeping_task(monitor, "task1")
++    resp = await invoke_command(monitor, ["snapshot", "save"])
++    assert "Saved snapshot 3" in resp
++    task2 = await _create_sleeping_task(monitor, "task2")
++    await invoke_command(monitor, ["snapshot", "save"])
++    resp = await invoke_command(monitor, ["snapshot", "show", "3"])
++    assert "task1" in resp
++    resp = await invoke_command(monitor, ["snapshot", "show", "999"])
++    assert "No snapshot 999" in resp
++    resp = await invoke_command(monitor, ["snapshot", "where", "3", str(id(task1))])
++    assert "Stack of" in resp
++    resp = await invoke_command(monitor, ["snapshot", "where", "999", str(id(task1))])
++    assert "No snapshot 999" in resp
++    resp = await invoke_command(monitor, ["snapshot", "where", "3", "12345"])
++    assert "No task 12345" in resp
++    resp = await invoke_command(monitor, ["snapshot", "diff", "1", "3"])
++    assert "added" in resp
++    assert "removed" in resp
++    assert "common" in resp
++    resp = await invoke_command(monitor, ["snapshot", "diff", "1", "999"])
++    assert "No snapshot 999" in resp
++    resp = await invoke_command(monitor, ["snapshot", "delete", "1"])
++    assert "Deleted snapshot 1" in resp
++    resp = await invoke_command(monitor, ["snapshot", "delete", "1"])
++    assert "No snapshot 1" in resp
++    resp = await invoke_command(monitor, ["snapshot", "list"])
++    assert "mysnap" in resp
++    task1.cancel()
++    task2.cancel()
++
++
++@pytest.mark.asyncio
++async def test_snapshot_webui(monitor: Monitor) -> None:
++    from aiohttp.test_utils import TestClient, TestServer
++
++    from aiomonitor.webui.app import init_webui
++
++    app = await init_webui(monitor)
++    client = TestClient(TestServer(app))
++    await client.start_server()
++    try:
++        resp = await client.post("/api/snapshot/save", data={})
++        assert resp.status == 200
++        assert (await resp.json())["id"] == 1
++        resp = await client.post("/api/snapshot/save", data={"name": "api"})
++        assert (await resp.json())["id"] == 2
++        task1 = await _create_sleeping_task(monitor, "task1")
++        resp = await client.post("/api/snapshot/save", data={})
++        assert (await resp.json())["id"] == 3
++        resp = await client.get("/api/snapshot/list")
++        snapshots = (await resp.json())["snapshots"]
++        assert [s["id"] for s in snapshots] == [1, 2, 3]
++        assert snapshots[1]["name"] == "api"
++        assert snapshots[0]["running_count"] > 0
++        resp = await client.post("/api/snapshot/tasks", data={"snapshot_id": "3"})
++        tasks = (await resp.json())["tasks"]
++        assert any(t["task_id"] == str(id(task1)) for t in tasks)
++        resp = await client.post(
++            "/api/snapshot/trace",
++            data={"snapshot_id": "3", "task_id": str(id(task1))},
++        )
++        assert resp.status == 200
++        assert len((await resp.json())["trace_data"]) > 0
++        resp = await client.post(
++            "/api/snapshot/trace",
++            data={"snapshot_id": "3", "task_id": "12345"},
++        )
++        assert resp.status == 404
++        resp = await client.post("/api/snapshot/trace", data={"task_id": "12345"})
++        assert resp.status == 400
++        resp = await client.post(
++            "/api/snapshot/diff",
++            data={"snapshot_id_1": "1", "snapshot_id_2": "3"},
++        )
++        diff = await resp.json()
++        assert len(diff["added"]) >= 1
++        assert str(id(task1)) in [t["task_id"] for t in diff["added"]]
++        # Only the transient aiohttp request handler tasks may differ
++        # in the reverse direction in this test setup.
++        assert all("RequestHandler" in t["coro"] for t in diff["removed"])
++        assert len(diff["common"]) > 0
++        resp = await client.post(
++            "/api/snapshot/diff",
++            data={"snapshot_id_1": "1", "snapshot_id_2": "999"},
++        )
++        assert resp.status == 404
++        resp = await client.delete("/api/snapshot", params={"snapshot_id": "1"})
++        assert resp.status == 200
++        resp = await client.delete("/api/snapshot", params={"snapshot_id": "1"})
++        assert resp.status == 404
++        resp = await client.delete("/api/snapshot")
++        assert resp.status == 400
++        resp = await client.get("/snapshots")
++        assert resp.status == 200
++        assert "Snapshots" in await resp.text()
++        task1.cancel()
++    finally:
++        await client.close()

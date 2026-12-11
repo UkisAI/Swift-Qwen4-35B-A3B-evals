@@ -1,0 +1,1147 @@
+diff --git a/bandit/core/manager.py b/bandit/core/manager.py
+index cc0e345..1dc4aa5 100644
+--- a/bandit/core/manager.py
++++ b/bandit/core/manager.py
+@@ -8,9 +8,7 @@ import io
+ import json
+ import logging
+ import os
+-import re
+ import sys
+-import tokenize
+ import traceback
+ 
+ from rich import progress
+@@ -20,12 +18,11 @@ from bandit.core import extension_loader
+ from bandit.core import issue
+ from bandit.core import meta_ast as b_meta_ast
+ from bandit.core import metrics
++from bandit.core import nosec as b_nosec
+ from bandit.core import node_visitor as b_node_visitor
+ from bandit.core import test_set as b_test_set
+ 
+ LOG = logging.getLogger(__name__)
+-NOSEC_COMMENT = re.compile(r"#\s*nosec:?\s*(?P<tests>[^#]+)?#?")
+-NOSEC_COMMENT_TESTS = re.compile(r"(?:(B\d+|[a-z\d_]+),?)+", re.IGNORECASE)
+ PROGRESS_THRESHOLD = 50
+ 
+ 
+@@ -306,19 +303,15 @@ class BanditManager:
+             self.metrics.begin(fname)
+             self.metrics.count_locs(lines)
+             # nosec_lines is a dict of line number -> set of tests to ignore
+-            #                                         for the line
++            #                                         for the line, an empty
++            #                                         set means all tests are
++            #                                         ignored for that line
+             nosec_lines = dict()
+-            try:
+-                fdata.seek(0)
+-                tokens = tokenize.tokenize(fdata.readline)
+-
+-                if not self.ignore_nosec:
+-                    for toktype, tokval, (lineno, _), _, _ in tokens:
+-                        if toktype == tokenize.COMMENT:
+-                            nosec_lines[lineno] = _parse_nosec_comment(tokval)
+-
+-            except tokenize.TokenError:
+-                pass
++            if not self.ignore_nosec:
++                comments, statements = b_nosec.parse_tokens(fdata)
++                nosec_lines = b_nosec.collect_suppressions(
++                    comments, statements, lines, self.b_ts.get_test_ids()
++                )
+             score = self._execute_ast_visitor(fname, fdata, data, nosec_lines)
+             self.scores.append(score)
+             self.metrics.count_issues([score])
+@@ -462,38 +455,8 @@ def _find_candidate_matches(unmatched_issues, results_list):
+ 
+ 
+ def _find_test_id_from_nosec_string(extman, match):
+-    test_id = extman.check_id(match)
+-    if test_id:
+-        return match
+-    # Finding by short_id didn't work, let's check the test name
+-    test_id = extman.get_test_id(match)
+-    if not test_id:
+-        # Name and short id didn't work:
+-        LOG.warning(
+-            "Test in comment: %s is not a test name or id, ignoring", match
+-        )
+-    return test_id  # We want to return None or the string here regardless
++    return b_nosec._find_test_id_from_nosec_string(extman, match)
+ 
+ 
+ def _parse_nosec_comment(comment):
+-    found_no_sec_comment = NOSEC_COMMENT.search(comment)
+-    if not found_no_sec_comment:
+-        # there was no nosec comment
+-        return None
+-
+-    matches = found_no_sec_comment.groupdict()
+-    nosec_tests = matches.get("tests", set())
+-
+-    # empty set indicates that there was a nosec comment without specific
+-    # test ids or names
+-    test_ids = set()
+-    if nosec_tests:
+-        extman = extension_loader.MANAGER
+-        # lookup tests by short code or name
+-        for test in NOSEC_COMMENT_TESTS.finditer(nosec_tests):
+-            test_match = test.group(1)
+-            test_id = _find_test_id_from_nosec_string(extman, test_match)
+-            if test_id:
+-                test_ids.add(test_id)
+-
+-    return test_ids
++    return b_nosec.parse_nosec_comment(comment)
+diff --git a/bandit/core/nosec.py b/bandit/core/nosec.py
+new file mode 100644
+index 0000000..9efac2e
+--- /dev/null
++++ b/bandit/core/nosec.py
+@@ -0,0 +1,548 @@
++#
++# SPDX-License-Identifier: Apache-2.0
++"""Support for nosec comments and nosec suppression directives.
++
++Bandit supports three flavors of inline suppression:
++
++* ``# nosec`` - suppresses all findings reported for the line (or the
++  statement the line belongs to) the comment is written on.  A list of
++  test IDs or test names may be appended to only suppress those tests.
++* ``# nosec-begin [SELECTOR]`` / ``# nosec-end`` - suppresses findings for
++  a region of the file.
++* ``# nosec-next-line [SELECTOR]`` - suppresses findings for the next
++  statement following the directive.
++
++All of the directives accept an optional selector argument which describes
++the set of tests being suppressed.  The selector may be omitted, in which
++case all tests are suppressed, or it may be a simple list of test IDs and
++test names separated by spaces or commas.  A richer expression syntax is
++also supported using ``|`` (union), ``&`` (intersection), ``-`` (difference)
++and ``!`` (negation) operators along with parentheses for grouping.  Test
++IDs may contain a glob wildcard, for example ``B6*``.
++
++Internally suppressions are represented by a mapping of physical line number
++to the set of suppressed test IDs.  An empty set is used to signal a
++"blanket" suppression, that is a suppression which is not limited to any
++specific tests.
++"""
++import fnmatch
++import logging
++import re
++import tokenize
++
++from bandit.core import extension_loader
++
++LOG = logging.getLogger(__name__)
++
++# an inline ``# nosec`` comment, the negative lookahead makes sure that the
++# directive keywords (``# nosec-begin`` and friends) are not mistaken for
++# plain inline nosec comments
++NOSEC_COMMENT = re.compile(
++    r"#\s*nosec(?!-(?:begin|end|next-line)):?\s*(?P<tests>[^#]+)?#?"
++)
++NOSEC_COMMENT_TESTS = re.compile(r"(?:(B\d+|[a-z\d_]+),?)+", re.IGNORECASE)
++
++# the ``# nosec-begin``, ``# nosec-end`` and ``# nosec-next-line``
++# directives, the directive keywords are case insensitive
++NOSEC_DIRECTIVE = re.compile(
++    r"#\s*nosec-(?P<kind>begin|end|next-line)(?![\w-])\s*(?P<args>[^#]*)",
++    re.IGNORECASE,
++)
++
++BEGIN = "begin"
++END = "end"
++NEXT_LINE = "next-line"
++
++ALL_TESTS = "all"
++NONE_TESTS = "none"
++
++# characters which may appear on a line without it holding any actual code,
++# this is used when looking for the statement following a nosec-next-line
++# directive
++SKIPPABLE_CHARS = frozenset(b"()[]{};." + b" \t\f\v\r")
++
++WORD_RE = re.compile(r"[A-Za-z0-9_*?.\[\]]+")
++OPERATORS = frozenset("|&-!(),")
++
++
++class SelectorSyntaxError(ValueError):
++    """Raised when a nosec directive selector cannot be parsed."""
++
++
++class NosecLines(dict):
++    """Maps line numbers to the set of tests suppressed on that line.
++
++    An empty set means that every test is suppressed for that line, which is
++    what a blanket suppression is represented by.  The lines holding an
++    inline ``# nosec`` comment are also tracked, since only those are able
++    to complain about a test which never fired.
++    """
++
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++        self.inline = set()
++
++
++def parse_nosec_comment(comment):
++    """Parse an inline nosec comment.
++
++    :param comment: the comment to look for a nosec comment in
++    :return: None when the comment is not a nosec comment, the (possibly
++             empty) set of tests being suppressed otherwise. An empty set
++             means all tests are suppressed.
++    """
++    found_no_sec_comment = NOSEC_COMMENT.search(comment)
++    if not found_no_sec_comment:
++        # there was no nosec comment
++        return None
++
++    matches = found_no_sec_comment.groupdict()
++    nosec_tests = matches.get("tests")
++
++    # empty set indicates that there was a nosec comment without specific
++    # test ids or names
++    test_ids = set()
++    if nosec_tests:
++        extman = extension_loader.MANAGER
++        # lookup tests by short code or name
++        for test in NOSEC_COMMENT_TESTS.finditer(nosec_tests):
++            test_match = test.group(1)
++            test_id = _find_test_id_from_nosec_string(extman, test_match)
++            if test_id:
++                test_ids.add(test_id)
++
++    return test_ids
++
++
++def parse_tokens(fileobj):
++    """Collect the comments and the statement spans of a file.
++
++    :param fileobj: a binary file like object, it is repositioned at the
++                    start of the file by this function
++    :return: a tuple of the comments (dict of line number to comment text)
++             and the statement spans (list of (first line, last line))
++    """
++    comments = {}
++    statements = []
++    start = None
++    end = None
++    try:
++        fileobj.seek(0)
++        for token in tokenize.tokenize(fileobj.readline):
++            toktype = token.type
++            if toktype == tokenize.COMMENT:
++                comments[token.start[0]] = token.string
++                continue
++            if toktype in (
++                tokenize.NL,
++                tokenize.INDENT,
++                tokenize.DEDENT,
++                tokenize.ENDMARKER,
++            ):
++                continue
++            if toktype == tokenize.NEWLINE:
++                if start is not None:
++                    statements.append((start, end))
++                start = None
++                continue
++            if start is None:
++                start = token.start[0]
++            lineno = token.end[0] or token.start[0]
++            if lineno > (end or 0):
++                end = lineno
++    except tokenize.TokenError:
++        # the file could not be fully tokenized, keep whatever was found
++        pass
++    if start is not None:
++        statements.append((start, end))
++    return comments, statements
++
++
++def parse_directive(comment):
++    """Find the nosec directives contained in a comment.
++
++    :param comment: the comment to look for directives in
++    :return: a list of (kind, args) tuples in the order they appear
++    """
++    directives = []
++    for match in NOSEC_DIRECTIVE.finditer(comment):
++        directives.append((match.group("kind").lower(), match.group("args")))
++    return directives
++
++
++def collect_suppressions(comments, statements, lines, enabled_tests=()):
++    """Build the mapping of line number to suppressed tests.
++
++    :param comments: dict of line number to comment text
++    :param statements: list of (first line, last line) statement spans
++    :param lines: the lines of the file being scanned
++    :param enabled_tests: the set of tests enabled for this run
++    :return: dict of line number to the set of suppressed tests, an empty
++             set meaning all tests are suppressed for that line
++    """
++    enabled = frozenset(enabled_tests or ())
++    suppressions = NosecLines()
++
++    # inline nosec comments are collected first so that any directive
++    # covering the same line gets merged into them
++    for lineno, comment in sorted(comments.items()):
++        tests = parse_nosec_comment(comment)
++        if tests is not None:
++            suppressions[lineno] = set(tests)
++            suppressions.inline.add(lineno)
++
++    spans = _region_spans(comments, lines, enabled)
++    spans += _next_line_spans(comments, statements, lines, enabled)
++
++    for start, end, tests in spans:
++        if tests is None:
++            # the directive resolved to no suppression at all
++            continue
++        for lineno in range(start, end + 1):
++            _merge_suppressions(suppressions, lineno, tests)
++
++    return suppressions
++
++
++def combine_suppressions(nosec_lines, linenos):
++    """Combine every suppression applying to the given lines.
++
++    A blanket suppression dominates any specific suppression, and a set of
++    specific tests is the union of all of the applicable suppressions.
++
++    :param nosec_lines: dict of line number to the set of suppressed tests
++    :param linenos: the line numbers to look for suppressions on
++    :return: None when no suppression applies, an empty set when a blanket
++             suppression applies, otherwise the set of suppressed tests
++    """
++    combined = None
++    for lineno in linenos:
++        tests = nosec_lines.get(lineno)
++        if tests is None:
++            continue
++        if not tests:
++            # a blanket suppression dominates everything else
++            return set()
++        if combined is None:
++            combined = set(tests)
++        else:
++            combined |= tests
++    return combined
++
++
++def resolve_selector(selector, enabled_tests=()):
++    """Resolve the selector of a nosec directive into a set of tests.
++
++    :param selector: the selector argument of the directive
++    :param enabled_tests: the set of tests enabled for this run
++    :return: None when nothing should be suppressed, an empty set when all
++             tests should be suppressed, otherwise the set of tests being
++             suppressed
++    """
++    enabled = frozenset(enabled_tests or ())
++    text = (selector or "").strip().lstrip(":").strip()
++    if not text:
++        # no selector at all means every test is suppressed
++        return set()
++
++    try:
++        tests = _parse_expression(text, enabled)
++    except SelectorSyntaxError as e:
++        LOG.debug("unable to parse nosec selector %r: %s", text, e)
++        tests = _plain_union(text, enabled)
++
++    if not tests:
++        # nothing matched, so nothing is being suppressed
++        return None
++    if set(tests) >= set(enabled):
++        # every enabled test is suppressed, that is a blanket suppression
++        return set()
++    return set(tests)
++
++
++class _TestResolver:
++    """Resolves the individual tokens of a selector expression."""
++
++    def __init__(self, enabled):
++        self.enabled = frozenset(enabled)
++        self.extman = extension_loader.MANAGER
++
++    @property
++    def all_tests(self):
++        return frozenset(self.enabled)
++
++    def resolve(self, token):
++        lowered = token.lower()
++        if lowered == ALL_TESTS:
++            return self.all_tests
++        if lowered == NONE_TESTS:
++            return frozenset()
++        word = token.upper()
++        if word in self.enabled:
++            return frozenset({word})
++        if _is_glob(token):
++            return frozenset(
++                t for t in self.enabled if fnmatch.fnmatchcase(t, word)
++            )
++        # the token may be the name of a test rather than its id
++        test_id = self.extman.get_test_id(token)
++        if test_id:
++            return frozenset({test_id})
++        LOG.warning(
++            "Test in nosec directive: %s is not a test name or id, ignoring",
++            token,
++        )
++        return frozenset()
++
++
++def _is_glob(token):
++    return any(char in token for char in "*?[")
++
++
++def _plain_union(selector, enabled):
++    """Fallback used when a selector cannot be parsed as an expression."""
++    resolver = _TestResolver(enabled)
++    tests = set()
++    for token in re.split(r"[\s,]+", selector):
++        if not token:
++            continue
++        tests |= resolver.resolve(token)
++    return tests
++
++
++class _Parser:
++    """A tiny recursive descent parser for selector expressions.
++
++    The grammar (in descending order of precedence) is::
++
++        expression := term (('|' | ',' | ε) term)*
++        term       := factor (('&' | '-') factor)*
++        factor     := '!' factor | atom
++        atom       := '(' expression ')' | TOKEN
++    """
++
++    def __init__(self, tokens, resolver):
++        self.tokens = tokens
++        self.resolver = resolver
++        self.pos = 0
++
++    # -- helpers ---------------------------------------------------------
++    def peek(self):
++        if self.pos < len(self.tokens):
++            return self.tokens[self.pos]
++        return (None, None)
++
++    def advance(self):
++        token = self.peek()
++        self.pos += 1
++        return token
++
++    # -- grammar ---------------------------------------------------------
++    def parse(self):
++        result = self.parse_expression()
++        if self.pos != len(self.tokens):
++            raise SelectorSyntaxError("unexpected trailing input")
++        return result
++
++    def parse_expression(self):
++        result = self.parse_term()
++        while True:
++            kind = self.peek()[0]
++            if kind in ("|", ","):
++                self.advance()
++                result = result | self.parse_term()
++            elif kind in ("word", "(", "!"):
++                # two selectors separated by whitespace are unioned
++                result = result | self.parse_term()
++            else:
++                break
++        return result
++
++    def parse_term(self):
++        result = self.parse_factor()
++        while True:
++            kind = self.peek()[0]
++            if kind == "&":
++                self.advance()
++                result = result & self.parse_factor()
++            elif kind == "-":
++                self.advance()
++                result = result - self.parse_factor()
++            else:
++                break
++        return result
++
++    def parse_factor(self):
++        if self.peek()[0] == "!":
++            self.advance()
++            return self.resolver.all_tests - self.parse_factor()
++        return self.parse_atom()
++
++    def parse_atom(self):
++        kind, value = self.advance()
++        if kind == "word":
++            return self.resolver.resolve(value)
++        if kind == "(":
++            result = self.parse_expression()
++            if self.peek()[0] != ")":
++                raise SelectorSyntaxError("unbalanced parenthesis")
++            self.advance()
++            return result
++        raise SelectorSyntaxError(f"unexpected token {value!r}")
++
++
++def _lex(selector):
++    tokens = []
++    pos = 0
++    length = len(selector)
++    while pos < length:
++        char = selector[pos]
++        if char.isspace():
++            pos += 1
++            continue
++        if char in OPERATORS:
++            tokens.append((char, char))
++            pos += 1
++            continue
++        match = WORD_RE.match(selector, pos)
++        if not match:
++            raise SelectorSyntaxError(f"unexpected character {char!r}")
++        tokens.append(("word", match.group(0)))
++        pos = match.end()
++    return tokens
++
++
++def _parse_expression(selector, enabled):
++    tokens = _lex(selector)
++    if not tokens:
++        raise SelectorSyntaxError("empty selector")
++    return _Parser(tokens, _TestResolver(enabled)).parse()
++
++
++class _Region:
++    """A region of the file opened by a nosec-begin directive."""
++
++    def __init__(self, start, indent, tests):
++        self.start = start
++        self.indent = indent
++        self.tests = tests
++
++
++def _region_spans(comments, lines, enabled):
++    """Compute the spans covered by the region directives."""
++    spans = []
++    stack = []
++    for lineno in sorted(comments):
++        for kind, args in parse_directive(comments[lineno]):
++            if kind == BEGIN:
++                tests = resolve_selector(args, enabled)
++                stack.append(
++                    _Region(lineno + 1, _indent(lines, lineno), tests)
++                )
++            elif kind == END:
++                if stack:
++                    region = stack.pop()
++                    # the region ends before the line holding the directive
++                    end = min(lineno - 1, _auto_end(region, lines))
++                    spans.append((region.start, end, region.tests))
++                # an unmatched end directive does nothing
++    for region in stack:
++        # an unterminated region runs until the end of the file
++        spans.append((region.start, _auto_end(region, lines), region.tests))
++
++    return [
++        (start, end, tests)
++        for start, end, tests in spans
++        if tests is not None and end >= start
++    ]
++
++
++def _next_line_spans(comments, statements, lines, enabled):
++    """Compute the spans covered by the next line directives."""
++    spans = []
++    for lineno in sorted(comments):
++        for kind, args in parse_directive(comments[lineno]):
++            if kind != NEXT_LINE:
++                continue
++            tests = resolve_selector(args, enabled)
++            if tests is None:
++                continue
++            start = _find_statement(lines, lineno)
++            if start is None:
++                continue
++            spans.append((start, _statement_end(start, statements), tests))
++    return spans
++
++
++def _statement_end(lineno, statements):
++    for start, end in statements or []:
++        if start <= lineno <= end:
++            return max(lineno, end)
++    return lineno
++
++
++def _find_statement(lines, lineno):
++    """Find the first line holding code after the given line."""
++    for line_no in range(lineno + 1, len(lines) + 1):
++        if not _is_skippable(lines[line_no - 1]):
++            return line_no
++    return None
++
++
++def _is_skippable(line):
++    stripped = line.strip()
++    if not stripped:
++        return True
++    if stripped.startswith(b"#"):
++        return True
++    return all(char in SKIPPABLE_CHARS for char in stripped)
++
++
++def _indent(lines, lineno):
++    """Get the indentation (in characters) of the given line."""
++    if lineno < 1 or lineno > len(lines):
++        return 0
++    line = lines[lineno - 1]
++    return len(line) - len(line.lstrip())
++
++
++def _auto_end(region, lines):
++    """Compute the last line of a region started by a directive."""
++    total = len(lines)
++    if region.indent <= 0:
++        # nothing can be indented less than this
++        return total
++    for lineno in range(region.start, total + 1):
++        line = lines[lineno - 1]
++        if not line.strip():
++            continue
++        if _indent(lines, lineno) < region.indent:
++            return lineno - 1
++    return total
++
++
++def _merge_suppressions(suppressions, lineno, tests):
++    """Merge a suppression into the suppressions of a single line."""
++    current = suppressions.get(lineno)
++    if current is None:
++        suppressions[lineno] = set(tests)
++        return
++    if not current or not tests:
++        # a blanket suppression dominates any specific suppression
++        suppressions[lineno] = set()
++        return
++    suppressions[lineno] = current | set(tests)
++
++
++def _find_test_id_from_nosec_string(extman, match):
++    test_id = extman.check_id(match)
++    if test_id:
++        return match
++    # Finding by short_id didn't work, let's check the test name
++    test_id = extman.get_test_id(match)
++    if not test_id:
++        # Name and short id didn't work:
++        LOG.warning(
++            "Test in comment: %s is not a test name or id, ignoring", match
++        )
++    return test_id  # We want to return None or the string here regardless
+diff --git a/bandit/core/test_set.py b/bandit/core/test_set.py
+index 1e7dd0d..9813dea 100644
+--- a/bandit/core/test_set.py
++++ b/bandit/core/test_set.py
+@@ -105,6 +105,19 @@ class BanditTestSet:
+                     check,
+                 )
+ 
++    def get_test_ids(self):
++        """Returns the set of test ids enabled by this test set."""
++        test_ids = set()
++        for plugin in self.plugins:
++            plugin = plugin.plugin
++            if plugin is blacklisting.blacklist:
++                for checks in getattr(plugin, "_config", {}).values():
++                    for check in checks:
++                        test_ids.add(check["id"])
++            elif hasattr(plugin, "_test_id"):
++                test_ids.add(plugin._test_id)
++        return test_ids
++
+     def get_tests(self, checktype):
+         """Returns all tests that are of type checktype
+ 
+diff --git a/bandit/core/tester.py b/bandit/core/tester.py
+index 32642a5..0a0466d 100644
+--- a/bandit/core/tester.py
++++ b/bandit/core/tester.py
+@@ -8,6 +8,7 @@ import warnings
+ 
+ from bandit.core import constants
+ from bandit.core import context as b_context
++from bandit.core import nosec as b_nosec
+ from bandit.core import utils
+ 
+ warnings.formatwarning = utils.warnings_formatter
+@@ -109,6 +110,7 @@ class BanditTester:
+                     if (
+                         nosec_tests_to_skip
+                         and test._test_id in nosec_tests_to_skip
++                        and self._is_inline_nosec(temp_context)
+                     ):
+                         LOG.warning(
+                             f"nosec encountered ({test._test_id}), but no "
+@@ -128,30 +130,26 @@ class BanditTester:
+         """Use context and optional test result to get set of tests to skip.
+         :param context: temp context
+         :param test_result: optional test result
+-        :return: set of tests to skip for the line based on contexts
++        :return: set of tests to skip for the line based on contexts, None
++                when nothing is being suppressed and an empty set when all
++                tests are being suppressed
+         """
+-        nosec_tests_to_skip = set()
+-        base_tests = (
+-            self.nosec_lines.get(test_result.lineno, None)
+-            if test_result
+-            else None
++        linenos = list(context.get("linerange") or [])
++        if test_result is not None:
++            lineno = getattr(test_result, "lineno", None)
++            if lineno is not None and lineno not in linenos:
++                linenos.append(lineno)
++
++        return b_nosec.combine_suppressions(self.nosec_lines, linenos)
++
++    def _is_inline_nosec(self, context):
++        """Check whether the line is covered by an inline nosec comment."""
++        inline = getattr(self.nosec_lines, "inline", None)
++        if inline is None:
++            return True
++        return any(
++            lineno in inline for lineno in context.get("linerange") or []
+         )
+-        context_tests = utils.get_nosec(self.nosec_lines, context)
+-
+-        # if both are none there were no comments
+-        # this is explicitly different from being empty.
+-        # empty set indicates blanket nosec comment without
+-        # individual test names or ids
+-        if base_tests is None and context_tests is None:
+-            nosec_tests_to_skip = None
+-
+-        # combine tests from current line and context line
+-        if base_tests is not None:
+-            nosec_tests_to_skip.update(base_tests)
+-        if context_tests is not None:
+-            nosec_tests_to_skip.update(context_tests)
+-
+-        return nosec_tests_to_skip
+ 
+     @staticmethod
+     def report_error(test, context, error):
+diff --git a/bandit/core/utils.py b/bandit/core/utils.py
+index 7feb214..faf749c 100644
+--- a/bandit/core/utils.py
++++ b/bandit/core/utils.py
+@@ -391,8 +391,10 @@ def check_ast_node(name):
+ 
+ 
+ def get_nosec(nosec_lines, context):
+-    for lineno in context["linerange"]:
+-        nosec = nosec_lines.get(lineno, None)
+-        if nosec is not None:
+-            return nosec
+-    return None
++    # imported here to avoid a circular import when loading the extension
++    # manager
++    from bandit.core import nosec
++
++    return nosec.combine_suppressions(
++        nosec_lines, context.get("linerange") or []
++    )
+diff --git a/doc/source/config.rst b/doc/source/config.rst
+index 185d6ae..c1f5b95 100644
+--- a/doc/source/config.rst
++++ b/doc/source/config.rst
+@@ -119,6 +119,67 @@ as an issue.
+ 
+   assert yaml.load("{}") == []  # nosec assert_used
+ 
++Region suppression
++------------------
++
++Rather than repeating an inline ``# nosec`` comment on every line, a whole
++region of a file may be suppressed using the ``# nosec-begin`` and
++``# nosec-end`` directives.  The region starts on the line following the
++``# nosec-begin`` directive and ends on the line before the ``# nosec-end``
++directive.  A region which is never ended runs until the end of the file.  When
++a region is started on an indented line it is ended automatically as soon as a
++following line is indented less than the line carrying the directive.
++
++.. code-block:: python
++
++  # nosec-begin B602
++  subprocess.Popen('/bin/ls *', shell=True)
++  subprocess.Popen('/bin/ls *', shell=True)
++  # nosec-end
++
++  subprocess.Popen('/bin/ls *', shell=True)  # reported
++
++An unmatched ``# nosec-end`` is ignored and any text which follows the
++``# nosec-end`` directive is discarded.
++
++Next statement suppression
++--------------------------
++
++The ``# nosec-next-line`` directive suppresses findings for the statement
++following the directive.  Blank lines, comments and lines which only hold
++grouping tokens, semicolons or ellipsis literals are skipped while looking for
++that statement.
++
++.. code-block:: python
++
++  # nosec-next-line B602
++  subprocess.Popen('/bin/ls *', shell=True)
++
++  subprocess.Popen('/bin/ls *', shell=True)  # reported
++
++Suppression directives
++----------------------
++
++The directive keywords (``nosec-begin``, ``nosec-end`` and ``nosec-next-line``)
++are matched without regard to case and every one of them, like the inline
++``# nosec`` comment, is ignored when bandit is run with ``--ignore-nosec``.
++
++All directives take an optional selector describing the tests being
++suppressed.  When the selector is omitted every test is suppressed, otherwise
++it may name test IDs or test names separated by spaces or commas.  Test IDs
++support a glob wildcard, so ``B6*`` selects every ``B6xx`` test.  The special
++selectors ``all`` and ``none`` select all tests and no tests respectively.
++Selectors may also combine tests using the ``|`` (union), ``&``
++(intersection), ``-`` (difference) and ``!`` (negation) operators, with
++parentheses available for grouping.  Selectors which cannot be parsed fall
++back to treating the whitespace and comma separated tokens as a union.
++
++.. code-block:: python
++
++  # nosec-begin (B6* | B4*) - B602
++  ...
++  # nosec-end
++
+ -----------------
+ Scanning Behavior
+ -----------------
+diff --git a/examples/nosec_directives.py b/examples/nosec_directives.py
+new file mode 100644
+index 0000000..6b0ee5e
+--- /dev/null
++++ b/examples/nosec_directives.py
+@@ -0,0 +1,22 @@
++import subprocess
++
++# nosec-begin B602
++subprocess.Popen('/bin/ls *', shell=True)
++subprocess.Popen('/bin/ls *', shell=True)
++# nosec-end
++
++subprocess.Popen('/bin/ls *', shell=True)
++
++# nosec-next-line B602
++subprocess.Popen('/bin/ls *', shell=True)
++subprocess.Popen('/bin/ls *', shell=True)
++
++
++def suppressed():
++    # nosec-next-line
++    subprocess.Popen('/bin/ls *', shell=True)
++    subprocess.Popen('/bin/ls *', shell=True)
++
++
++def reported():
++    subprocess.Popen('/bin/ls *', shell=True)
+diff --git a/tests/functional/test_functional.py b/tests/functional/test_functional.py
+index 08b1c5c..0a8c2a3 100644
+--- a/tests/functional/test_functional.py
++++ b/tests/functional/test_functional.py
+@@ -778,6 +778,30 @@ class FunctionalTests(testtools.TestCase):
+         }
+         self.check_example("nosec.py", expect)
+ 
++    def test_nosec_directives(self):
++        """Test the region and next line nosec directives."""
++        expect = {
++            "SEVERITY": {"UNDEFINED": 0, "LOW": 5, "MEDIUM": 0, "HIGH": 0},
++            "CONFIDENCE": {"UNDEFINED": 0, "LOW": 0, "MEDIUM": 0, "HIGH": 5},
++        }
++        self.check_example("nosec_directives.py", expect)
++
++        # three findings are suppressed by test id and one by a blanket
++        # suppression
++        expect_stats = {
++            "nosec": 1,
++            "skipped_tests": 3,
++        }
++        self.check_metrics("nosec_directives.py", expect_stats)
++
++    def test_ignore_nosec_directives(self):
++        """Test --ignore-nosec also ignores the nosec directives."""
++        expect = {
++            "SEVERITY": {"UNDEFINED": 0, "LOW": 9, "MEDIUM": 0, "HIGH": 0},
++            "CONFIDENCE": {"UNDEFINED": 0, "LOW": 0, "MEDIUM": 0, "HIGH": 9},
++        }
++        self.check_example("nosec_directives.py", expect, ignore_nosec=True)
++
+     def test_baseline_filter(self):
+         issue_text = (
+             "A Flask app appears to be run with debug=True, which "
+diff --git a/tests/unit/core/test_nosec.py b/tests/unit/core/test_nosec.py
+new file mode 100644
+index 0000000..d98429e
+--- /dev/null
++++ b/tests/unit/core/test_nosec.py
+@@ -0,0 +1,242 @@
++#
++# SPDX-License-Identifier: Apache-2.0
++import os
++
++import fixtures
++import testtools
++
++from bandit.core import config as b_config
++from bandit.core import manager as b_manager
++from bandit.core import nosec as b_nosec
++from bandit.core import test_set as b_test_set
++
++
++class NosecTests(testtools.TestCase):
++    """Tests for the nosec comment and directive handling."""
++
++    def run_source(
++        self, source, ignore_nosec=False, profile=None, name="test.py"
++    ):
++        """Run bandit against an in memory source file."""
++        directory = self.useFixture(fixtures.TempDir()).path
++        path = os.path.join(directory, name)
++        with open(path, "w") as fileobj:
++            fileobj.write(source)
++
++        conf = b_config.BanditConfig()
++        mgr = b_manager.BanditManager(
++            conf, "file", ignore_nosec=ignore_nosec, profile=profile
++        )
++        mgr.b_ts = b_test_set.BanditTestSet(config=conf, profile=profile)
++        mgr.discover_files([path], True)
++        mgr.run_tests()
++        issues = sorted((i.lineno, i.test_id) for i in mgr.get_issue_list())
++        totals = mgr.metrics.data["_totals"]
++        return issues, totals["nosec"], totals["skipped_tests"]
++
++    def test_parse_nosec_comment(self):
++        self.assertIsNone(b_nosec.parse_nosec_comment("# just a comment"))
++        # a directive is not an inline nosec comment
++        self.assertIsNone(b_nosec.parse_nosec_comment("# nosec-begin B602"))
++        self.assertIsNone(b_nosec.parse_nosec_comment("# nosec-end"))
++        self.assertIsNone(
++            b_nosec.parse_nosec_comment("# nosec-next-line B602")
++        )
++        self.assertEqual(set(), b_nosec.parse_nosec_comment("# nosec"))
++        self.assertEqual(
++            {"B602", "B101"},
++            b_nosec.parse_nosec_comment("# nosec B602, B101"),
++        )
++
++    def test_parse_directive(self):
++        self.assertEqual(
++            [("begin", "B602")],
++            b_nosec.parse_directive("# nosec-begin B602"),
++        )
++        self.assertEqual(
++            [("next-line", "")],
++            b_nosec.parse_directive("# noSEC-Next-Line"),
++        )
++        self.assertEqual(
++            [("begin", ""), ("end", "")],
++            b_nosec.parse_directive("# nosec-begin # nosec-end"),
++        )
++        self.assertEqual(
++            [], b_nosec.parse_directive("# nosec-beginning of the file")
++        )
++
++    def test_resolve_selector(self):
++        enabled = {"B101", "B602", "B603"}
++        # an empty selector suppresses everything
++        self.assertEqual(set(), b_nosec.resolve_selector("", enabled))
++        self.assertEqual(set(), b_nosec.resolve_selector(None, enabled))
++        self.assertEqual(set(), b_nosec.resolve_selector("all", enabled))
++        # none suppresses nothing
++        self.assertIsNone(b_nosec.resolve_selector("none", enabled))
++        # single test ids, names and globs
++        self.assertEqual({"B602"}, b_nosec.resolve_selector("B602", enabled))
++        self.assertEqual({"B602"}, b_nosec.resolve_selector("b602", enabled))
++        self.assertEqual(
++            {"B602"}, b_nosec.resolve_selector("B602,B602", enabled)
++        )
++        self.assertEqual(
++            {"B602", "B603"}, b_nosec.resolve_selector("B6*", enabled)
++        )
++        self.assertEqual(
++            {"B602"},
++            b_nosec.resolve_selector(
++                "subprocess_popen_with_shell_equals_true", enabled
++            ),
++        )
++        # union, intersection, difference and negation
++        self.assertEqual(
++            {"B101", "B602"}, b_nosec.resolve_selector("B101 B602", enabled)
++        )
++        self.assertEqual(
++            {"B602"}, b_nosec.resolve_selector("B602|B101 & B602", enabled)
++        )
++        self.assertEqual(
++            {"B602"}, b_nosec.resolve_selector("B6* - B603", enabled)
++        )
++        self.assertEqual(
++            {"B101", "B603"}, b_nosec.resolve_selector("!B602", enabled)
++        )
++        self.assertEqual(
++            {"B101"}, b_nosec.resolve_selector("(B101 B602) - B602", enabled)
++        )
++        # an unparseable selector falls back to a plain union
++        self.assertEqual(
++            {"B101", "B602"},
++            b_nosec.resolve_selector("B101 @@@ B602", enabled),
++        )
++        # a selector covering everything is a blanket suppression
++        self.assertEqual(set(), b_nosec.resolve_selector("!none", enabled))
++
++    def test_region_suppression(self):
++        source = (
++            "import subprocess\n"
++            "# nosec-begin\n"
++            "subprocess.Popen('/bin/ls *', shell=True)\n"
++            "# nosec-end\n"
++            "subprocess.Popen('/bin/ls *', shell=True)\n"
++        )
++        self.assertEqual(
++            ([(1, "B404"), (5, "B602")], 1, 0), self.run_source(source)
++        )
++
++    def test_region_suppression_unterminated(self):
++        source = (
++            "import subprocess\n"
++            "# nosec-begin\n"
++            "subprocess.Popen('/bin/ls *', shell=True)\n"
++        )
++        self.assertEqual([(1, "B404")], self.run_source(source)[0])
++
++    def test_region_suppression_indentation(self):
++        source = (
++            "import subprocess\n"
++            "\n"
++            "\n"
++            "def f():\n"
++            "    # nosec-begin\n"
++            "    subprocess.Popen('/bin/ls *', shell=True)\n"
++            "\n"
++            "\n"
++            "def g():\n"
++            "    subprocess.Popen('/bin/ls *', shell=True)\n"
++        )
++        self.assertEqual(
++            ([(1, "B404"), (10, "B602")], 1, 0), self.run_source(source)
++        )
++
++    def test_unmatched_end_directive(self):
++        source = (
++            "import subprocess\n"
++            "# nosec-end and more text\n"
++            "subprocess.Popen('/bin/ls *', shell=True)\n"
++        )
++        self.assertEqual(
++            [(1, "B404"), (3, "B602")], self.run_source(source)[0]
++        )
++
++    def test_next_line_suppression(self):
++        source = (
++            "import subprocess\n"
++            "# nosec-next-line\n"
++            "\n"
++            "# a comment\n"
++            "subprocess.Popen('/bin/ls *', shell=True)\n"
++            "subprocess.Popen('/bin/ls *', shell=True)\n"
++        )
++        self.assertEqual(
++            ([(1, "B404"), (6, "B602")], 1, 0), self.run_source(source)
++        )
++
++    def test_next_line_suppression_multiline(self):
++        source = (
++            "import subprocess\n"
++            "# nosec-next-line B602\n"
++            "subprocess.Popen(\n"
++            "    '/bin/ls *',\n"
++            "    shell=True)\n"
++            "subprocess.Popen('/bin/ls *', shell=True)\n"
++        )
++        self.assertEqual(
++            ([(1, "B404"), (6, "B602")], 0, 1), self.run_source(source)
++        )
++
++    def test_directive_selector(self):
++        source = (
++            "import subprocess\n"
++            "# nosec-next-line B603\n"
++            "subprocess.Popen('/bin/ls *', shell=True)\n"
++        )
++        # B603 is not reported for this line, the selector has no effect
++        self.assertEqual(
++            [(1, "B404"), (3, "B602")], self.run_source(source)[0]
++        )
++
++    def test_blanket_suppression_dominates(self):
++        source = (
++            "import subprocess\n"
++            "# nosec-begin B603\n"
++            "subprocess.Popen('/bin/ls *', shell=True)  # nosec\n"
++        )
++        self.assertEqual([(1, "B404")], self.run_source(source)[0])
++        self.assertEqual(1, self.run_source(source)[1])
++
++    def test_ignore_nosec(self):
++        source = (
++            "import subprocess\n"
++            "# nosec-begin\n"
++            "subprocess.Popen('/bin/ls *', shell=True)\n"
++            "# nosec-next-line\n"
++            "subprocess.Popen('/bin/ls *', shell=True)\n"
++        )
++        self.assertEqual(
++            [(1, "B404"), (3, "B602"), (5, "B602")],
++            self.run_source(source, ignore_nosec=True)[0],
++        )
++
++    def test_statement_wide_suppression(self):
++        source = (
++            "import subprocess\n"
++            "# nosec-begin\n"
++            "subprocess.Popen(\n"
++            "    '/bin/ls *',  # nosec-end\n"
++            "    shell=True)\n"
++            "subprocess.Popen('/bin/ls *', shell=True)\n"
++        )
++        self.assertEqual(
++            ([(1, "B404"), (6, "B602")], 1, 0), self.run_source(source)
++        )
++
++    def test_combine_suppressions(self):
++        nosec_lines = b_nosec.NosecLines({1: {"B602"}, 2: set()})
++        self.assertEqual(
++            {"B602"}, b_nosec.combine_suppressions(nosec_lines, [1])
++        )
++        self.assertEqual(
++            set(), b_nosec.combine_suppressions(nosec_lines, [1, 2])
++        )
++        self.assertIsNone(b_nosec.combine_suppressions(nosec_lines, [3]))

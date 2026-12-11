@@ -1,0 +1,1591 @@
+diff --git a/docs/userguide/consumers.rst b/docs/userguide/consumers.rst
+index 69065aab..99d35f6b 100644
+--- a/docs/userguide/consumers.rst
++++ b/docs/userguide/consumers.rst
+@@ -227,6 +227,63 @@ this:
+ Read more about consumer priorities here:
+ https://www.rabbitmq.com/consumer-priority.html
+ 
++Single Active Consumer
++~~~~~~~~~~~~~~~~~~~~~~
++
++Queues declared with the ``x-single-active-consumer`` queue argument only
++deliver messages to a single consumer at a time, all other consumers are
++standby consumers waiting for the active consumer to go away.
++
++Kombu's virtual transports (``memory``, ``filesystem``, ``redis``, and
++friends) emulate this behavior, so that code developed and tested against
++them behaves like it does against RabbitMQ:
++
++.. code-block:: python
++
++    queue = Queue.with_single_active_consumer(
++        'name', Exchange('exchange_name', type='direct'))
++
++When the active consumer is cancelled, or the channel it was created on is
++closed, the standby consumer with the highest priority is promoted to be
++the new active consumer.
++
++Consumer priority is set using the ``x-priority`` consumer argument, and
++can be combined with single active consumer queues:
++
++.. code-block:: python
++
++    queue = Queue.with_priority_and_sac(
++        'name', Exchange('exchange_name', type='direct'), priority=10)
++
++Both the active and the standby consumers can be inspected using the
++consumer registry API of the channel:
++
++.. code-block:: python
++
++    channel.get_active_consumer('name')
++    channel.get_standby_consumers('name')
++    channel.get_sac_status('name')
++    channel.consumer_info('name')
++
++Consumers are also notified when the broker cancels them (or when the
++consumer is demoted because a consumer with higher priority took over),
++using the ``on_cancel`` argument:
++
++.. code-block:: python
++
++    consumer = Consumer(channel, [queue], callbacks=[on_message])
++    consumer.on_cancel_notify(
++        lambda consumer_tag: print('consumer cancelled:', consumer_tag))
++
++Every consumer transition (registering, being activated, being demoted,
++being promoted or cancelled) is logged, and can be inspected using
++``Channel.consumer_events()``:
++
++.. code-block:: python
++
++    channel.consumer_events()  # all events
++    channel.consumer_events(event_type='promoted')  # promotions only
++
+ 
+ Reference
+ =========
+diff --git a/kombu/entity.py b/kombu/entity.py
+index a6a9606a..7093befc 100644
+--- a/kombu/entity.py
++++ b/kombu/entity.py
+@@ -546,6 +546,15 @@ class Queue(MaybeChannelBound):
+     exchange = Exchange('')
+     routing_key = ''
+ 
++    #: Queue argument used to declare a single active consumer queue.
++    SINGLE_ACTIVE_CONSUMER_ARG = 'x-single-active-consumer'
++
++    #: Consumer argument used to set the consumer priority.
++    CONSUMER_PRIORITY_ARG = 'x-priority'
++
++    #: Default consumer priority.
++    DEFAULT_CONSUMER_PRIORITY = 0
++
+     durable = True
+     exclusive = False
+     auto_delete = False
+@@ -602,6 +611,74 @@ class Queue(MaybeChannelBound):
+         bound.on_declared = on_declared
+         return bound
+ 
++    @classmethod
++    def with_consumer_priority(cls, name, exchange, priority=0, **kwargs):
++        """Create queue with a consumer priority.
++
++        Arguments:
++        ---------
++            name (str): Name of the queue.
++            exchange (Exchange, str): Exchange to bind the queue to.
++            priority (int): Value of the ``x-priority`` consumer argument
++                (consumers with higher priority receive messages first).
++        """
++        consumer_arguments = dict(kwargs.pop('consumer_arguments', None) or {})
++        consumer_arguments[cls.CONSUMER_PRIORITY_ARG] = priority
++        return cls(name, exchange,
++                   consumer_arguments=consumer_arguments, **kwargs)
++
++    @classmethod
++    def with_single_active_consumer(cls, name, exchange,
++                                    durable=True, **kwargs):
++        """Create queue with single active consumer enabled.
++
++        Arguments:
++        ---------
++            name (str): Name of the queue.
++            exchange (Exchange, str): Exchange to bind the queue to.
++            durable (bool): Declare the queue as durable
++                (default :const:`True`).
++        """
++        queue_arguments = dict(kwargs.pop('queue_arguments', None) or {})
++        queue_arguments[cls.SINGLE_ACTIVE_CONSUMER_ARG] = True
++        return cls(name, exchange, durable=durable,
++                   queue_arguments=queue_arguments, **kwargs)
++
++    @classmethod
++    def with_priority_and_sac(cls, name, exchange,
++                              priority=0, durable=True, **kwargs):
++        """Create queue with both consumer priority and SAC enabled.
++
++        Arguments:
++        ---------
++            name (str): Name of the queue.
++            exchange (Exchange, str): Exchange to bind the queue to.
++            priority (int): Value of the ``x-priority`` consumer argument.
++            durable (bool): Declare the queue as durable
++                (default :const:`True`).
++        """
++        queue_arguments = dict(kwargs.pop('queue_arguments', None) or {})
++        queue_arguments[cls.SINGLE_ACTIVE_CONSUMER_ARG] = True
++        consumer_arguments = dict(kwargs.pop('consumer_arguments', None) or {})
++        consumer_arguments[cls.CONSUMER_PRIORITY_ARG] = priority
++        return cls(name, exchange, durable=durable,
++                   queue_arguments=queue_arguments,
++                   consumer_arguments=consumer_arguments, **kwargs)
++
++    @property
++    def is_single_active_consumer(self):
++        """Return true if the queue is a single active consumer queue."""
++        return bool(
++            (self.queue_arguments or {}).get(
++                self.SINGLE_ACTIVE_CONSUMER_ARG, False))
++
++    @property
++    def consumer_priority(self):
++        """Return the ``x-priority`` consumer argument (default 0)."""
++        priority = (self.consumer_arguments or {}).get(
++            self.CONSUMER_PRIORITY_ARG, self.DEFAULT_CONSUMER_PRIORITY)
++        return self.DEFAULT_CONSUMER_PRIORITY if priority is None else priority
++
+     def __hash__(self):
+         return hash(f'Q|{self.name}')
+ 
+diff --git a/kombu/messaging.py b/kombu/messaging.py
+index dc9f10b2..313965f2 100644
+--- a/kombu/messaging.py
++++ b/kombu/messaging.py
+@@ -317,6 +317,7 @@ class Consumer:
+         on_message (Callable): See :attr:`on_message`
+         on_decode_error (Callable): see :attr:`on_decode_error`.
+         prefetch_count (int): see :attr:`prefetch_count`.
++        on_cancel (Callable): see :attr:`cancel_notify_callbacks`.
+     """
+ 
+     ContentDisallowed = ContentDisallowed
+@@ -390,11 +391,19 @@ class Consumer:
+     #: Mapping of queues we consume from.
+     _queues = None
+ 
++    #: List of callbacks called when a consumer is cancelled by the
++    #: broker (or by :meth:`cancel`).
++    #:
++    #: Each callback is called with a single argument: the consumer tag
++    #: that was cancelled.
++    cancel_notify_callbacks = None
++
+     _tags = count(1)  # global
+ 
+     def __init__(self, channel, queues=None, no_ack=None, auto_declare=None,
+                  callbacks=None, on_decode_error=None, on_message=None,
+-                 accept=None, prefetch_count=None, tag_prefix=None):
++                 accept=None, prefetch_count=None, tag_prefix=None,
++                 on_cancel=None):
+         self.channel = channel
+         self.queues = maybe_list(queues or [])
+         self.no_ack = self.no_ack if no_ack is None else no_ack
+@@ -403,6 +412,10 @@ class Consumer:
+         self.on_message = on_message
+         self.tag_prefix = tag_prefix
+         self._active_tags = {}
++        if self.cancel_notify_callbacks is None:
++            self.cancel_notify_callbacks = []
++        if on_cancel is not None:
++            self.cancel_notify_callbacks.append(on_cancel)
+         if auto_declare is not None:
+             self.auto_declare = auto_declare
+         if on_decode_error is not None:
+@@ -460,6 +473,65 @@ class Consumer:
+         """
+         self.callbacks.append(callback)
+ 
++    def on_cancel_notify(self, callback):
++        """Register callback called when a consumer is cancelled.
++
++        The callback is called with a single argument, the consumer tag
++        that was cancelled.
++
++        Returns
++        -------
++            Consumer: this instance, so calls can be chained.
++        """
++        if self.cancel_notify_callbacks is None:
++            self.cancel_notify_callbacks = []
++        self.cancel_notify_callbacks.append(callback)
++        return self
++
++    def _on_cancel_notify(self, consumer_tag):
++        """Dispatch cancel notification to :attr:`cancel_notify_callbacks`."""
++        for callback in (self.cancel_notify_callbacks or []):
++            callback(consumer_tag)
++
++    def _queue_name(self, queue):
++        """Return the name of `queue` (given as name or instance)."""
++        return queue.name if isinstance(queue, Queue) else queue
++
++    def consuming_from_sac(self, queue):
++        """Return true if consuming from a single active consumer queue."""
++        name = self._queue_name(queue)
++        if name not in self._active_tags and name not in self._queues:
++            return False
++        is_sac = getattr(self.channel, 'is_single_active_consumer', None)
++        if is_sac is None:
++            return False
++        try:
++            return bool(is_sac(name))
++        except Exception:  # pylint: disable=broad-except
++            return False
++
++    def is_active_on(self, queue):
++        """Return true if holding the active consumer tag of `queue`."""
++        name = self._queue_name(queue)
++        tag = self._active_tags.get(name)
++        if tag is None:
++            return False
++        get_active = getattr(self.channel, 'get_active_consumer', None)
++        if get_active is None:
++            return False
++        try:
++            return get_active(name) == tag
++        except Exception:  # pylint: disable=broad-except
++            return False
++
++    @property
++    def active_consumer_tags(self):
++        """List of consumer tags that are currently active."""
++        return [
++            tag for name, tag in self._active_tags.items()
++            if self.is_active_on(name)
++        ]
++
+     def __enter__(self):
+         self.consume()
+         return self
+@@ -639,7 +711,8 @@ class Consumer:
+         if tag is None:
+             tag = self._add_tag(queue, consumer_tag)
+             queue.consume(tag, self._receive_callback,
+-                          no_ack=no_ack, nowait=nowait)
++                          no_ack=no_ack, nowait=nowait,
++                          on_cancel=self._on_cancel_notify)
+         return tag
+ 
+     def _add_tag(self, queue, consumer_tag=None):
+diff --git a/kombu/transport/filesystem.py b/kombu/transport/filesystem.py
+index 9d2b3581..e78fbb28 100644
+--- a/kombu/transport/filesystem.py
++++ b/kombu/transport/filesystem.py
+@@ -347,6 +347,8 @@ class Transport(virtual.Transport):
+     def __init__(self, client, **kwargs):
+         super().__init__(client, **kwargs)
+         self.state = self.global_state
++        # consumer registrations must not leak between connections.
++        self.state.clear_consumers()
+ 
+     def driver_version(self):
+         return 'N/A'
+diff --git a/kombu/transport/memory.py b/kombu/transport/memory.py
+index 9bfaff8d..a12abf9f 100644
+--- a/kombu/transport/memory.py
++++ b/kombu/transport/memory.py
+@@ -101,6 +101,8 @@ class Transport(virtual.Transport):
+     def __init__(self, client, **kwargs):
+         super().__init__(client, **kwargs)
+         self.state = self.global_state
++        # consumer registrations must not leak between connections.
++        self.state.clear_consumers()
+ 
+     def driver_version(self):
+         return 'N/A'
+diff --git a/kombu/transport/pyro.py b/kombu/transport/pyro.py
+index 7b27cb61..b95e4ac9 100644
+--- a/kombu/transport/pyro.py
++++ b/kombu/transport/pyro.py
+@@ -125,6 +125,8 @@ class Transport(virtual.Transport):
+     def __init__(self, client, **kwargs):
+         super().__init__(client, **kwargs)
+         self.state = self.global_state
++        # consumer registrations must not leak between connections.
++        self.state.clear_consumers()
+ 
+     def _open(self):
+         logger.debug("trying Pyro nameserver to find the broker daemon")
+diff --git a/kombu/transport/virtual/base.py b/kombu/transport/virtual/base.py
+index 4c3ede51..3fdd34eb 100644
+--- a/kombu/transport/virtual/base.py
++++ b/kombu/transport/virtual/base.py
+@@ -14,7 +14,7 @@ from collections import OrderedDict, defaultdict, namedtuple
+ from itertools import count
+ from multiprocessing.util import Finalize
+ from queue import Empty
+-from time import monotonic, sleep
++from time import monotonic, sleep, time
+ from typing import TYPE_CHECKING
+ 
+ from amqp.protocol import queue_declare_ok_t
+@@ -45,7 +45,15 @@ different type, durable, autodelete or arguments value.\
+ """
+ 
+ W_NO_CONSUMERS = """\
+-Requeuing undeliverable message for queue %r: No consumers.\
++Requeuing undeliverable message for queue %r: No consumers.
++"""
++
++W_NO_ACTIVE_CONSUMER = """\
++Received message for queue %r: No consumers registered.
++"""
++
++W_CANCEL_NOTIFY_ERROR = """\
++Error in cancel notification callback for consumer %r: %r
+ """
+ 
+ RESTORING_FMT = 'Restoring {0!r} unacknowledged message(s)'
+@@ -63,6 +71,41 @@ queue_binding_t = namedtuple('queue_binding_t', (
+     'exchange', 'routing_key', 'arguments',
+ ))
+ 
++#: Queue argument used to declare a single active consumer queue.
++SINGLE_ACTIVE_CONSUMER_ARG = 'x-single-active-consumer'
++
++#: Consumer argument used to set the consumer priority.
++CONSUMER_PRIORITY_ARG = 'x-priority'
++
++#: Default consumer priority.
++DEFAULT_CONSUMER_PRIORITY = 0
++
++#: Consumer lifecycle event types.
++CONSUMER_EVENT_REGISTERED = 'registered'
++CONSUMER_EVENT_ACTIVATED = 'activated'
++CONSUMER_EVENT_DEMOTED = 'demoted'
++CONSUMER_EVENT_CANCELLED = 'cancelled'
++CONSUMER_EVENT_PROMOTED = 'promoted'
++
++#: All known consumer lifecycle event types.
++CONSUMER_EVENTS = (
++    CONSUMER_EVENT_REGISTERED,
++    CONSUMER_EVENT_ACTIVATED,
++    CONSUMER_EVENT_DEMOTED,
++    CONSUMER_EVENT_CANCELLED,
++    CONSUMER_EVENT_PROMOTED,
++)
++
++#: Keys used when serializing consumer information.
++CONSUMER_INFO_KEYS = ('queue', 'consumer_tag', 'priority', 'is_active')
++
++#: Keys used when serializing consumer registry entries.
++CONSUMER_REGISTRY_KEYS = ('consumer_tag', 'priority', 'is_active')
++
++#: Keys used when serializing consumer lifecycle events.
++CONSUMER_EVENT_KEYS = ('type', 'queue', 'consumer_tag', 'priority',
++                       'timestamp')
++
+ 
+ class Base64:
+     """Base64 codec."""
+@@ -111,15 +154,42 @@ class BrokerState:
+     #:     }
+     queue_index = None
+ 
++    #: Set of queues declared with ``x-single-active-consumer``.
++    #: Note that queues keep this flag once set, redeclaring
++    #: a queue without the argument does not remove it.
++    sac_queues = None
++
++    #: Mapping of queue name to list of consumer dictionaries,
++    #: always sorted by descending priority
++    #: (registration order is kept for equal priorities).
++    consumers = None
++
++    #: Mapping of queue name to the consumer tag of the currently
++    #: active consumer.  Only used by single active consumer queues.
++    active_consumers = None
++
++    #: Mapping of consumer tag to queue name.
++    consumer_tags = None
++
++    #: List of consumer lifecycle event dictionaries.
++    consumer_events = None
++
+     def __init__(self, exchanges=None):
+         self.exchanges = {} if exchanges is None else exchanges
+         self.bindings = {}
+         self.queue_index = defaultdict(set)
++        self.sac_queues = set()
++        self.consumers = {}
++        self.active_consumers = {}
++        self.consumer_tags = {}
++        self.consumer_events = []
++        self._consumer_seq = count(1)
+ 
+     def clear(self):
+         self.exchanges.clear()
+         self.bindings.clear()
+         self.queue_index.clear()
++        self.clear_consumers()
+ 
+     def has_binding(self, queue, exchange, routing_key):
+         return (queue, exchange, routing_key) in self.bindings
+@@ -152,6 +222,403 @@ class BrokerState:
+             for key in self.queue_index[queue]
+         )
+ 
++    #
++    # Consumer registry.
++    #
++
++    def clear_consumers(self):
++        """Remove all consumer registrations and lifecycle events.
++
++        This is called when a new transport instance is created for
++        transports with a global broker state, so that consumer
++        registrations do not leak between connections.
++        """
++        self.consumers.clear()
++        self.active_consumers.clear()
++        self.consumer_tags.clear()
++        self.consumer_events.clear()
++        self.sac_queues.clear()
++
++    def is_single_active_consumer(self, queue):
++        """Return true if `queue` is a single active consumer queue."""
++        return queue in self.sac_queues
++
++    def declare_single_active_consumer(self, queue):
++        """Mark `queue` as being a single active consumer queue.
++
++        Note:
++        ----
++            This is never undone by redeclaring the queue without
++            the ``x-single-active-consumer`` argument.
++        """
++        self.sac_queues.add(queue)
++
++    def undeclare_single_active_consumer(self, queue):
++        """Remove the single active consumer flag for `queue`."""
++        self.sac_queues.discard(queue)
++        self.active_consumers.pop(queue, None)
++
++    def _sorted_consumers(self, records):
++        """Sort consumer records by priority (desc), then registration."""
++        return sorted(records, key=lambda c: (-c['priority'], c['_seq']))
++
++    def get_consumers(self, queue=None):
++        """Return consumers ordered by priority.
++
++        Arguments:
++        ---------
++            queue (str): Only return consumers for this queue
++                (all queues by default).
++        """
++        if queue is not None:
++            records = list(self.consumers.get(queue) or [])
++        else:
++            records = [
++                record
++                for records in self.consumers.values()
++                for record in records
++            ]
++        return self._sorted_consumers(records)
++
++    def find_consumer(self, consumer_tag):
++        """Return the consumer record for `consumer_tag` (or None)."""
++        queue = self.consumer_tags.get(consumer_tag)
++        if queue is None:
++            for record in self.get_consumers():
++                if record['consumer_tag'] == consumer_tag:
++                    return record
++            return None
++        return self.find_queue_consumer(queue, consumer_tag)
++
++    def find_queue_consumer(self, queue, consumer_tag):
++        """Return consumer record for tag in queue (or None)."""
++        for record in self.consumers.get(queue) or []:
++            if record['consumer_tag'] == consumer_tag:
++                return record
++
++    def get_consumer_tags(self, queue=None):
++        """Return list of consumer tags, ordered by priority."""
++        return [c['consumer_tag'] for c in self.get_consumers(queue)]
++
++    def has_consumer(self, consumer_tag):
++        """Return true if `consumer_tag` is registered."""
++        return consumer_tag in self.consumer_tags
++
++    def add_consumer(self, queue, consumer_tag, priority=0, callback=None,
++                     on_cancel=None, channel=None, no_ack=False):
++        """Register a consumer for `queue`.
++
++        Returns the new consumer record.
++        """
++        self._forget_consumer(consumer_tag)
++        records = self.consumers.setdefault(queue, [])
++        record = {
++            'queue': queue,
++            'consumer_tag': consumer_tag,
++            'priority': priority,
++            'is_active': not self.is_single_active_consumer(queue),
++            'callback': callback,
++            'on_cancel': on_cancel,
++            'channel': channel,
++            'no_ack': no_ack,
++            '_seq': next(self._consumer_seq),
++        }
++        # consumers are kept sorted by priority, where a higher
++        # priority means the consumer is placed first.
++        index = len(records)
++        for i, existing in enumerate(records):
++            if existing['priority'] < priority:
++                index = i
++                break
++        records.insert(index, record)
++        self.consumer_tags[consumer_tag] = queue
++        self.log_consumer_event(
++            CONSUMER_EVENT_REGISTERED, queue, consumer_tag, priority,
++        )
++        return record
++
++    def activate_consumer(self, queue, consumer_tag, notify=None):
++        """Make `consumer_tag` the active consumer of `queue`.
++
++        For single active consumer queues a currently active consumer
++        of lower priority is demoted (and notified), while equal or
++        higher priority active consumers are left alone.
++        """
++        record = self.find_queue_consumer(queue, consumer_tag)
++        if record is None:
++            return None
++        if not self.is_single_active_consumer(queue):
++            record['is_active'] = True
++            return record
++        active_tag = self.active_consumers.get(queue)
++        if active_tag is not None and active_tag != consumer_tag:
++            active = self.find_queue_consumer(queue, active_tag)
++            if active is not None and record['priority'] > active['priority']:
++                self.demote_consumer(queue, active_tag, notify=notify)
++            else:
++                return record
++        self.set_active_consumer(queue, record, CONSUMER_EVENT_ACTIVATED)
++        return record
++
++    def demote_consumer(self, queue, consumer_tag, notify=None):
++        """Remove active status from `consumer_tag`."""
++        record = self.find_queue_consumer(queue, consumer_tag)
++        if record is None:
++            return None
++        record['is_active'] = False
++        if self.active_consumers.get(queue) == consumer_tag:
++            self.active_consumers.pop(queue, None)
++        self.notify_cancel(record, notify)
++        self.log_consumer_event(
++            CONSUMER_EVENT_DEMOTED, queue, consumer_tag, record['priority'],
++        )
++        return record
++
++    def set_active_consumer(self, queue, record,
++                            event_type=CONSUMER_EVENT_ACTIVATED):
++        """Mark `record` as the active consumer of `queue`."""
++        if record is None:
++            return None
++        record['is_active'] = True
++        consumer_tag = record['consumer_tag']
++        self.active_consumers[queue] = consumer_tag
++        self.log_consumer_event(
++            event_type, queue, consumer_tag, record['priority'],
++        )
++        return record
++
++    def promote_next_consumer(self, queue, notify=None):
++        """Promote highest priority standby consumer of `queue`.
++
++        Only applies to single active consumer queues without
++        a currently active consumer.
++        """
++        if not self.is_single_active_consumer(queue):
++            return None
++        if queue in self.active_consumers:
++            return None
++        records = self.consumers.get(queue)
++        if not records:
++            return None
++        return self.set_active_consumer(
++            queue, self._sorted_consumers(records)[0],
++            CONSUMER_EVENT_PROMOTED,
++        )
++
++    def promote_consumer(self, queue, consumer_tag, notify=None):
++        """Manually promote `consumer_tag` as active consumer.
++
++        Returns true if the promotion was made.
++        """
++        if not self.is_single_active_consumer(queue):
++            return False
++        record = self.find_queue_consumer(queue, consumer_tag)
++        if record is None:
++            return False
++        if self.active_consumers.get(queue) == consumer_tag:
++            return False
++        active_tag = self.active_consumers.get(queue)
++        if active_tag is not None:
++            self.demote_consumer(queue, active_tag, notify=notify)
++        self.set_active_consumer(
++            queue, record, CONSUMER_EVENT_PROMOTED,
++        )
++        return True
++
++    def cancel_consumer(self, consumer_tag, notify=None, promote=True):
++        """Remove the consumer identified by `consumer_tag`.
++
++        Single active consumer queues get a new active consumer
++        selected when the active consumer is removed (unless
++        ``promote`` is disabled).
++
++        Returns the queue the consumer was consuming from
++        (:const:`None` if the consumer was not registered).
++        """
++        queue = self.consumer_tags.pop(consumer_tag, None)
++        if queue is None:
++            return None
++        record = self.find_queue_consumer(queue, consumer_tag)
++        if record is None:
++            return queue
++        records = self.consumers.get(queue) or []
++        if record in records:
++            records.remove(record)
++        if not records:
++            self.consumers.pop(queue, None)
++        was_active = self.active_consumers.get(queue) == consumer_tag
++        if was_active:
++            self.active_consumers.pop(queue, None)
++        record['is_active'] = False
++        self.notify_cancel(record, notify)
++        self.log_consumer_event(
++            CONSUMER_EVENT_CANCELLED, queue, consumer_tag, record['priority'],
++        )
++        if was_active and promote and self.is_single_active_consumer(queue):
++            self.promote_next_consumer(queue, notify=notify)
++        return queue
++
++    def _forget_consumer(self, consumer_tag):
++        """Remove consumer without notifying or promoting standby."""
++        queue = self.consumer_tags.pop(consumer_tag, None)
++        if queue is None:
++            return None
++        record = self.find_queue_consumer(queue, consumer_tag)
++        if record is not None:
++            records = self.consumers.get(queue) or []
++            if record in records:
++                records.remove(record)
++            if not records:
++                self.consumers.pop(queue, None)
++        if self.active_consumers.get(queue) == consumer_tag:
++            self.active_consumers.pop(queue, None)
++        return queue
++
++    def cancel_queue_consumers(self, queue, notify=None):
++        """Cancel all consumers of `queue` (notifying them).
++
++        No standby consumer is promoted, as the queue itself
++        is being removed.
++
++        Returns the list of removed consumer tags.
++        """
++        tags = self.get_consumer_tags(queue)
++        for consumer_tag in tags:
++            self.cancel_consumer(consumer_tag, notify=notify, promote=False)
++        self.undeclare_single_active_consumer(queue)
++        return tags
++
++    def get_active_consumer(self, queue):
++        """Return the active consumer tag for `queue` (or None).
++
++        For queues that are not single active consumer queues the
++        highest priority consumer is considered to be active.
++        """
++        records = self.consumers.get(queue)
++        if not records:
++            return None
++        if self.is_single_active_consumer(queue):
++            return self.active_consumers.get(queue)
++        return self._sorted_consumers(records)[0]['consumer_tag']
++
++    def get_standby_consumers(self, queue):
++        """Return list of standby consumer tags for `queue`."""
++        active = self.active_consumers.get(queue)
++        if not self.is_single_active_consumer(queue):
++            return []
++        return [
++            record['consumer_tag']
++            for record in self.get_consumers(queue)
++            if record['consumer_tag'] != active
++        ]
++
++    def get_delivery_consumer(self, queue):
++        """Return the consumer that should receive the next message.
++
++        For single active consumer queues this is always the active
++        consumer, otherwise the highest priority consumer able to
++        consume (respecting prefetch limits) is used.
++        """
++        records = self.consumers.get(queue)
++        if not records:
++            return None
++        records = self._sorted_consumers(records)
++        if self.is_single_active_consumer(queue):
++            active = self.active_consumers.get(queue)
++            for record in records:
++                if record['consumer_tag'] == active:
++                    return record
++            return records[0]
++        for record in records:
++            if self._can_consume(record.get('channel')):
++                return record
++        return records[0]
++
++    def _can_consume(self, channel):
++        if channel is None:
++            return True
++        try:
++            return bool(channel.qos.can_consume())
++        except Exception:  # pragma: no cover
++            return True
++
++    @staticmethod
++    def notify_cancel(record, notify=None):
++        """Call the cancel notification function for `record`.
++
++        The ``notify`` callable is called with the consumer record,
++        and any exception it raises is logged and ignored.
++        """
++        if notify is None or not record:
++            return
++        if not record.get('on_cancel'):
++            return
++        consumer_tag = record.get('consumer_tag')
++        try:
++            notify(record)
++        except Exception as exc:  # pylint: disable=broad-except
++            logger.warning(W_CANCEL_NOTIFY_ERROR, consumer_tag, exc)
++
++    def consumer_info(self, queue=None):
++        """Return list of consumer info dicts (ordered by priority)."""
++        return [
++            {key: record[key] for key in CONSUMER_INFO_KEYS}
++            for record in self.get_consumers(queue)
++        ]
++
++    def consumer_registry(self):
++        """Return registry snapshot keyed by queue name."""
++        registry = {}
++        for queue in self.consumers:
++            records = self.get_consumers(queue)
++            if records:
++                registry[queue] = [
++                    {key: record[key] for key in CONSUMER_REGISTRY_KEYS}
++                    for record in records
++                ]
++        return registry
++
++    def consumer_priority_map(self, queue):
++        """Return mapping of consumer tag to priority for `queue`."""
++        return {
++            record['consumer_tag']: record['priority']
++            for record in self.get_consumers(queue)
++        }
++
++    def get_consumer_priority(self, consumer_tag):
++        """Return priority for `consumer_tag` (:const:`None` if unknown)."""
++        record = self.find_consumer(consumer_tag)
++        if record is None:
++            return None
++        return record['priority']
++
++    def log_consumer_event(self, type, queue, consumer_tag, priority=0):
++        """Add a consumer lifecycle event to the event log."""
++        event = {
++            'type': type,
++            'queue': queue,
++            'consumer_tag': consumer_tag,
++            'priority': priority,
++            'timestamp': time(),
++        }
++        self.consumer_events.append(event)
++        return event
++
++    def get_consumer_events(self, queue=None, event_type=None):
++        """Return list of consumer lifecycle events (filtered)."""
++        events = []
++        for event in self.consumer_events:
++            if queue is not None and event['queue'] != queue:
++                continue
++            if event_type is not None and event['type'] != event_type:
++                continue
++            events.append(dict(event))
++        return events
++
++    def clear_consumer_events(self):
++        """Remove all events from the consumer event log."""
++        self.consumer_events.clear()
++
+ 
+ class QoS:
+     """Quality of Service guarantees.
+@@ -535,12 +1002,33 @@ class Channel(AbstractChannel, base.StdChannel):
+             )
+         else:
+             self._new_queue(queue, **kwargs)
++            if not passive:
++                self._declare_single_active_consumer(queue, **kwargs)
+         return queue_declare_ok_t(queue, self._size(queue), 0)
+ 
++    def _declare_single_active_consumer(self, queue, **kwargs):
++        """Enable single active consumer for `queue` (if requested).
++
++        Note:
++        ----
++            The flag is never removed by redeclaring the queue
++            without the argument.
++        """
++        arguments = kwargs.get('arguments') or {}
++        try:
++            sac = bool(arguments.get(SINGLE_ACTIVE_CONSUMER_ARG))
++        except (TypeError, AttributeError):
++            sac = False
++        if sac:
++            self.state.declare_single_active_consumer(queue)
++
+     def queue_delete(self, queue, if_unused=False, if_empty=False, **kwargs):
+         """Delete queue."""
+         if if_empty and self._size(queue):
+             return
++        # consumers are cancelled (and notified) before the queue
++        # is removed.
++        self._cancel_queue_consumers(queue)
+         for exchange, routing_key, args in self.state.queue_bindings(queue):
+             meta = self.typeof(exchange).prepare_bind(
+                 queue, exchange, routing_key, args,
+@@ -628,7 +1116,24 @@ class Channel(AbstractChannel, base.StdChannel):
+         )
+ 
+     def basic_consume(self, queue, no_ack, callback, consumer_tag, **kwargs):
+-        """Consume from `queue`."""
++        """Consume from `queue`.
++
++        Consumers are registered in the shared :attr:`state`, ordered by
++        the ``x-priority`` consumer argument (highest priority first), and
++        single active consumer queues only allow one active consumer at a
++        time (the highest priority one).
++
++        Arguments:
++        ---------
++            queue (str): Name of the queue to consume from.
++            no_ack (bool): Automatically acknowledge messages.
++            callback (Callable): Callback called for each message.
++            consumer_tag (str): Unique tag identifying the consumer.
++            arguments (Dict): Consumer arguments, ``x-priority`` is used
++                to set the consumer priority (default 0).
++            on_cancel (Callable): Called with the consumer tag when the
++                consumer is cancelled by the broker.
++        """
+         self._tag_to_queue[consumer_tag] = queue
+         self._active_queues.append(queue)
+ 
+@@ -638,13 +1143,109 @@ class Channel(AbstractChannel, base.StdChannel):
+                 self.qos.append(message, message.delivery_tag)
+             return callback(message)
+ 
+-        self.connection._callbacks[queue] = _callback
++        self._register_consumer(
++            queue, consumer_tag, _callback, no_ack, **kwargs)
+         self._consumers.add(consumer_tag)
+ 
+         self._reset_cycle()
+ 
++    def _register_consumer(self, queue, consumer_tag, callback, no_ack,
++                           arguments=None, on_cancel=None, **kwargs):
++        """Add consumer to the broker state and set up delivery."""
++        priority = self._get_consumer_priority(arguments)
++        self.state.add_consumer(
++            queue, consumer_tag,
++            priority=priority,
++            callback=callback,
++            on_cancel=on_cancel,
++            channel=self,
++            no_ack=no_ack,
++        )
++        self.state.activate_consumer(
++            queue, consumer_tag, notify=self._notify_consumer_cancel,
++        )
++        # the callback for a queue dispatches to the consumer that
++        # should receive the message at delivery time.
++        self.connection._callbacks[queue] = self._consumer_dispatcher(queue)
++
++    def _consumer_dispatcher(self, queue):
++        """Return dispatcher resolving consumers at delivery time."""
++        state = self.state
++
++        def _dispatch(raw_message):
++            consumer = state.get_delivery_consumer(queue)
++            if consumer is None:
++                logger.warning(W_NO_ACTIVE_CONSUMER, queue)
++                return None
++            return consumer['callback'](raw_message)
++
++        _dispatch.queue = queue
++        return _dispatch
++
++    def _get_consumer_priority(self, arguments):
++        """Extract the ``x-priority`` consumer argument (default 0)."""
++        if not arguments:
++            return DEFAULT_CONSUMER_PRIORITY
++        try:
++            priority = arguments.get(CONSUMER_PRIORITY_ARG,
++                                     DEFAULT_CONSUMER_PRIORITY)
++        except AttributeError:
++            return DEFAULT_CONSUMER_PRIORITY
++        if priority is None:
++            return DEFAULT_CONSUMER_PRIORITY
++        try:
++            return int(priority)
++        except (TypeError, ValueError):
++            return DEFAULT_CONSUMER_PRIORITY
++
++    def _notify_consumer_cancel(self, record):
++        """Call the ``on_cancel`` callback of a consumer record."""
++        if not record:
++            return
++        on_cancel = record.get('on_cancel')
++        if on_cancel is None:
++            return
++        consumer_tag = record.get('consumer_tag')
++        try:
++            on_cancel(consumer_tag)
++        except Exception as exc:  # pylint: disable=broad-except
++            logger.warning(W_CANCEL_NOTIFY_ERROR, consumer_tag, exc)
++
++    def _cancel_queue_consumers(self, queue):
++        """Notify and remove all consumers of `queue`."""
++        channels = {
++            record.get('channel')
++            for record in self.state.get_consumers(queue)
++        }
++        self.state.cancel_queue_consumers(
++            queue, notify=self._notify_consumer_cancel,
++        )
++        for channel in channels:
++            if channel is not None:
++                channel._forget_queue_consumers(queue)
++        if self.connection is not None:
++            self.connection._callbacks.pop(queue, None)
++
++    def _forget_queue_consumers(self, queue):
++        """Remove channel local state for consumers of `queue`."""
++        for consumer_tag in list(self._consumers):
++            if self._tag_to_queue.get(consumer_tag) == queue:
++                self._consumers.discard(consumer_tag)
++                self._tag_to_queue.pop(consumer_tag, None)
++                try:
++                    self._active_queues.remove(queue)
++                except ValueError:
++                    pass
++        if self._cycle is not None:
++            self._reset_cycle()
++
+     def basic_cancel(self, consumer_tag):
+-        """Cancel consumer by consumer tag."""
++        """Cancel consumer by consumer tag.
++
++        Calls the ``on_cancel`` callback of the consumer (if any), and
++        promotes the highest priority standby consumer when cancelling
++        the active consumer of a single active consumer queue.
++        """
+         if consumer_tag in self._consumers:
+             self._consumers.remove(consumer_tag)
+             self._reset_cycle()
+@@ -653,7 +1254,11 @@ class Channel(AbstractChannel, base.StdChannel):
+                 self._active_queues.remove(queue)
+             except ValueError:
+                 pass
+-            self.connection._callbacks.pop(queue, None)
++            self.state.cancel_consumer(
++                consumer_tag, notify=self._notify_consumer_cancel,
++            )
++            if not self.state.get_consumers(queue):
++                self.connection._callbacks.pop(queue, None)
+ 
+     def basic_get(self, queue, no_ack=False, **kwargs):
+         """Get message by direct access (synchronous)."""
+@@ -689,6 +1294,136 @@ class Channel(AbstractChannel, base.StdChannel):
+         """
+         self.qos.prefetch_count = prefetch_count
+ 
++    #
++    # Consumer registry API.
++    #
++
++    def promote_consumer(self, queue, consumer_tag):
++        """Promote `consumer_tag` to be the active consumer of `queue`.
++
++        Only applies to single active consumer queues.
++
++        Returns
++        -------
++            bool: true if the consumer was promoted.
++        """
++        return self.state.promote_consumer(
++            queue, consumer_tag, notify=self._notify_consumer_cancel,
++        )
++
++    def consumer_info(self, queue=None):
++        """Return info about consumers, ordered by priority.
++
++        Arguments:
++        ---------
++            queue (str): Only return info for consumers of this queue
++                (all queues by default).
++
++        Returns
++        -------
++            List[Dict]: with keys ``queue``, ``consumer_tag``,
++                ``priority`` and ``is_active``.
++        """
++        return self.state.consumer_info(queue)
++
++    def get_consumer_count(self, queue=None):
++        """Return number of consumers for `queue` (all queues by default)."""
++        if queue is not None:
++            return len(self.state.consumers.get(queue) or [])
++        return len(self.state.consumer_tags)
++
++    def get_active_consumer(self, queue):
++        """Return the active consumer tag for `queue`.
++
++        For queues that are not single active consumer queues the
++        highest priority consumer is considered to be the active one.
++        """
++        return self.state.get_active_consumer(queue)
++
++    def get_sac_status(self, queue):
++        """Return single active consumer status for `queue`.
++
++        Returns
++        -------
++            Dict: with keys ``queue``, ``active``, ``standby`` and
++                ``consumer_count``.  The ``active`` key is
++                :const:`None` for non single active consumer queues.
++        """
++        return {
++            'queue': queue,
++            'active': self.state.get_active_consumer(queue)
++            if self.state.is_single_active_consumer(queue) else None,
++            'standby': self.state.get_standby_consumers(queue),
++            'consumer_count': self.get_consumer_count(queue),
++        }
++
++    def get_standby_consumers(self, queue):
++        """Return list of standby consumer tags for `queue`."""
++        return self.state.get_standby_consumers(queue)
++
++    def get_consumer_priority(self, consumer_tag):
++        """Return priority for `consumer_tag` (:const:`None` if unknown)."""
++        return self.state.get_consumer_priority(consumer_tag)
++
++    def is_single_active_consumer(self, queue):
++        """Return true if `queue` is a single active consumer queue."""
++        return self.state.is_single_active_consumer(queue)
++
++    def list_consumers(self):
++        """Return info about the consumers of this channel.
++
++        Returns
++        -------
++            List[Dict]: same keys as :meth:`consumer_info`.
++        """
++        tags = self._consumers
++        return [
++            info for info in self.state.consumer_info()
++            if info['consumer_tag'] in tags
++        ]
++
++    def consumer_priority_map(self, queue):
++        """Return mapping of consumer tag to priority for `queue`."""
++        return self.state.consumer_priority_map(queue)
++
++    def consumer_registry_snapshot(self):
++        """Return a snapshot of the consumer registry.
++
++        Returns
++        -------
++            Dict: mapping queue name to a list of dicts with keys
++                ``consumer_tag``, ``priority`` and ``is_active``.
++        """
++        return self.state.consumer_registry()
++
++    def consumer_events(self, queue=None, event_type=None):
++        """Return consumer lifecycle events.
++
++        Arguments:
++        ---------
++            queue (str): Only return events for this queue.
++            event_type (str): Only return events of this type,
++                one of ``registered``, ``activated``, ``demoted``,
++                ``cancelled`` or ``promoted``.
++
++        Returns
++        -------
++            List[Dict]: with keys ``type``, ``queue``, ``consumer_tag``,
++                ``priority`` and ``timestamp``.
++        """
++        return self.state.get_consumer_events(
++            queue=queue, event_type=event_type,
++        )
++
++    def clear_consumer_events(self):
++        """Remove all consumer lifecycle events from the log."""
++        return self.state.clear_consumer_events()
++
++    @property
++    def consumer_tags(self):
++        """Sorted list of all known consumer tags."""
++        return sorted(self.state.consumer_tags)
++
+     def get_exchanges(self):
+         return list(self.state.exchanges)
+ 
+diff --git a/t/unit/transport/virtual/test_single_active_consumer.py b/t/unit/transport/virtual/test_single_active_consumer.py
+new file mode 100644
+index 00000000..bee6cbfa
+--- /dev/null
++++ b/t/unit/transport/virtual/test_single_active_consumer.py
+@@ -0,0 +1,422 @@
++"""Tests for single active consumer and consumer priority support."""
++
++from __future__ import annotations
++
++from unittest.mock import Mock
++
++import pytest
++
++from kombu import Connection, Exchange, Queue
++from kombu.messaging import Consumer
++from kombu.transport import virtual
++
++
++def memory_client():
++    return Connection('memory://')
++
++
++SAC = {'x-single-active-consumer': True}
++
++
++class test_BrokerStateConsumers:
++
++    def setup_method(self):
++        self.state = virtual.BrokerState()
++
++    def test_declare_single_active_consumer(self):
++        self.state.declare_single_active_consumer('q')
++        assert self.state.is_single_active_consumer('q')
++        self.state.undeclare_single_active_consumer('q')
++        assert not self.state.is_single_active_consumer('q')
++
++    def test_add_consumer_and_registry(self):
++        self.state.declare_single_active_consumer('q')
++        self.state.add_consumer('q', 't1', priority=1)
++        self.state.add_consumer('q', 't2', priority=5)
++        assert self.state.get_consumer_tags('q') == ['t2', 't1']
++        self.state.activate_consumer('q', 't2')
++        assert self.state.get_active_consumer('q') == 't2'
++        assert self.state.get_standby_consumers('q') == ['t1']
++        assert self.state.get_delivery_consumer(
++            'q')['consumer_tag'] == 't2'
++        assert self.state.get_consumer_priority('t1') == 1
++        assert self.state.consumer_info('q') == [
++            {'queue': 'q', 'consumer_tag': 't2', 'priority': 5,
++             'is_active': True},
++            {'queue': 'q', 'consumer_tag': 't1', 'priority': 1,
++             'is_active': False},
++        ]
++        assert self.state.consumer_registry()['q'] == [
++            {'consumer_tag': 't2', 'priority': 5, 'is_active': True},
++            {'consumer_tag': 't1', 'priority': 1, 'is_active': False},
++        ]
++        assert self.state.consumer_priority_map('q') == {'t2': 5, 't1': 1}
++
++    def test_cancel_promotes_next(self):
++        self.state.declare_single_active_consumer('q')
++        self.state.add_consumer('q', 't1')
++        self.state.add_consumer('q', 't2')
++        self.state.activate_consumer('q', 't1')
++        assert self.state.cancel_consumer('t1') == 'q'
++        assert self.state.get_active_consumer('q') == 't2'
++        assert self.state.cancel_consumer('t2') == 'q'
++        assert self.state.get_active_consumer('q') is None
++        assert self.state.cancel_consumer('nope') is None
++
++    def test_promote_consumer(self):
++        self.state.declare_single_active_consumer('q')
++        self.state.add_consumer('q', 't1')
++        self.state.add_consumer('q', 't2')
++        self.state.activate_consumer('q', 't1')
++        assert not self.state.promote_consumer('q', 't1')
++        assert self.state.promote_consumer('q', 't2')
++        assert self.state.get_active_consumer('q') == 't2'
++        assert not self.state.promote_consumer('plain', 't2')
++
++    def test_higher_priority_demotes_active(self):
++        self.state.declare_single_active_consumer('q')
++        notify = Mock()
++        self.state.add_consumer('q', 'low', priority=1, on_cancel=1)
++        self.state.activate_consumer('q', 'low')
++        self.state.add_consumer('q', 'high', priority=2)
++        self.state.activate_consumer('q', 'high', notify=notify)
++        assert self.state.get_active_consumer('q') == 'high'
++        notify.assert_called_once()
++        # equal priority does not demote the active consumer.
++        self.state.add_consumer('q', 'high2', priority=2)
++        self.state.activate_consumer('q', 'high2', notify=notify)
++        assert self.state.get_active_consumer('q') == 'high'
++        assert notify.call_count == 1
++
++    def test_clear_consumers(self):
++        self.state.declare_single_active_consumer('q')
++        self.state.add_consumer('q', 't1')
++        self.state.clear_consumers()
++        assert not self.state.consumers
++        assert not self.state.consumer_tags
++        assert not self.state.consumer_events
++        assert not self.state.is_single_active_consumer('q')
++
++    def test_notify_errors_are_ignored(self):
++        self.state.add_consumer('q', 't1', on_cancel=1)
++
++        def boom(record):
++            raise RuntimeError('boom')
++
++        self.state.notify_cancel(
++            {'consumer_tag': 't1', 'on_cancel': boom}, boom)
++        assert self.state.notify_cancel(None, boom) is None
++
++
++class test_ChannelConsumers:
++
++    def setup_method(self):
++        self.connection = memory_client()
++        self.channel = self.connection.channel()
++
++    def test_queue_declare_sac(self):
++        self.channel.queue_declare('sacq', arguments=SAC)
++        self.channel.queue_declare('plainq')
++        assert self.channel.is_single_active_consumer('sacq')
++        assert not self.channel.is_single_active_consumer('plainq')
++        # redeclaring without the argument keeps the flag.
++        self.channel.queue_declare('sacq')
++        assert self.channel.is_single_active_consumer('sacq')
++
++    def test_queue_declare_passive_does_not_enable_sac(self):
++        self.channel.queue_declare('q')
++        self.channel.queue_declare('q', passive=True, arguments=SAC)
++        assert not self.channel.is_single_active_consumer('q')
++
++    def test_consumer_priority_order(self):
++        c = self.channel
++        c.queue_declare('q')
++        c.basic_consume('q', False, Mock(), 'low',
++                        arguments={'x-priority': 1})
++        c.basic_consume('q', False, Mock(), 'high',
++                        arguments={'x-priority': 9})
++        c.basic_consume('q', False, Mock(), 'mid')
++        assert [i['consumer_tag']
++                for i in c.consumer_info('q')] == ['high', 'low', 'mid']
++        assert c.consumer_priority_map('q') == {'high': 9, 'low': 1, 'mid': 0}
++        assert c.get_consumer_priority('high') == 9
++        assert c.get_consumer_priority('nope') is None
++        assert c.get_consumer_count('q') == 3
++        assert c.get_consumer_count() == 3
++        assert c.consumer_tags == ['high', 'low', 'mid']
++
++    def test_invalid_priority(self):
++        c = self.channel
++        c.queue_declare('q')
++        c.basic_consume('q', False, Mock(), 't1',
++                        arguments={'x-priority': 'nope'})
++        assert c.get_consumer_priority('t1') == 0
++
++    def test_sac_active_and_standby(self):
++        c = self.channel
++        c.queue_declare('sacq', arguments=SAC)
++        c.basic_consume('sacq', False, Mock(), 't1')
++        c.basic_consume('sacq', False, Mock(), 't2')
++        assert c.get_active_consumer('sacq') == 't1'
++        assert c.get_standby_consumers('sacq') == ['t2']
++        assert c.get_sac_status('sacq') == {
++            'queue': 'sacq', 'active': 't1', 'standby': ['t2'],
++            'consumer_count': 2,
++        }
++        assert c.get_sac_status('nope') == {
++            'queue': 'nope', 'active': None, 'standby': [],
++            'consumer_count': 0,
++        }
++
++    def test_basic_cancel_notifies_and_promotes(self):
++        c = self.channel
++        c.queue_declare('sacq', arguments=SAC)
++        on_cancel = Mock()
++        c.basic_consume('sacq', False, Mock(), 't1', on_cancel=on_cancel)
++        c.basic_consume('sacq', False, Mock(), 't2')
++        c.basic_cancel('t1')
++        on_cancel.assert_called_once_with('t1')
++        assert c.get_active_consumer('sacq') == 't2'
++
++    def test_cancel_notify_errors_do_not_propagate(self):
++        c = self.channel
++        c.queue_declare('q')
++
++        def boom(consumer_tag):
++            raise RuntimeError('boom')
++
++        c.basic_consume('q', False, Mock(), 't1', on_cancel=boom)
++        c.basic_cancel('t1')
++        assert c.get_consumer_count('q') == 0
++
++    def test_higher_priority_consumer_takes_over(self):
++        c = self.channel
++        c.queue_declare('sacq', arguments=SAC)
++        on_cancel = Mock()
++        c.basic_consume('sacq', False, Mock(), 'low',
++                        arguments={'x-priority': 1}, on_cancel=on_cancel)
++        c.basic_consume('sacq', False, Mock(), 'high',
++                        arguments={'x-priority': 10})
++        on_cancel.assert_called_once_with('low')
++        assert c.get_active_consumer('sacq') == 'high'
++        assert c.get_standby_consumers('sacq') == ['low']
++
++    def test_callbacks_dispatch_at_delivery_time(self):
++        c = self.channel
++        c.queue_declare('q')
++        c1, c2 = Mock(), Mock()
++        c.basic_consume('q', False, c1, 't1', arguments={'x-priority': 1})
++        c.basic_consume('q', False, c2, 't2', arguments={'x-priority': 9})
++        raw = c.prepare_message('hello')
++        raw['properties']['delivery_tag'] = 'd1'
++        self.connection.transport._callbacks['q'](raw)
++        c2.assert_called_once()
++        assert not c1.called
++        c.basic_cancel('t2')
++        self.connection.transport._callbacks['q'](raw)
++        c1.assert_called_once()
++
++    def test_non_sac_delivery_respects_prefetch(self):
++        connection = memory_client()
++        c1 = connection.channel()
++        c2 = connection.channel()
++        c1.queue_declare('q')
++        m1, m2 = [], []
++        c1.basic_consume('q', False, lambda m: m1.append(m), 't1',
++                         arguments={'x-priority': 5})
++        c2.basic_consume('q', False, lambda m: m2.append(m), 't2',
++                         arguments={'x-priority': 1})
++        c1.basic_qos(0, 1, False)
++        raw = c1.prepare_message('m1')
++        raw['properties']['delivery_tag'] = 'd1'
++        connection.transport._callbacks['q'](raw)
++        assert len(m1) == 1 and not m2
++        raw = c1.prepare_message('m2')
++        raw['properties']['delivery_tag'] = 'd2'
++        connection.transport._callbacks['q'](raw)
++        assert len(m2) == 1
++
++    def test_promote_consumer(self):
++        c = self.channel
++        c.queue_declare('q')
++        c.basic_consume('q', False, Mock(), 't1')
++        assert c.promote_consumer('q', 't1') is False
++        c.queue_declare('sacq', arguments=SAC)
++        c.basic_consume('sacq', False, Mock(), 'a')
++        c.basic_consume('sacq', False, Mock(), 'b')
++        assert c.promote_consumer('sacq', 'a') is False
++        assert c.promote_consumer('sacq', 'b') is True
++        assert c.get_active_consumer('sacq') == 'b'
++        assert c.promote_consumer('sacq', 'nope') is False
++
++    def test_queue_delete_notifies_consumers(self):
++        c = self.channel
++        c.queue_declare('q')
++        c1, c2 = Mock(), Mock()
++        c.basic_consume('q', False, Mock(), 't1', on_cancel=c1)
++        c.basic_consume('q', False, Mock(), 't2', on_cancel=c2)
++        c.queue_delete('q')
++        c1.assert_called_once_with('t1')
++        c2.assert_called_once_with('t2')
++        assert c.get_consumer_count('q') == 0
++        assert c.connection._callbacks.get('q') is None
++
++    def test_close_cancels_consumers(self):
++        connection = memory_client()
++        c1 = connection.channel()
++        c2 = connection.channel()
++        c1.queue_declare('sacq', arguments=SAC)
++        on_cancel = Mock()
++        c1.basic_consume('sacq', False, Mock(), 't1', on_cancel=on_cancel)
++        c2.basic_consume('sacq', False, Mock(), 't2')
++        c1.close()
++        on_cancel.assert_called_once_with('t1')
++        assert c2.get_active_consumer('sacq') == 't2'
++
++    def test_list_consumers_and_snapshot(self):
++        connection = memory_client()
++        c1 = connection.channel()
++        c2 = connection.channel()
++        c1.queue_declare('q', arguments=SAC)
++        c1.basic_consume('q', False, Mock(), 't1')
++        c2.basic_consume('q', False, Mock(), 't2')
++        assert c1.consumer_registry_snapshot() == {
++            'q': [
++                {'consumer_tag': 't1', 'priority': 0, 'is_active': True},
++                {'consumer_tag': 't2', 'priority': 0, 'is_active': False},
++            ],
++        }
++        assert [i['consumer_tag'] for i in c1.list_consumers()] == ['t1']
++        assert [i['consumer_tag'] for i in c2.list_consumers()] == ['t2']
++
++    def test_consumer_events(self):
++        c = self.channel
++        c.queue_declare('sacq', arguments=SAC)
++        c.basic_consume('sacq', False, Mock(), 't1')
++        c.basic_consume('sacq', False, Mock(), 't2')
++        assert [e['type'] for e in c.consumer_events(queue='sacq')] == [
++            'registered', 'activated', 'registered',
++        ]
++        assert set(c.consumer_events()[0]) == {
++            'type', 'queue', 'consumer_tag', 'priority', 'timestamp',
++        }
++        assert [e['type'] for e in c.consumer_events(event_type='registered')]
++        assert c.consumer_events(queue='nope') == []
++        c.basic_cancel('t1')
++        assert [e['type'] for e in
++                c.consumer_events(event_type='promoted')] == ['promoted']
++        c.clear_consumer_events()
++        assert c.consumer_events() == []
++
++
++def test_global_state_is_cleared_for_new_transport():
++    connection = memory_client()
++    channel = connection.channel()
++    channel.queue_declare('sacq', arguments=SAC)
++    channel.basic_consume('sacq', False, Mock(), 't1')
++    assert channel.get_consumer_count() == 1
++
++    other = memory_client().channel()
++    assert other.get_consumer_count() == 0
++    assert other.consumer_registry_snapshot() == {}
++    assert other.consumer_events() == []
++
++
++@pytest.mark.parametrize('name', ['memory', 'filesystem', 'pyro'])
++def test_transports_with_global_state_clear_consumers(name):
++    from kombu.transport import filesystem, memory, pyro
++    transport_cls = {
++        'memory': memory.Transport,
++        'filesystem': filesystem.Transport,
++        'pyro': pyro.Transport,
++    }[name]
++    assert isinstance(transport_cls.global_state, virtual.BrokerState)
++
++
++class test_Queue:
++
++    def test_with_consumer_priority(self):
++        q = Queue.with_consumer_priority('q', 'ex', priority=5)
++        assert q.consumer_arguments == {'x-priority': 5}
++        assert q.consumer_priority == 5
++        assert not q.is_single_active_consumer
++
++    def test_with_single_active_consumer(self):
++        q = Queue.with_single_active_consumer('q', 'ex')
++        assert q.queue_arguments == {'x-single-active-consumer': True}
++        assert q.is_single_active_consumer
++        assert q.durable
++        assert not Queue.with_single_active_consumer(
++            'q', 'ex', durable=False).durable
++
++    def test_with_priority_and_sac(self):
++        q = Queue.with_priority_and_sac('q', 'ex', priority=3)
++        assert q.consumer_priority == 3
++        assert q.is_single_active_consumer
++
++    def test_defaults(self):
++        q = Queue('q')
++        assert q.consumer_priority == 0
++        assert not q.is_single_active_consumer
++
++
++class test_Consumer:
++
++    def setup_method(self):
++        self.connection = memory_client()
++        self.channel = self.connection.channel()
++        self.exchange = Exchange('ex', 'direct', durable=True)
++
++    def make_queue(self, name='sacq', **kwargs):
++        return Queue.with_single_active_consumer(
++            name, self.exchange, routing_key=name, **kwargs)
++
++    def test_cancel_notify_callbacks(self):
++        on_cancel = Mock()
++        consumer = Consumer(self.channel, [Queue('q')],
++                            callbacks=[Mock()], on_cancel=on_cancel)
++        assert consumer.cancel_notify_callbacks == [on_cancel]
++        cb = Mock()
++        assert consumer.on_cancel_notify(cb) is consumer
++        assert consumer.cancel_notify_callbacks == [on_cancel, cb]
++        consumer._on_cancel_notify('tag1')
++        on_cancel.assert_called_once_with('tag1')
++        cb.assert_called_once_with('tag1')
++
++    def test_no_callbacks_by_default(self):
++        consumer = Consumer(self.channel, [Queue('q')], callbacks=[Mock()])
++        assert consumer.cancel_notify_callbacks == []
++
++    def test_consume_notifies_on_cancel(self):
++        queue = self.make_queue()
++        on_cancel = Mock()
++        consumer = Consumer(self.channel, [queue], callbacks=[Mock()],
++                            on_cancel=on_cancel, no_ack=True)
++        consumer.consume()
++        tag = consumer._active_tags[queue.name]
++        assert consumer.consuming_from_sac(queue)
++        assert consumer.consuming_from_sac(queue.name)
++        assert consumer.is_active_on(queue)
++        assert consumer.active_consumer_tags == [tag]
++        consumer.cancel()
++        on_cancel.assert_called_once_with(tag)
++        assert not consumer.is_active_on(queue)
++
++    def test_standby_consumer_is_not_active(self):
++        queue = self.make_queue()
++        consumer = Consumer(self.channel, [queue], callbacks=[Mock()],
++                            no_ack=True)
++        consumer.consume()
++        other = self.channel
++        other.basic_consume(queue.name, True, Mock(), 'other',
++                            arguments={'x-priority': 10})
++        assert consumer.consuming_from_sac(queue.name)
++        assert not consumer.is_active_on(queue.name)
++        assert consumer.active_consumer_tags == []
++        assert self.channel.get_active_consumer(queue.name) == 'other'
++
++    def test_not_consuming(self):
++        consumer = Consumer(self.channel, [Queue('q')], callbacks=[Mock()])
++        assert not consumer.consuming_from_sac('q')
++        assert not consumer.is_active_on('q')
++        assert consumer.active_consumer_tags == []

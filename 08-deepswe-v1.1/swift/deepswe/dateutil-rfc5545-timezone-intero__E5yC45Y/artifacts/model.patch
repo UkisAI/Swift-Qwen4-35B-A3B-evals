@@ -1,0 +1,1356 @@
+diff --git a/changelog.d/1471.feature.rst b/changelog.d/1471.feature.rst
+new file mode 100644
+index 0000000..100e203
+--- /dev/null
++++ b/changelog.d/1471.feature.rst
+@@ -0,0 +1,8 @@
++Added RFC 5545 timezone interoperability to :mod:`dateutil.rrule`.
++``RDATE`` now supports the ``TZID``, ``VALUE=DATE`` and ``VALUE=DATE-TIME``
++parameters. :class:`~dateutil.rrule.rrule` and :class:`~dateutil.rrule.rruleset`
++gained timezone-aware ``__str__``, ``__eq__``, ``__hash__`` and ``__repr__``,
++read-only property accessors, iCalendar serialization through ``to_ical()``
++and, for sets, ``copy()``, ``union()``, ``subtract()``, ``from_str()`` and
++accessors for their components. ``rrulestr()`` now auto-detects ``VCALENDAR``
++input, parsing its ``VTIMEZONE`` definitions.
+diff --git a/docs/rrule.rst b/docs/rrule.rst
+index 563ea58..1bb3b08 100644
+--- a/docs/rrule.rst
++++ b/docs/rrule.rst
+@@ -685,3 +685,82 @@ But when an `rruleset` is needed, it is automatically used.
+     ... RRULE:FREQ=DAILY;INTERVAL=5;COUNT=3
+     ... """)
+     <dateutil.rrule.rruleset object at 0x...>
++
++
++iCalendar interoperability
++--------------------------
++
++Recurrence rules can be serialized to, and parsed back from, the iCalendar
++format described by `RFC 5545 <https://tools.ietf.org/html/rfc5545>`_.
++
++.. testsetup:: icalendar
++
++    from datetime import datetime
++
++    from dateutil import tz
++    from dateutil.rrule import rrule, rruleset, rrulestr
++    from dateutil.rrule import YEARLY, DAILY
++
++    import pprint
++    import sys
++    sys.displayhook = pprint.pprint
++
++Timezone-aware recurrences use a ``TZID`` parameter, unless the time zone is
++UTC, in which case the ``Z`` suffix is used:
++
++.. doctest:: icalendar
++
++    >>> rule = rrule(DAILY, count=2,
++    ...              dtstart=datetime(2020, 1, 1, 9, 0,
++    ...                               tzinfo=tz.gettz('America/New_York')))
++    >>> print(rule)
++    DTSTART;TZID=America/New_York:20200101T090000
++    RRULE:FREQ=DAILY;COUNT=2
++
++    >>> rule = rrule(DAILY, count=2, dtstart=datetime(2020, 1, 1, 9, 0,
++    ...                                               tzinfo=tz.UTC))
++    >>> print(rule)
++    DTSTART:20200101T090000Z
++    RRULE:FREQ=DAILY;COUNT=2
++
++Sets are serialized in the same way, and can be parsed back with
++``forceset=True``:
++
++.. doctest:: icalendar
++
++    >>> rset = rruleset()
++    >>> rset.rrule(rrule(DAILY, count=2,
++    ...                  dtstart=datetime(2020, 1, 1, 9, 0,
++    ...                                   tzinfo=tz.UTC)))
++    >>> rset.rdate(datetime(2020, 1, 10, 9, 0, tzinfo=tz.UTC))
++    >>> print(rset)
++    DTSTART:20200101T090000Z
++    RRULE:FREQ=DAILY;COUNT=2
++    RDATE:20200110T090000Z
++
++Rules and sets can also be written as a complete ``VCALENDAR`` component,
++including a ``VTIMEZONE`` definition for non-UTC time zones:
++
++.. doctest:: icalendar
++
++    >>> rule = rrule(DAILY, count=2,
++    ...              dtstart=datetime(2020, 1, 1, 9, 0,
++    ...                               tzinfo=tz.gettz('America/New_York')))
++    >>> print('\n'.join(rule.to_ical().splitlines()[:8]))
++    BEGIN:VCALENDAR
++    VERSION:2.0
++    PRODID:-//dateutil//python-dateutil//RRULE//EN
++    BEGIN:VTIMEZONE
++    TZID:America/New_York
++    BEGIN:STANDARD
++    DTSTART:19700101T000000
++    TZOFFSETFROM:-0500
++
++``rrulestr()`` detects ``VCALENDAR`` input automatically, using the
++``VTIMEZONE`` definitions it finds to resolve ``TZID`` parameters:
++
++.. doctest:: icalendar
++
++    >>> list(rrulestr(rule.to_ical()))
++    [datetime.datetime(2020, 1, 1, 9, 0, tzinfo=<tzicalvtz 'AMERICA/NEW_YORK'>),
++     datetime.datetime(2020, 1, 2, 9, 0, tzinfo=<tzicalvtz 'AMERICA/NEW_YORK'>)]
+diff --git a/src/dateutil/rrule.py b/src/dateutil/rrule.py
+index 571a0d2..ae5b202 100644
+--- a/src/dateutil/rrule.py
++++ b/src/dateutil/rrule.py
+@@ -8,6 +8,7 @@ including support for caching of results.
+ import calendar
+ import datetime
+ import heapq
++import io
+ import itertools
+ import re
+ import sys
+@@ -15,7 +16,7 @@ from functools import wraps
+ # For warning about deprecation of until and count
+ from warnings import warn
+ 
+-from six import advance_iterator, integer_types
++from six import advance_iterator, integer_types, string_types
+ 
+ from six.moves import _thread, range
+ 
+@@ -76,6 +77,273 @@ class weekday(weekdaybase):
+ 
+ MO, TU, WE, TH, FR, SA, SU = weekdays = tuple(weekday(x) for x in range(7))
+ 
++# The following helpers implement the iCalendar (RFC 5545) serialization of
++# date-time values, time zones and time zone identifiers.
++
++# RFC 5545 requires content lines to be terminated by a CRLF sequence.
++_ICAL_EOL = '\r\n'
++
++PRODID = '-//dateutil//python-dateutil//RRULE//EN'
++
++# Time zone identifiers which unambiguously denote UTC.
++_UTC_TZIDS = frozenset([
++    'UTC', 'UCT', 'Z', 'ZULU', 'GMT', 'GMT0', 'GMT+0', 'GMT-0', 'GREENWICH',
++    'UNIVERSAL', 'ETC/UTC', 'ETC/UCT', 'ETC/ZULU', 'ETC/GMT', 'ETC/GMT0',
++    'ETC/GMT+0', 'ETC/GMT-0', 'ETC/GREENWICH', 'ETC/UNIVERSAL',
++])
++
++
++def _get_tz():
++    from . import tz
++    return tz
++
++
++def _is_utc(tzinfo, dt=None):
++    """
++    Best effort determination of whether a :class:`datetime.tzinfo` instance
++    represents UTC, which is serialized using the ``Z`` suffix rather than
++    through a ``TZID`` parameter.
++
++    :param tzinfo:
++        The time zone to check.
++
++    :param dt:
++        An optional datetime used to resolve the time zone name.
++
++    :return: ``True`` if ``tzinfo`` represents UTC.
++    """
++    if tzinfo is None:
++        return False
++
++    try:
++        tz = _get_tz()
++    except ImportError:  # pragma: no cover
++        return False
++
++    if tzinfo is tz.UTC or tzinfo == tz.UTC:
++        return True
++
++    tzid = _tzid(tzinfo, dt)
++
++    return tzid is not None and tzid.upper() in _UTC_TZIDS
++
++
++def _tzid(tzinfo, dt=None):
++    """
++    Best effort extraction of an RFC 5545 ``TZID`` (time zone identifier) for
++    a :class:`datetime.tzinfo` instance.
++
++    :param tzinfo:
++        The time zone to name.
++
++    :param dt:
++        An optional datetime used as a fallback when looking up the
++        abbreviation of the time zone.
++
++    :return:
++        A string, or ``None`` if no identifier could be determined.
++    """
++    if tzinfo is None:
++        return None
++
++    # ``zoneinfo.ZoneInfo`` and ``pytz`` time zones carry their own name.
++    for attr in ('key', 'zone'):
++        value = getattr(tzinfo, attr, None)
++        if isinstance(value, string_types):
++            return value
++
++    # ``dateutil.tz.tzfile`` and ``dateutil.zoneinfo`` know their file name.
++    filename = getattr(tzinfo, '_filename', None)
++    if isinstance(filename, string_types):
++        try:
++            from .tz.tz import TZPATHS
++        except ImportError:  # pragma: no cover
++            TZPATHS = []
++
++        for path in TZPATHS:
++            prefix = path.rstrip('/')
++            if prefix and filename.startswith(prefix + '/'):
++                return filename[len(prefix) + 1:]
++
++        if not filename.startswith('/'):
++            # ``dateutil.zoneinfo`` returns already relative file names.
++            return filename
++
++    # ``dateutil.tz.tzstr`` and ``dateutil.tz.tzoffset`` know their name.
++    for attr in ('_s', '_name'):
++        value = getattr(tzinfo, attr, None)
++        if isinstance(value, string_types):
++            return value
++
++    try:
++        return tzinfo.tzname(dt)
++    except Exception:
++        return None
++
++
++def _format_utc_offset(offset):
++    """
++    Format a :class:`datetime.timedelta` as an RFC 5545 UTC offset, e.g.
++    ``-0500``.
++
++    :param offset: The offset to format.
++    """
++    total = offset.days * 86400 + offset.seconds
++    sign = '-' if total < 0 else '+'
++    total = abs(total)
++    hours, remainder = divmod(total, 3600)
++    minutes, seconds = divmod(remainder, 60)
++    if seconds:
++        return '%s%02d%02d%02d' % (sign, hours, minutes, seconds)
++    return '%s%02d%02d' % (sign, hours, minutes)
++
++
++def _format_utc_datetime_value(dt):
++    """
++    Format a datetime as an RFC 5545 DATE-TIME value in UTC time.
++
++    Naive datetimes are formatted as such, while timezone-aware datetimes are
++    converted to UTC and given a ``Z`` suffix, as required by RFC 5545
++    Section 3.3.10 for e.g. the ``UNTIL`` rule part.
++
++    :param dt: The datetime to format.
++    """
++    if dt.tzinfo is not None:
++        dt = dt.astimezone(_get_tz().UTC)
++    value = dt.strftime('%Y%m%dT%H%M%S')
++    if dt.tzinfo is None:
++        return value
++    return value + 'Z'
++
++
++def _format_date_property(name, dt):
++    """
++    Serialize a datetime as an RFC 5545 date-time content line.
++
++    Timezone-aware datetimes are serialized using a ``TZID`` parameter, unless
++    they are in UTC, in which case the ``Z`` suffix is used instead. Datetimes
++    whose time zone has no usable identifier are converted to UTC.
++
++    :param name: The name of the property, e.g. ``DTSTART``.
++    :param dt: The datetime to serialize.
++    """
++    if dt.tzinfo is None:
++        return '%s:%s' % (name, dt.strftime('%Y%m%dT%H%M%S'))
++
++    tzid = None if _is_utc(dt.tzinfo, dt) else _tzid(dt.tzinfo, dt)
++    if tzid is None:
++        dt = dt.astimezone(_get_tz().UTC)
++        return '%s:%sZ' % (name, dt.strftime('%Y%m%dT%H%M%S'))
++
++    return '%s;TZID=%s:%s' % (name, tzid, dt.strftime('%Y%m%dT%H%M%S'))
++
++
++def _vtimezone_lines(dt):
++    """
++    Generate a ``VTIMEZONE`` component for the timezone of a datetime.
++
++    Only non-UTC timezone aware datetimes generate a component. The
++    ``TZOFFSETTO`` and ``TZOFFSETFROM`` values are derived from the UTC offset
++    of the datetime.
++
++    :param dt: A datetime with a time zone.
++    """
++    if dt is None or dt.tzinfo is None or _is_utc(dt.tzinfo, dt):
++        return []
++
++    tzid = _tzid(dt.tzinfo, dt)
++    if tzid is None:
++        return []
++
++    offset = _format_utc_offset(dt.utcoffset() or datetime.timedelta(0))
++    tzname = dt.tzname() or tzid
++
++    return [
++        'BEGIN:VTIMEZONE',
++        'TZID:' + tzid,
++        'BEGIN:STANDARD',
++        'DTSTART:19700101T000000',
++        'TZOFFSETFROM:' + offset,
++        'TZOFFSETTO:' + offset,
++        'TZNAME:' + tzname,
++        'END:STANDARD',
++        'END:VTIMEZONE',
++    ]
++
++
++def _iter_vtimezones(dates):
++    """
++    Yield ``(tzid, dt)`` pairs for every unique non-UTC timezone found in a
++    sequence of datetimes, in order of first appearance.
++
++    :param dates: A sequence of datetimes.
++    """
++    seen = []
++    for dt in dates:
++        if dt is None or not isinstance(dt, datetime.datetime):
++            continue
++        if dt.tzinfo is None or _is_utc(dt.tzinfo, dt):
++            continue
++        tzid = _tzid(dt.tzinfo, dt)
++        if tzid is None or tzid in seen:
++            continue
++        seen.append(tzid)
++        yield tzid, dt
++
++
++def _freeze(value):
++    """
++    Convert a value into a hashable, order independent representation.
++
++    Some of the ``byxxx`` parameters of an :class:`dateutil.rrule.rrule` are
++    stored as sets, which cannot be hashed nor compared reliably.
++
++    :param value: The value to freeze.
++    """
++    if isinstance(value, (set, frozenset)):
++        try:
++            return tuple(sorted(value))
++        except TypeError:
++            return tuple(sorted(value, key=lambda v: (getattr(v, 'weekday', v),
++                                                      getattr(v, 'n', None))))
++    if isinstance(value, (list, bytearray)):
++        return tuple(value)
++    return value
++
++
++def _sorted_dates(dates):
++    """
++    Sort a sequence of dates, falling back to the original order if the dates
++    cannot be compared (e.g. a mix of naive and timezone-aware datetimes).
++
++    :param dates: The dates to sort.
++    """
++    try:
++        return sorted(dates)
++    except TypeError:
++        return list(dates)
++
++
++def _repr_datetime(dt):
++    """
++    Generate an evaluable Python literal for a datetime.
++
++    :param dt: The datetime to represent.
++    """
++    args = [dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second,
++            dt.microsecond]
++    while len(args) > 3 and args[-1] == 0:
++        args.pop()
++
++    parts = [repr(arg) for arg in args]
++    if dt.tzinfo is not None:
++        tzid = _tzid(dt.tzinfo, dt)
++        if tzid is not None:
++            parts.append('tzinfo=tz.gettz(%r)' % tzid)
++        else:
++            parts.append('tzinfo=%r' % (dt.tzinfo,))
++
++    return 'datetime(%s)' % ', '.join(parts)
+ 
+ def _invalidates_cache(f):
+     """
+@@ -702,14 +970,19 @@ class rrule(rrulebase):
+         Output a string that would generate this RRULE if passed to rrulestr.
+         This is mostly compatible with RFC5545, except for the
+         dateutil-specific extension BYEASTER.
+-        """
+ 
++        Timezone-aware ``dtstart`` values are serialized using a ``TZID``
++        parameter, or a ``Z`` suffix if the time zone is UTC.
++        """
+         output = []
+-        h, m, s = [None] * 3
+         if self._dtstart:
+-            output.append(self._dtstart.strftime('DTSTART:%Y%m%dT%H%M%S'))
+-            h, m, s = self._dtstart.timetuple()[3:6]
++            output.append(_format_date_property('DTSTART', self._dtstart))
+ 
++        output.append('RRULE:' + self._rrule_str())
++        return '\n'.join(output)
++
++    def _rrule_str(self):
++        """Generate the value of an ``RRULE`` property for this rule."""
+         parts = ['FREQ=' + FREQNAMES[self._freq]]
+         if self._interval != 1:
+             parts.append('INTERVAL=' + str(self._interval))
+@@ -721,7 +994,9 @@ class rrule(rrulebase):
+             parts.append('COUNT=' + str(self._count))
+ 
+         if self._until:
+-            parts.append(self._until.strftime('UNTIL=%Y%m%dT%H%M%S'))
++            # Per RFC 5545 Section 3.3.10 the ``UNTIL`` rule part must be
++            # specified in UTC time if ``DTSTART`` is timezone-aware.
++            parts.append('UNTIL=' + _format_utc_datetime_value(self._until))
+ 
+         if self._original_rule.get('byweekday') is not None:
+             # The str() method on weekday objects doesn't generate
+@@ -756,8 +1031,114 @@ class rrule(rrulebase):
+                 parts.append(partfmt.format(name=name, vals=(','.join(str(v)
+                                                              for v in value))))
+ 
+-        output.append('RRULE:' + ';'.join(parts))
+-        return '\n'.join(output)
++        return ';'.join(parts)
++
++    def _cmp_tuple(self):
++        """Generate a tuple with every parameter which defines this rule."""
++        return (self._freq, self._dtstart, self._interval, self._wkst,
++                self._count, self._until,
++                tuple(_freeze(getattr(self, '_' + name)) for name in
++                      ('bysetpos', 'bymonth', 'bymonthday', 'byyearday',
++                       'byeaster', 'byweekno', 'byweekday', 'byhour',
++                       'byminute', 'bysecond')))
++
++    def __eq__(self, other):
++        if not isinstance(other, rrule):
++            return NotImplemented
++        return self._cmp_tuple() == other._cmp_tuple()
++
++    def __ne__(self, other):
++        result = self.__eq__(other)
++        if result is NotImplemented:
++            return result
++        return not result
++
++    def __hash__(self):
++        return hash(self._cmp_tuple())
++
++    def __repr__(self):
++        """
++        Output a string which can be evaluated to regenerate this rule.
++        """
++        parts = ['freq=' + FREQNAMES[self._freq]]
++
++        if self._dtstart is not None:
++            parts.append('dtstart=' + _repr_datetime(self._dtstart))
++
++        if self._interval != 1:
++            parts.append('interval=%r' % (self._interval,))
++
++        if self._wkst != calendar.firstweekday():
++            parts.append('wkst=%r' % (self._wkst,))
++
++        if self._count is not None:
++            parts.append('count=%r' % (self._count,))
++
++        if self._until is not None:
++            parts.append('until=' + _repr_datetime(self._until))
++
++        for name in ('bysetpos', 'bymonth', 'bymonthday', 'byyearday',
++                     'byweekno', 'byweekday', 'byhour', 'byminute',
++                     'bysecond', 'byeaster'):
++            value = self._original_rule.get(name)
++            if value:
++                parts.append('%s=%r' % (name, tuple(value)))
++
++        return 'rrule(%s)' % ', '.join(parts)
++
++    @property
++    def dtstart(self):
++        """The recurrence start, as a :class:`datetime.datetime`."""
++        return self._dtstart
++
++    @property
++    def freq(self):
++        """The frequency of this recurrence rule, e.g. :data:`DAILY`."""
++        return self._freq
++
++    @property
++    def interval(self):
++        """The interval between each :attr:`freq` iteration."""
++        return self._interval
++
++    @property
++    def until(self):
++        """The upper bound of this recurrence rule, if any."""
++        return self._until
++
++    def count(self):
++        """
++        Returns the number of recurrences in this set. If the ``count``
++        parameter was given it is returned directly, otherwise the whole
++        recurrence has to be iterated over.
++        """
++        if self._count is not None:
++            return self._count
++        return super(rrule, self).count()
++
++    def to_ical(self):
++        """
++        Serialize this recurrence rule as an RFC 5545 iCalendar document,
++        containing a ``VCALENDAR`` component with a single ``VEVENT``.
++
++        :return: The iCalendar representation of this rule.
++        :rtype: str
++        """
++        lines = ['BEGIN:VCALENDAR',
++                 'VERSION:2.0',
++                 'PRODID:' + PRODID]
++
++        for line in _vtimezone_lines(self._dtstart):
++            lines.append(line)
++
++        lines.append('BEGIN:VEVENT')
++        if self._dtstart:
++            lines.append(_format_date_property('DTSTART', self._dtstart))
++        lines.append('RRULE:' + self._rrule_str())
++        lines.append('END:VEVENT')
++        lines.append('END:VCALENDAR')
++
++        return _ICAL_EOL.join(lines)
+ 
+     def replace(self, **kwargs):
+         """Return new rrule with same attributes except for those attributes given new
+@@ -1380,6 +1761,196 @@ class rruleset(rrulebase):
+             even if some inclusive rrule or rdate matches them. """
+         self._exdate.append(exdate)
+ 
++    @property
++    def rrules(self):
++        """A tuple with the inclusive rules of this set, in insertion order."""
++        return tuple(self._rrule)
++
++    @property
++    def rdates(self):
++        """A tuple with the inclusive dates of this set, in insertion order."""
++        return tuple(self._rdate)
++
++    @property
++    def exrules(self):
++        """A tuple with the exclusion rules of this set, in insertion order."""
++        return tuple(self._exrule)
++
++    @property
++    def exdates(self):
++        """A tuple with the exclusion dates of this set, in insertion order."""
++        return tuple(self._exdate)
++
++    @classmethod
++    def from_str(cls, s, **kwargs):
++        """
++        Parse a string representation of a recurrence rule set.
++
++        This is a thin wrapper around :func:`dateutil.rrule.rrulestr` with
++        ``forceset=True``.
++
++        :param s: The string to parse.
++        :param kwargs: Any other keyword argument accepted by ``rrulestr``.
++        """
++        kwargs['forceset'] = True
++        return rrulestr(s, **kwargs)
++
++    def copy(self):
++        """
++        Create a shallow copy of this recurrence set, with the same rules and
++        dates.
++
++        :return: A new :class:`dateutil.rrule.rruleset` instance.
++        """
++        new = self.__class__(cache=self._cache is not None)
++        for rrule_ in self._rrule:
++            new.rrule(rrule_)
++        for rdate in self._rdate:
++            new.rdate(rdate)
++        for exrule in self._exrule:
++            new.exrule(exrule)
++        for exdate in self._exdate:
++            new.exdate(exdate)
++        return new
++
++    def union(self, other):
++        """
++        Combine this recurrence set with another one, generating the
++        occurrences of both.
++
++        :param other: Another :class:`dateutil.rrule.rruleset` instance.
++
++        :return: A new :class:`dateutil.rrule.rruleset` with all the
++            components of both sets.
++        """
++        if not isinstance(other, rruleset):
++            raise TypeError('cannot union rruleset with %s' %
++                            type(other).__name__)
++
++        new = self.copy()
++        for rrule_ in other.rrules:
++            new.rrule(rrule_)
++        for rdate in other.rdates:
++            new.rdate(rdate)
++        for exrule in other.exrules:
++            new.exrule(exrule)
++        for exdate in other.exdates:
++            new.exdate(exdate)
++        return new
++
++    def subtract(self, other):
++        """
++        Remove the occurrences generated by another recurrence set from this
++        one. The rules of the other set are added as exclusion rules, and its
++        dates as exclusion dates.
++
++        :param other: Another :class:`dateutil.rrule.rruleset` instance.
++
++        :return: A new :class:`dateutil.rrule.rruleset` without the
++            occurrences of ``other``.
++        """
++        if not isinstance(other, rruleset):
++            raise TypeError('cannot subtract %s from rruleset' %
++                            type(other).__name__)
++
++        new = self.copy()
++        for rrule_ in other.rrules:
++            new.exrule(rrule_)
++        for rdate in other.rdates:
++            new.exdate(rdate)
++        return new
++
++    def __eq__(self, other):
++        if not isinstance(other, rruleset):
++            return NotImplemented
++
++        return (list(self._rrule) == list(other._rrule) and
++                _sorted_dates(self._rdate) == _sorted_dates(other._rdate) and
++                list(self._exrule) == list(other._exrule) and
++                _sorted_dates(self._exdate) == _sorted_dates(other._exdate))
++
++    def __ne__(self, other):
++        result = self.__eq__(other)
++        if result is NotImplemented:
++            return result
++        return not result
++
++    def __repr__(self):
++        """
++        Output a string which can be evaluated to regenerate this set.
++        """
++        parts = ['rruleset()']
++        for rrule_ in self._rrule:
++            parts.append('.rrule(%r)' % (rrule_,))
++        for rdate in self._rdate:
++            parts.append('.rdate(%s)' % _repr_datetime(rdate))
++        for exrule in self._exrule:
++            parts.append('.exrule(%r)' % (exrule,))
++        for exdate in self._exdate:
++            parts.append('.exdate(%s)' % _repr_datetime(exdate))
++
++        return '\n'.join(parts)
++
++    def __str__(self):
++        """
++        Output a string which would generate this recurrence set if passed to
++        :func:`dateutil.rrule.rrulestr`.
++        """
++        output = []
++
++        if self._rrule and self._rrule[0]._dtstart:
++            output.append(_format_date_property('DTSTART',
++                                                self._rrule[0]._dtstart))
++
++        for rrule_ in self._rrule:
++            output.append('RRULE:' + rrule_._rrule_str())
++
++        for rdate in self._rdate:
++            output.append(_format_date_property('RDATE', rdate))
++
++        for exrule in self._exrule:
++            output.append('EXRULE:' + exrule._rrule_str())
++
++        for exdate in self._exdate:
++            output.append(_format_date_property('EXDATE', exdate))
++
++        return '\n'.join(output)
++
++    def to_ical(self):
++        """
++        Serialize this recurrence set as an RFC 5545 iCalendar document,
++        containing a ``VCALENDAR`` component with a single ``VEVENT``. A
++        ``VTIMEZONE`` component is generated for every timezone in use.
++
++        :return: The iCalendar representation of this set.
++        :rtype: str
++        """
++        lines = ['BEGIN:VCALENDAR',
++                 'VERSION:2.0',
++                 'PRODID:' + PRODID]
++
++        dtstart = self._rrule[0]._dtstart if self._rrule else None
++        dates = [dtstart] + list(self._rdate) + list(self._exdate)
++        for tzid, dt in _iter_vtimezones(dates):
++            for line in _vtimezone_lines(dt):
++                lines.append(line)
++
++        lines.append('BEGIN:VEVENT')
++        if dtstart:
++            lines.append(_format_date_property('DTSTART', dtstart))
++        for rrule_ in self._rrule:
++            lines.append('RRULE:' + rrule_._rrule_str())
++        for rdate in self._rdate:
++            lines.append(_format_date_property('RDATE', rdate))
++        for exrule in self._exrule:
++            lines.append('EXRULE:' + exrule._rrule_str())
++        for exdate in self._exdate:
++            lines.append(_format_date_property('EXDATE', exdate))
++        lines.append('END:VEVENT')
++        lines.append('END:VCALENDAR')
++
++        return _ICAL_EOL.join(lines)
++
+     def _iter(self):
+         rlist = []
+         self._rdate.sort()
+@@ -1419,6 +1990,12 @@ class _rrulestr(object):
+     """ Parses a string representation of a recurrence rule or set of
+     recurrence rules.
+ 
++    Strings containing a full ``VCALENDAR`` component are detected
++    automatically: the ``VTIMEZONE`` definitions they contain are used to
++    resolve ``TZID`` parameters, and only the recurrence properties
++    (``DTSTART``, ``RRULE``, ``RDATE``, ``EXRULE`` and ``EXDATE``) of the
++    first ``VEVENT`` are taken into account.
++
+     :param s:
+         Required, a string defining one or more recurrence rules.
+ 
+@@ -1471,6 +2048,11 @@ class _rrulestr(object):
+     _weekday_map = {"MO": 0, "TU": 1, "WE": 2, "TH": 3,
+                     "FR": 4, "SA": 5, "SU": 6}
+ 
++    # Recurrence properties which are meaningful within a VEVENT component.
++    _recurrence_properties = ("DTSTART", "RRULE", "RDATE", "EXRULE", "EXDATE")
++
++    _vcalendar_re = re.compile(r"^\s*BEGIN:VCALENDAR\s*$", re.MULTILINE)
++
+     def _handle_int(self, rrkwargs, name, value, **kwargs):
+         rrkwargs[name.lower()] = int(value)
+ 
+@@ -1560,8 +2142,121 @@ class _rrulestr(object):
+                 raise ValueError("invalid '%s': %s" % (name, value))
+         return rrule(dtstart=dtstart, cache=cache, **rrkwargs)
+ 
++    def _unfold_lines(self, s):
++        """
++        Split a string into lines, joining the continuation lines of any
++        property which was folded, as described in RFC 5545 Section 3.1.
++
++        :param s: The string to split.
++        """
++        lines = s.splitlines()
++        i = 0
++        while i < len(lines):
++            line = lines[i].rstrip()
++            if not line:
++                del lines[i]
++            elif i > 0 and line[0] == " ":
++                lines[i-1] += line[1:]
++                del lines[i]
++            else:
++                i += 1
++        return lines
++
++    def _parse_vtimezones(self, lines):
++        """
++        Extract the ``VTIMEZONE`` components of an iCalendar string.
++
++        :param lines: The unfolded lines of the calendar.
++
++        :return: A mapping of ``TZID`` (uppercased) to ``tzinfo``.
++        """
++        from . import tz
++
++        inline_tzids = {}
++        i = 0
++        while i < len(lines):
++            line = lines[i].strip().upper()
++            if line != 'BEGIN:VTIMEZONE':
++                i += 1
++                continue
++
++            block = []
++            while i < len(lines):
++                if lines[i].strip().upper() == 'END:VTIMEZONE':
++                    break
++                block.append(lines[i].strip())
++                i += 1
++            block.append('END:VTIMEZONE')
++
++            try:
++                vtimezone = tz.tzical(io.StringIO('\n'.join(block)))
++                for tzid in vtimezone.keys():
++                    value = vtimezone.get(tzid)
++                    if value is not None:
++                        inline_tzids[tzid.upper()] = value
++            except (ValueError, TypeError, KeyError, IndexError):
++                # Ignore time zone definitions which cannot be understood.
++                pass
++
++            i += 1
++
++        return inline_tzids
++
++    def _parse_vcalendar(self, s):
++        """
++        Extract the recurrence information of an iCalendar string, which may
++        contain a full ``VCALENDAR`` component.
++
++        Only the recurrence properties of the first ``VEVENT`` component are
++        kept, and the ``VTIMEZONE`` definitions of the calendar are parsed so
++        that they can be used to resolve ``TZID`` parameters.
++
++        :param s: An uppercased iCalendar string.
++
++        :return: A ``(lines, inline_tzids)`` tuple, where ``lines`` is a string
++            with the recurrence properties of the first ``VEVENT``.
++        """
++        lines = self._unfold_lines(s)
++        inline_tzids = self._parse_vtimezones(lines)
++
++        event_lines = []
++        in_event = False
++        depth = 0
++        for line in lines:
++            line = line.strip()
++            if not line:
++                continue
++
++            if line.upper().startswith('BEGIN:'):
++                if not in_event and line.upper()[6:].strip() == 'VEVENT':
++                    in_event = True
++                    depth = 1
++                elif in_event:
++                    depth += 1
++                continue
++
++            if line.upper().startswith('END:'):
++                if in_event:
++                    depth -= 1
++                    if depth == 0:
++                        # Only the first VEVENT is used.
++                        break
++                continue
++
++            if not in_event or depth != 1:
++                continue
++
++            name = line.split(':', 1)[0].split(';', 1)[0].strip().upper()
++            if name in self._recurrence_properties:
++                event_lines.append(line)
++
++        if not event_lines:
++            raise ValueError("no recurrence properties found in VEVENT")
++
++        return '\n'.join(event_lines), inline_tzids
++
+     def _parse_date_value(self, date_value, parms, rule_tzids,
+-                          ignoretz, tzids, tzinfos):
++                          ignoretz, tzids, tzinfos, inline_tzids=None):
+         global parser
+         if not parser:
+             from dateutil import parser
+@@ -1572,8 +2267,14 @@ class _rrulestr(object):
+ 
+         for parm in parms:
+             if parm.startswith("TZID="):
++                tzname = parm.split('TZID=')[-1]
++                if inline_tzids and tzname in inline_tzids:
++                    # VTIMEZONE definitions found in the rule string itself
++                    # take precedence over the ``tzids`` lookup.
++                    TZID = inline_tzids[tzname]
++                    continue
+                 try:
+-                    tzkey = rule_tzids[parm.split('TZID=')[-1]]
++                    tzkey = rule_tzids[tzname]
+                 except KeyError:
+                     continue
+                 if tzids is None:
+@@ -1607,7 +2308,8 @@ class _rrulestr(object):
+                 if date.tzinfo is None:
+                     date = date.replace(tzinfo=TZID)
+                 else:
+-                    raise ValueError('DTSTART/EXDATE specifies multiple timezone')
++                    raise ValueError('date property specifies multiple '
++                                     'timezones')
+             datevals.append(date)
+ 
+         return datevals
+@@ -1633,18 +2335,13 @@ class _rrulestr(object):
+         s = s.upper()
+         if not s.strip():
+             raise ValueError("empty string")
++
++        inline_tzids = None
++        if self._vcalendar_re.search(s):
++            s, inline_tzids = self._parse_vcalendar(s)
++
+         if unfold:
+-            lines = s.splitlines()
+-            i = 0
+-            while i < len(lines):
+-                line = lines[i].rstrip()
+-                if not line:
+-                    del lines[i]
+-                elif i > 0 and line[0] == " ":
+-                    lines[i-1] += line[1:]
+-                    del lines[i]
+-                else:
+-                    i += 1
++            lines = self._unfold_lines(s)
+         else:
+             lines = s.split()
+         if (not forceset and len(lines) == 1 and (s.find(':') == -1 or
+@@ -1675,10 +2372,11 @@ class _rrulestr(object):
+                         raise ValueError("unsupported RRULE parm: "+parm)
+                     rrulevals.append(value)
+                 elif name == "RDATE":
+-                    for parm in parms:
+-                        if parm != "VALUE=DATE-TIME":
+-                            raise ValueError("unsupported RDATE parm: "+parm)
+-                    rdatevals.append(value)
++                    rdatevals.extend(
++                        self._parse_date_value(value, parms,
++                                               TZID_NAMES, ignoretz,
++                                               tzids, tzinfos, inline_tzids)
++                    )
+                 elif name == "EXRULE":
+                     for parm in parms:
+                         raise ValueError("unsupported EXRULE parm: "+parm)
+@@ -1691,7 +2389,8 @@ class _rrulestr(object):
+                     )
+                 elif name == "DTSTART":
+                     dtvals = self._parse_date_value(value, parms, TZID_NAMES,
+-                                                    ignoretz, tzids, tzinfos)
++                                                    ignoretz, tzids, tzinfos,
++                                                    inline_tzids)
+                     if len(dtvals) != 1:
+                         raise ValueError("Multiple DTSTART values specified:" +
+                                          value)
+@@ -1708,10 +2407,7 @@ class _rrulestr(object):
+                                                      ignoretz=ignoretz,
+                                                      tzinfos=tzinfos))
+                 for value in rdatevals:
+-                    for datestr in value.split(','):
+-                        rset.rdate(parser.parse(datestr,
+-                                                ignoretz=ignoretz,
+-                                                tzinfos=tzinfos))
++                    rset.rdate(value)
+                 for value in exrulevals:
+                     rset.exrule(self._parse_rfc_rrule(value, dtstart=dtstart,
+                                                       ignoretz=ignoretz,
+diff --git a/tests/test_rrule.py b/tests/test_rrule.py
+index 52673ec..4ec4ba3 100644
+--- a/tests/test_rrule.py
++++ b/tests/test_rrule.py
+@@ -1,7 +1,7 @@
+ # -*- coding: utf-8 -*-
+ from __future__ import unicode_literals
+ 
+-from datetime import datetime, date
++from datetime import datetime, date, timedelta
+ import unittest
+ from six import PY2
+ 
+@@ -4628,7 +4628,6 @@ def test_generated_aware_dtstart():
+ 
+ @pytest.mark.rrule
+ @pytest.mark.rrulestr
+-@pytest.mark.xfail(reason="rrulestr loses time zone, gh issue #637")
+ @freeze_time(datetime(2018, 3, 6, 5, 36, tzinfo=tz.UTC))
+ def test_generated_aware_dtstart_rrulestr():
+     rrule_without_dtstart = rrule(freq=HOURLY,
+@@ -4912,3 +4911,352 @@ class WeekdayTest(unittest.TestCase):
+ 
+         for repstr, wday in zip(with_n_reprs, with_n_wdays):
+             self.assertEqual(repr(wday), repstr)
++
++
++@pytest.mark.rrule
++@pytest.mark.rrulestr
++class RRuleTimezoneInteropTest(unittest.TestCase):
++    """Tests for the RFC 5545 timezone interoperability features."""
++
++    def setUp(self):
++        self.NYC = tz.gettz('America/New_York')
++
++    def testStrWithTZIDParameter(self):
++        rule = rrule(DAILY, dtstart=datetime(2020, 1, 1, 9, 0,
++                                             tzinfo=self.NYC), count=3)
++        self.assertEqual(
++            str(rule),
++            "DTSTART;TZID=America/New_York:20200101T090000\n"
++            "RRULE:FREQ=DAILY;COUNT=3"
++        )
++        self.assertEqual(list(rrulestr(str(rule))), list(rule))
++
++    def testStrWithUTC(self):
++        rule = rrule(DAILY, dtstart=datetime(2020, 1, 1, 9, 0,
++                                             tzinfo=tz.UTC), count=3)
++        self.assertEqual(
++            str(rule),
++            "DTSTART:20200101T090000Z\nRRULE:FREQ=DAILY;COUNT=3"
++        )
++        self.assertEqual(list(rrulestr(str(rule))), list(rule))
++
++    def testStrWithNaiveTimezone(self):
++        rule = rrule(DAILY, dtstart=datetime(2020, 1, 1, 9, 0), count=3)
++        self.assertEqual(
++            str(rule),
++            "DTSTART:20200101T090000\nRRULE:FREQ=DAILY;COUNT=3"
++        )
++
++    def testStrWithAwareUntil(self):
++        rule = rrule(DAILY,
++                     dtstart=datetime(2020, 1, 1, 9, 0, tzinfo=self.NYC),
++                     until=datetime(2020, 1, 3, 9, 0, tzinfo=self.NYC))
++        self.assertEqual(
++            str(rule),
++            "DTSTART;TZID=America/New_York:20200101T090000\n"
++            "RRULE:FREQ=DAILY;UNTIL=20200103T140000Z"
++        )
++        self.assertEqual(list(rrulestr(str(rule))), list(rule))
++
++    def testEquality(self):
++        kwargs = dict(dtstart=datetime(2020, 1, 1, 9, 0), count=3,
++                      byweekday=(MO, FR))
++        self.assertEqual(rrule(WEEKLY, **kwargs), rrule(WEEKLY, **kwargs))
++        self.assertNotEqual(rrule(WEEKLY, **kwargs),
++                            rrule(WEEKLY, count=4, byweekday=(MO, FR),
++                                  dtstart=kwargs['dtstart']))
++        self.assertNotEqual(rrule(WEEKLY, **kwargs), 'not an rrule')
++        self.assertEqual(hash(rrule(WEEKLY, **kwargs)),
++                         hash(rrule(WEEKLY, **kwargs)))
++        rules = {rrule(WEEKLY, **kwargs), rrule(WEEKLY, **kwargs)}
++        self.assertEqual(len(rules), 1)
++
++    def testRepr(self):
++        rule = rrule(WEEKLY, dtstart=datetime(2020, 1, 1, 9, 0),
++                     interval=2, count=3, byweekday=(MO, FR))
++        self.assertIn('freq=WEEKLY', repr(rule))
++        self.assertEqual(eval(repr(rule)), rule)
++
++    def testReprWithTimezone(self):
++        rule = rrule(DAILY, dtstart=datetime(2020, 1, 1, 9, 0,
++                                             tzinfo=self.NYC), count=3)
++        self.assertEqual(eval(repr(rule)), rule)
++
++    def testProperties(self):
++        dtstart = datetime(2020, 1, 1, 9, 0)
++        rule = rrule(DAILY, dtstart=dtstart, interval=2, count=3)
++        self.assertEqual(rule.dtstart, dtstart)
++        self.assertEqual(rule.freq, DAILY)
++        self.assertEqual(rule.interval, 2)
++        self.assertIsNone(rule.until)
++        with self.assertRaises(AttributeError):
++            rule.freq = MONTHLY
++
++    def testCount(self):
++        rule = rrule(DAILY, dtstart=datetime(2020, 1, 1), count=7)
++        self.assertEqual(rule.count(), 7)
++        rule = rrule(DAILY, dtstart=datetime(2020, 1, 1),
++                     until=datetime(2020, 1, 5))
++        self.assertEqual(rule.count(), 5)
++
++    def testToIcal(self):
++        rule = rrule(DAILY, dtstart=datetime(2020, 1, 1, 9, 0,
++                                             tzinfo=self.NYC), count=3)
++        ical = rule.to_ical()
++        self.assertIn('BEGIN:VCALENDAR', ical)
++        self.assertIn('END:VCALENDAR', ical)
++        self.assertIn('BEGIN:VEVENT', ical)
++        self.assertIn('END:VEVENT', ical)
++        self.assertIn('BEGIN:VTIMEZONE', ical)
++        self.assertIn('TZID:America/New_York', ical)
++        self.assertIn('BEGIN:STANDARD', ical)
++        self.assertIn('TZOFFSETFROM:-0500', ical)
++        self.assertIn('TZOFFSETTO:-0500', ical)
++        self.assertEqual(list(rrulestr(ical)), list(rule))
++
++    def testToIcalNaive(self):
++        rule = rrule(DAILY, dtstart=datetime(2020, 1, 1, 9, 0), count=3)
++        ical = rule.to_ical()
++        self.assertNotIn('VTIMEZONE', ical)
++        self.assertIn('DTSTART:20200101T090000', ical)
++
++    def testToIcalUTC(self):
++        rule = rrule(DAILY, dtstart=datetime(2020, 1, 1, 9, 0,
++                                             tzinfo=tz.UTC), count=3)
++        ical = rule.to_ical()
++        self.assertNotIn('VTIMEZONE', ical)
++        self.assertIn('DTSTART:20200101T090000Z', ical)
++
++
++@pytest.mark.rruleset
++class RRuleSetTimezoneInteropTest(unittest.TestCase):
++    """Tests for the RFC 5545 interoperability features of rruleset."""
++
++    def _make_set(self, nyc):
++        rset = rruleset()
++        rset.rrule(rrule(DAILY, dtstart=datetime(2020, 1, 1, 9, 0, tzinfo=nyc),
++                         count=3))
++        rset.rdate(datetime(2020, 1, 10, 9, 0, tzinfo=nyc))
++        rset.exdate(datetime(2020, 1, 3, 9, 0, tzinfo=nyc))
++        return rset
++
++    def testStr(self):
++        nyc = tz.gettz('America/New_York')
++        self.assertEqual(str(self._make_set(nyc)), '\n'.join([
++            'DTSTART;TZID=America/New_York:20200101T090000',
++            'RRULE:FREQ=DAILY;COUNT=3',
++            'RDATE;TZID=America/New_York:20200110T090000',
++            'EXDATE;TZID=America/New_York:20200103T090000',
++        ]))
++
++    def testStrUTC(self):
++        rset = self._make_set(tz.UTC)
++        self.assertEqual(str(rset), '\n'.join([
++            'DTSTART:20200101T090000Z',
++            'RRULE:FREQ=DAILY;COUNT=3',
++            'RDATE:20200110T090000Z',
++            'EXDATE:20200103T090000Z',
++        ]))
++
++    def testStrOrder(self):
++        rset = rruleset()
++        rset.exdate(datetime(2020, 1, 3, 9, 0))
++        rset.exrule(rrule(DAILY, dtstart=datetime(2020, 1, 1, 9, 0), count=1))
++        rset.rrule(rrule(DAILY, dtstart=datetime(2020, 1, 1, 9, 0), count=3))
++        rset.rdate(datetime(2020, 1, 10, 9, 0))
++        self.assertEqual(str(rset), '\n'.join([
++            'DTSTART:20200101T090000',
++            'RRULE:FREQ=DAILY;COUNT=3',
++            'RDATE:20200110T090000',
++            'EXRULE:FREQ=DAILY;COUNT=1',
++            'EXDATE:20200103T090000',
++        ]))
++
++    def testAccessors(self):
++        rset = self._make_set(tz.gettz('America/New_York'))
++        self.assertEqual(len(rset.rrules), 1)
++        self.assertEqual(len(rset.rdates), 1)
++        self.assertEqual(len(rset.exrules), 0)
++        self.assertEqual(len(rset.exdates), 1)
++        self.assertIsInstance(rset.rrules, tuple)
++        with self.assertRaises(AttributeError):
++            rset.rdates = ()
++
++    def testEquality(self):
++        nyc = tz.gettz('America/New_York')
++        rset = self._make_set(nyc)
++        other = rruleset()
++        other.rdate(datetime(2020, 1, 10, 9, 0, tzinfo=nyc))
++        other.exdate(datetime(2020, 1, 3, 9, 0, tzinfo=nyc))
++        other.rrule(rrule(DAILY, dtstart=datetime(2020, 1, 1, 9, 0,
++                                                 tzinfo=nyc), count=3))
++        self.assertEqual(rset, other)
++        self.assertNotEqual(rset, 42)
++
++    def testRepr(self):
++        rset = self._make_set(tz.gettz('America/New_York'))
++        self.assertTrue(repr(rset).startswith('rruleset()\n.rrule('))
++        self.assertIn('.rdate(', repr(rset))
++        self.assertIn('.exdate(', repr(rset))
++
++    def testCopy(self):
++        rset = self._make_set(tz.gettz('America/New_York'))
++        other = rset.copy()
++        self.assertEqual(rset, other)
++        self.assertIsNot(rset, other)
++        self.assertEqual(rset.rrules, other.rrules)
++
++    def testUnion(self):
++        rset = self._make_set(tz.gettz('America/New_York'))
++        other = rruleset()
++        other.rrule(rrule(DAILY, dtstart=datetime(2020, 2, 1, 9, 0), count=2))
++        other.rdate(datetime(2020, 3, 1, 9, 0))
++        combined = rset.union(other)
++        self.assertEqual(len(combined.rrules), 2)
++        self.assertEqual(len(combined.rdates), 2)
++        with self.assertRaises(TypeError):
++            rset.union(42)
++
++    def testSubtract(self):
++        rset = rruleset()
++        rset.rrule(rrule(DAILY, dtstart=datetime(2020, 1, 1, 9, 0), count=5))
++        other = rruleset()
++        other.rrule(rrule(DAILY, dtstart=datetime(2020, 1, 1, 9, 0), count=2))
++        other.rdate(datetime(2020, 1, 1, 12, 0))
++        self.assertEqual(list(rset.subtract(other)),
++                         [datetime(2020, 1, 3, 9, 0),
++                          datetime(2020, 1, 4, 9, 0),
++                          datetime(2020, 1, 5, 9, 0)])
++        with self.assertRaises(TypeError):
++            rset.subtract([1, 2, 3])
++
++    def testToIcal(self):
++        rset = self._make_set(tz.gettz('America/New_York'))
++        ical = rset.to_ical()
++        self.assertIn('BEGIN:VCALENDAR', ical)
++        self.assertEqual(ical.count('BEGIN:VTIMEZONE'), 1)
++        self.assertIn('RRULE:FREQ=DAILY;COUNT=3', ical)
++        self.assertEqual(list(rrulestr(ical, forceset=True)), list(rset))
++
++    def testFromStr(self):
++        rset = rruleset.from_str('DTSTART:20200101T090000\n'
++                                 'RRULE:FREQ=DAILY;COUNT=2\n'
++                                 'RDATE:20200110T090000')
++        self.assertIsInstance(rset, rruleset)
++        self.assertEqual(list(rset), [datetime(2020, 1, 1, 9, 0),
++                                      datetime(2020, 1, 2, 9, 0),
++                                      datetime(2020, 1, 10, 9, 0)])
++
++
++@pytest.mark.rrulestr
++class RRuleStrCalendarTest(unittest.TestCase):
++    """Tests for the VCALENDAR support of rrulestr."""
++
++    CALENDAR = '\r\n'.join([
++        'BEGIN:VCALENDAR',
++        'VERSION:2.0',
++        'PRODID:-//dateutil//test//EN',
++        'BEGIN:VTIMEZONE',
++        'TZID:Custom/Zone',
++        'BEGIN:STANDARD',
++        'DTSTART:19700101T000000',
++        'TZOFFSETFROM:+0530',
++        'TZOFFSETTO:+0530',
++        'TZNAME:CUSTOM',
++        'END:STANDARD',
++        'END:VTIMEZONE',
++        'BEGIN:VEVENT',
++        'UID:1234',
++        'SUMMARY:An event',
++        'DTSTART;TZID=Custom/Zone:19970902T090000',
++        'RRULE:FREQ=YEARLY;COUNT=2',
++        'END:VEVENT',
++        'BEGIN:VEVENT',
++        'UID:5678',
++        'DTSTART:20200101T000000',
++        'RRULE:FREQ=DAILY;COUNT=10',
++        'END:VEVENT',
++        'END:VCALENDAR',
++    ])
++
++    def testVCalendar(self):
++        expected = [datetime(1997, 9, 2, 9, 0, tzinfo=tz.tzoffset('CUSTOM',
++                                                                  19800)),
++                    datetime(1998, 9, 2, 9, 0, tzinfo=tz.tzoffset('CUSTOM',
++                                                                  19800))]
++        self.assertEqual(list(rrulestr(self.CALENDAR)), expected)
++
++    def testVCalendarInlineTimezonePriority(self):
++        nyc = tz.gettz('America/New_York')
++        rule = rrulestr(self.CALENDAR, tzids=lambda tzid: nyc)
++        self.assertEqual(rule.dtstart.utcoffset(), timedelta(hours=5,
++                                                            minutes=30))
++
++    def testVCalendarUnfolding(self):
++        calendar = '\r\n'.join([
++            'BEGIN:VCALENDAR',
++            'BEGIN:VEVENT',
++            'DTSTART:19970902T09',
++            ' 0000',
++            'RRULE:FREQ=YEARLY;CO',
++            ' UNT=2',
++            'END:VEVENT',
++            'END:VCALENDAR',
++        ])
++        self.assertEqual(list(rrulestr(calendar)),
++                         [datetime(1997, 9, 2, 9, 0), datetime(1998, 9, 2, 9,
++                                                               0)])
++
++    def testVCalendarRDate(self):
++        calendar = '\r\n'.join([
++            'BEGIN:VCALENDAR',
++            'BEGIN:VEVENT',
++            'DTSTART:19970902T090000',
++            'RRULE:FREQ=YEARLY;COUNT=1',
++            'RDATE;VALUE=DATE-TIME:19980101T090000',
++            'END:VEVENT',
++            'END:VCALENDAR',
++        ])
++        self.assertEqual(list(rrulestr(calendar, forceset=True)),
++                         [datetime(1997, 9, 2, 9, 0),
++                          datetime(1998, 1, 1, 9, 0)])
++
++
++@pytest.mark.rrulestr
++class RDateParmTest(unittest.TestCase):
++    """Tests for the RDATE parameters of rrulestr."""
++
++    def testRDateWithTZID(self):
++        nyc = tz.gettz('America/New_York')
++        rset = rrulestr('DTSTART;TZID=America/New_York:19970902T090000\n'
++                        'RDATE;TZID=America/New_York:19970903T090000\n'
++                        'RRULE:FREQ=YEARLY;COUNT=1', forceset=True)
++        self.assertEqual(list(rset), [datetime(1997, 9, 2, 9, 0, tzinfo=nyc),
++                                      datetime(1997, 9, 3, 9, 0, tzinfo=nyc)])
++
++    def testRDateWithValueDate(self):
++        rset = rrulestr('DTSTART:19970902T090000\n'
++                        'RDATE;VALUE=DATE:19970903\n'
++                        'RRULE:FREQ=YEARLY;COUNT=1', forceset=True)
++        self.assertEqual(list(rset), [datetime(1997, 9, 2, 9, 0),
++                                      datetime(1997, 9, 3)])
++
++    def testRDateWithValueDateTime(self):
++        rset = rrulestr('DTSTART:19970902T090000\n'
++                        'RDATE;VALUE=DATE-TIME:19970903T090000\n'
++                        'RRULE:FREQ=YEARLY;COUNT=1', forceset=True)
++        self.assertEqual(list(rset), [datetime(1997, 9, 2, 9, 0),
++                                      datetime(1997, 9, 3, 9, 0)])
++
++    def testRDateWithUnsupportedParm(self):
++        with self.assertRaises(ValueError):
++            rrulestr('DTSTART:19970902T090000\n'
++                     'RDATE;VALUE=PERIOD:19970903T090000/PT1H\n'
++                     'RRULE:FREQ=YEARLY;COUNT=1', forceset=True)
++
++    def testConflictingTimezones(self):
++        with self.assertRaises(ValueError) as exc:
++            rrulestr('DTSTART;TZID=America/New_York:19970902T090000Z\n'
++                     'RRULE:FREQ=YEARLY;COUNT=3\n')
++        self.assertEqual(str(exc.exception),
++                         'date property specifies multiple timezones')

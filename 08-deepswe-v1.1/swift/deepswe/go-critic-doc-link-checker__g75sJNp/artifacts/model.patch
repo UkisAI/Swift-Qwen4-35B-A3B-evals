@@ -1,0 +1,659 @@
+diff --git a/checkers/brokenDocLink_checker.go b/checkers/brokenDocLink_checker.go
+new file mode 100644
+index 0000000..156a07f
+--- /dev/null
++++ b/checkers/brokenDocLink_checker.go
+@@ -0,0 +1,341 @@
++package checkers
++
++import (
++	"go/ast"
++	"go/doc/comment"
++	"go/types"
++	"strconv"
++	"strings"
++
++	"github.com/go-critic/go-critic/checkers/internal/astwalk"
++	"github.com/go-critic/go-critic/linter"
++)
++
++func init() {
++	var info linter.CheckerInfo
++	info.Name = "brokenDocLink"
++	info.Tags = []string{linter.DiagnosticTag, linter.ExperimentalTag}
++	info.Summary = "Detects broken doc-comment symbol links"
++	info.Before = `
++// Encode returns the base64 encoding of data.
++//
++// See [StdEncdoing] for the padded variant.
++func Encode(data []byte) string`
++	info.After = `
++// Encode returns the base64 encoding of data.
++//
++// See [StdEncoding] for the padded variant.
++func Encode(data []byte) string`
++	info.Note = `A symbol link that can't be resolved by go doc renders as a plain text.`
++
++	collection.AddChecker(&info, func(ctx *linter.CheckerContext) (linter.FileWalker, error) {
++		c := &brokenDocLinkChecker{ctx: ctx}
++		return astwalk.WalkerForDocLink(c), nil
++	})
++}
++
++type brokenDocLinkChecker struct {
++	astwalk.WalkHandler
++	ctx *linter.CheckerContext
++
++	// imports maps a package local name (either its renaming
++	// or the package name itself) to the imported package object.
++	// It's rebuilt for every file that is being checked.
++	imports map[string]*types.Package
++
++	// dotImports lists packages that are imported with the dot notation.
++	// Their symbols can be referenced without a package qualifier.
++	dotImports []*types.Package
++
++	// visitedRefs is used to report every broken link of a doc-comment only once.
++	visitedRefs map[string]bool
++}
++
++func (c *brokenDocLinkChecker) EnterFile(f *ast.File) bool {
++	c.imports = make(map[string]*types.Package, len(f.Imports))
++	c.dotImports = c.dotImports[:0]
++
++	for _, spec := range f.Imports {
++		imported := c.importedByPath(importPathOf(spec))
++
++		localName := ""
++		isDot := false
++		if spec.Name != nil {
++			switch spec.Name.Name {
++			case "_":
++				// Imported for the side effects only.
++				continue
++			case ".":
++				isDot = true
++			default:
++				localName = spec.Name.Name
++			}
++		}
++		if localName == "" && imported != nil {
++			localName = imported.Name()
++		}
++
++		switch {
++		case isDot:
++			if imported != nil {
++				c.dotImports = append(c.dotImports, imported)
++			}
++		case localName != "":
++			c.imports[localName] = imported
++		}
++	}
++
++	return true
++}
++
++func (c *brokenDocLinkChecker) importedByPath(path string) *types.Package {
++	for _, pkg := range c.ctx.Pkg.Imports() {
++		if pkg.Path() == path {
++			return pkg
++		}
++	}
++	return nil
++}
++
++func (c *brokenDocLinkChecker) VisitDocLink(decl ast.Node, doc *ast.CommentGroup) {
++	text := doc.Text()
++	if !strings.Contains(text, "[") {
++		// Fast path: no bracketed references at all.
++		return
++	}
++
++	p := comment.Parser{
++		// Both lookups are permissive, so every identifier-like
++		// bracketed reference is parsed as a doc link, even if it
++		// can't be resolved. Resolving is the job of this checker.
++		LookupSym: func(recv, name string) bool { return true },
++		LookupPackage: func(name string) (importPath string, ok bool) {
++			if !isDocLinkIdent(name) {
++				return "", false
++			}
++			return name, true
++		},
++	}
++
++	c.visitedRefs = make(map[string]bool)
++	for _, link := range collectDocLinks(p.Parse(text)) {
++		c.checkLink(decl, link)
++	}
++	c.visitedRefs = nil
++}
++
++func (c *brokenDocLinkChecker) checkLink(decl ast.Node, link *comment.DocLink) {
++	ref := docLinkRef(link)
++	if ref == "" || !isDocLinkRef(ref) {
++		return
++	}
++	if c.visitedRefs[ref] {
++		return
++	}
++
++	// Package-only links, like [fmt] or [error], are not symbol
++	// references, hence there is nothing to validate about them.
++	if link.Name == "" {
++		return
++	}
++
++	if link.ImportPath == "" {
++		c.checkLocalLink(decl, ref, link.Recv, link.Name)
++		return
++	}
++	if strings.ContainsAny(link.ImportPath, "/") {
++		// A full import path is used; can't resolve it reliably.
++		return
++	}
++	c.checkPkgLink(decl, ref, link.ImportPath, link.Recv, link.Name)
++}
++
++func (c *brokenDocLinkChecker) checkLocalLink(decl ast.Node, ref, recv, name string) {
++	if recv == "" {
++		if c.lookupLocal(name) == nil {
++			c.warnf(decl, ref, `unknown symbol %q in current package`, name)
++		}
++		return
++	}
++
++	obj := c.lookupLocal(recv)
++	if obj == nil {
++		c.warnf(decl, ref, `type %q not found in current package`, recv)
++		return
++	}
++	typ, ok := obj.(*types.TypeName)
++	if !ok {
++		c.warnf(decl, ref, `%q is not a type`, recv)
++		return
++	}
++	if !c.hasMember(typ.Type(), name) {
++		c.warnf(decl, ref, `type %q has no method or field %q`, recv, name)
++	}
++}
++
++func (c *brokenDocLinkChecker) checkPkgLink(decl ast.Node, ref, pkgName, recv, name string) {
++	pkg, ok := c.imports[pkgName]
++	if !ok {
++		if pkgName == c.ctx.Pkg.Name() {
++			// Self-referencing package qualifier.
++			pkg = c.ctx.Pkg
++		} else {
++			c.warnf(decl, ref, `package %q is not imported`, pkgName)
++			return
++		}
++	}
++	if pkg == nil {
++		// Can't tell anything about an unresolved import.
++		return
++	}
++
++	scope := pkg.Scope()
++	if recv == "" {
++		if scope.Lookup(name) == nil {
++			c.warnf(decl, ref, `%q not found in package %q`, name, pkgName)
++		}
++		return
++	}
++
++	obj := scope.Lookup(recv)
++	if obj == nil {
++		c.warnf(decl, ref, `type %q not found in package %q`, recv, pkgName)
++		return
++	}
++	typ, ok := obj.(*types.TypeName)
++	if !ok {
++		c.warnf(decl, ref, `%q is not a type`, recv)
++		return
++	}
++	if !c.hasMember(typ.Type(), name) {
++		c.warnf(decl, ref, `type %q has no method or field %q`, recv, name)
++	}
++}
++
++// lookupLocal returns an object that is referenced by the name.
++// Besides the current package scope, the dot-imported packages are checked too.
++func (c *brokenDocLinkChecker) lookupLocal(name string) types.Object {
++	if obj := c.ctx.Pkg.Scope().Lookup(name); obj != nil {
++		return obj
++	}
++	for _, pkg := range c.dotImports {
++		if obj := pkg.Scope().Lookup(name); obj != nil {
++			return obj
++		}
++	}
++	// Builtins, like [error] and [any], are always valid references.
++	if obj := types.Universe.Lookup(name); obj != nil {
++		return obj
++	}
++	return nil
++}
++
++// hasMember reports whether the typ has a method or a field with the given name.
++// Members that are provided by the embedded fields are accounted for.
++func (c *brokenDocLinkChecker) hasMember(typ types.Type, name string) bool {
++	obj, _, _ := types.LookupFieldOrMethod(typ, true, c.ctx.Pkg, name)
++	return obj != nil
++}
++
++func (c *brokenDocLinkChecker) warnf(decl ast.Node, ref, format string, args ...interface{}) {
++	if c.visitedRefs[ref] {
++		return
++	}
++	c.visitedRefs[ref] = true
++	c.ctx.Warn(decl, "[%s]: "+format, append([]interface{}{ref}, args...)...)
++}
++
++// docLinkRef returns the doc link text as it was written inside the doc-comment.
++func docLinkRef(link *comment.DocLink) string {
++	var buf strings.Builder
++	var appendText func(text []comment.Text)
++	appendText = func(text []comment.Text) {
++		for _, t := range text {
++			switch t := t.(type) {
++			case comment.Plain:
++				buf.WriteString(string(t))
++			case comment.Italic:
++				buf.WriteString(string(t))
++			case *comment.Link:
++				appendText(t.Text)
++			}
++		}
++	}
++	appendText(link.Text)
++	return buf.String()
++}
++
++// collectDocLinks returns all doc links that are found inside the parsed doc-comment.
++func collectDocLinks(doc *comment.Doc) []*comment.DocLink {
++	var links []*comment.DocLink
++
++	var collectText func(text []comment.Text)
++	collectText = func(text []comment.Text) {
++		for _, t := range text {
++			switch t := t.(type) {
++			case *comment.Link:
++				collectText(t.Text)
++			case *comment.DocLink:
++				links = append(links, t)
++			}
++		}
++	}
++
++	var collectBlocks func(blocks []comment.Block)
++	collectBlocks = func(blocks []comment.Block) {
++		for _, b := range blocks {
++			switch b := b.(type) {
++			case *comment.Paragraph:
++				collectText(b.Text)
++			case *comment.Heading:
++				collectText(b.Text)
++			case *comment.List:
++				for _, item := range b.Items {
++					collectBlocks(item.Content)
++				}
++			}
++		}
++	}
++
++	collectBlocks(doc.Content)
++	return links
++}
++
++func importPathOf(spec *ast.ImportSpec) string {
++	path, err := strconv.Unquote(spec.Path.Value)
++	if err != nil {
++		return ""
++	}
++	return path
++}
++
++// isDocLinkRef reports whether ref looks like a valid symbol reference.
++// Bracketed text that contains spaces and other non-identifier
++// characters is not a symbol link, hence it's not reported.
++func isDocLinkRef(ref string) bool {
++	parts := strings.Split(ref, ".")
++	if len(parts) == 0 || len(parts) > 3 {
++		return false
++	}
++	for _, part := range parts {
++		if !isDocLinkIdent(part) {
++			return false
++		}
++	}
++	return true
++}
++
++func isDocLinkIdent(s string) bool {
++	if s == "" {
++		return false
++	}
++	for i, r := range s {
++		switch {
++		case r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z':
++		case r >= '0' && r <= '9' && i > 0:
++		default:
++			return false
++		}
++	}
++	return true
++}
+diff --git a/checkers/internal/astwalk/doc_link_walker.go b/checkers/internal/astwalk/doc_link_walker.go
+new file mode 100644
+index 0000000..2af6eb9
+--- /dev/null
++++ b/checkers/internal/astwalk/doc_link_walker.go
+@@ -0,0 +1,50 @@
++package astwalk
++
++import (
++	"go/ast"
++)
++
++type docLinkWalker struct {
++	visitor DocLinkVisitor
++}
++
++func (w *docLinkWalker) WalkFile(f *ast.File) {
++	if !w.visitor.EnterFile(f) {
++		return
++	}
++
++	for _, decl := range f.Decls {
++		switch decl := decl.(type) {
++		case *ast.FuncDecl:
++			if decl.Doc != nil {
++				w.visitor.VisitDocLink(decl, decl.Doc)
++			}
++		case *ast.GenDecl:
++			if decl.Doc != nil {
++				w.visitor.VisitDocLink(decl, decl.Doc)
++			}
++			for _, spec := range decl.Specs {
++				switch spec := spec.(type) {
++				case *ast.ImportSpec:
++					if spec.Doc != nil {
++						w.visitor.VisitDocLink(spec, spec.Doc)
++					}
++				case *ast.ValueSpec:
++					if spec.Doc != nil {
++						w.visitor.VisitDocLink(spec, spec.Doc)
++					}
++				case *ast.TypeSpec:
++					if spec.Doc != nil {
++						w.visitor.VisitDocLink(spec, spec.Doc)
++					}
++					ast.Inspect(spec.Type, func(n ast.Node) bool {
++						if n, ok := n.(*ast.Field); ok && n.Doc != nil {
++							w.visitor.VisitDocLink(n, n.Doc)
++						}
++						return true
++					})
++				}
++			}
++		}
++	}
++}
+diff --git a/checkers/internal/astwalk/visitor.go b/checkers/internal/astwalk/visitor.go
+index 3486a8e..da0a3e3 100644
+--- a/checkers/internal/astwalk/visitor.go
++++ b/checkers/internal/astwalk/visitor.go
+@@ -11,6 +11,20 @@ type DocCommentVisitor interface {
+ 	VisitDocComment(*ast.CommentGroup)
+ }
+ 
++// DocLinkVisitor visits every doc-comment along with the node
++// that this doc-comment documents.
++//
++// Unlike DocCommentVisitor, it reports the documented declaration node
++// as well, so the visitor is able to point at the declaration itself
++// instead of the comment text.
++//
++// Does not visit doc-comments for function-local definitions (types, etc).
++// Also does not visit package doc-comment (file-level doc-comments).
++type DocLinkVisitor interface {
++	walkerEvents
++	VisitDocLink(decl ast.Node, doc *ast.CommentGroup)
++}
++
+ // FuncDeclVisitor visits every top-level function declaration.
+ type FuncDeclVisitor interface {
+ 	walkerEvents
+diff --git a/checkers/internal/astwalk/walker.go b/checkers/internal/astwalk/walker.go
+index f838a64..60ea865 100644
+--- a/checkers/internal/astwalk/walker.go
++++ b/checkers/internal/astwalk/walker.go
+@@ -51,6 +51,11 @@ func WalkerForDocComment(v DocCommentVisitor) linter.FileWalker {
+ 	return &docCommentWalker{visitor: v}
+ }
+ 
++// WalkerForDocLink returns file walker implementation for DocLinkVisitor.
++func WalkerForDocLink(v DocLinkVisitor) linter.FileWalker {
++	return &docLinkWalker{visitor: v}
++}
++
+ // WalkerForLocalDef returns file walker implementation for LocalDefVisitor.
+ func WalkerForLocalDef(v LocalDefVisitor, info *types.Info) linter.FileWalker {
+ 	return &localDefWalker{visitor: v, info: info}
+diff --git a/checkers/testdata/brokenDocLink/negative_tests.go b/checkers/testdata/brokenDocLink/negative_tests.go
+new file mode 100644
+index 0000000..c73d255
+--- /dev/null
++++ b/checkers/testdata/brokenDocLink/negative_tests.go
+@@ -0,0 +1,68 @@
++package checker_test
++
++import (
++	"fmt"
++	"strings"
++
++	renamed2 "math"
++
++	. "sync"
++)
++
++var (
++	_ = fmt.Sprint
++	_ = renamed2.Pi
++	_ = strings.Clone
++)
++
++// Embedded provides methods and fields for Good.
++type Embedded struct {
++	EmbeddedField int
++}
++
++// EmbeddedMethod is a method that is provided by the embedded field.
++func (Embedded) EmbeddedMethod() {}
++
++// Good is a type that is referenced by the doc-links below.
++type Good struct {
++	Embedded
++
++	// GoodField is a field that is referenced as [Good.GoodField].
++	GoodField int
++}
++
++// GoodMethod is a method that is referenced as [Good.GoodMethod].
++func (Good) GoodMethod() {}
++
++// GoodFunc is a function that is referenced as [GoodFunc].
++func GoodFunc() {}
++
++// GoodConst is a constant that is referenced as [GoodConst].
++const GoodConst = 10
++
++var _ = Mutex{}
++
++// RefsAllTheWays links every kind of a valid symbol reference.
++//
++// Local references: [Good], [Good.GoodField], [Good.GoodMethod],
++// [GoodFunc], [GoodConst], [Good.EmbeddedMethod], [Good.EmbeddedField]
++// (members that come from the embedded field).
++//
++// Qualified references: [fmt.Println], [strings.Builder], [renamed2.Pi].
++//
++// Dot imported symbols count as local: [Mutex.Lock], [RWMutex].
++//
++// Builtins are never reported: [error], [any], [string].
++//
++// Not a symbol links at all: [not a link], [see-here], [123], [foo bar.Baz].
++//
++// See the [Go home page] for details.
++//
++// [Go home page]: https://go.dev
++func RefsAllTheWays() {}
++
++// StructWithFieldDocs is documented here.
++type StructWithFieldDocs struct {
++	// FieldDocs mentions [Good.GoodMethod] and [GoodFunc].
++	FieldDocs int
++}
+diff --git a/checkers/testdata/brokenDocLink/positive_tests.go b/checkers/testdata/brokenDocLink/positive_tests.go
+new file mode 100644
+index 0000000..3beb4de
+--- /dev/null
++++ b/checkers/testdata/brokenDocLink/positive_tests.go
+@@ -0,0 +1,77 @@
++package checker_test
++
++import (
++	"fmt"
++
++	renamed "math"
++)
++
++var (
++	_ = fmt.Sprint
++	_ = renamed.Pi
++)
++
++// Local is used by the tests below.
++type Local struct {
++	// Field is a documented field.
++	Field int
++}
++
++// Method is a documented method.
++func (Local) Method() {}
++
++// LocalFunc is a documented function.
++func LocalFunc() {}
++
++// BrokenFunc1 mentions [NoSuchSymbol] that can't be resolved.
++/*! [NoSuchSymbol]: unknown symbol "NoSuchSymbol" in current package */
++func BrokenFunc1() {}
++
++// BrokenFunc2 mentions [Local.NoSuchMethod] that does not exist.
++/*! [Local.NoSuchMethod]: type "Local" has no method or field "NoSuchMethod" */
++func BrokenFunc2() {}
++
++// BrokenFunc3 uses [LocalFunc.NoSuchField] as if LocalFunc was a type.
++/*! [LocalFunc.NoSuchField]: "LocalFunc" is not a type */
++func BrokenFunc3() {}
++
++// BrokenFunc4 mentions [NoSuchType.Method] of an unknown type.
++/*! [NoSuchType.Method]: type "NoSuchType" not found in current package */
++func BrokenFunc4() {}
++
++// BrokenFunc5 mentions [fmt.NoSuchFunc] that does not exist.
++/*! [fmt.NoSuchFunc]: "NoSuchFunc" not found in package "fmt" */
++func BrokenFunc5() {}
++
++// BrokenFunc6 mentions [renamed.NoSuchConst]; note the import renaming.
++/*! [renamed.NoSuchConst]: "NoSuchConst" not found in package "renamed" */
++func BrokenFunc6() {}
++
++// BrokenFunc7 mentions [fmt.NoSuchType.Method] of an unknown type.
++/*! [fmt.NoSuchType.Method]: type "NoSuchType" not found in package "fmt" */
++func BrokenFunc7() {}
++
++// BrokenFunc8 mentions [fmt.NoSuchType] that does not exist.
++/*! [fmt.NoSuchType]: "NoSuchType" not found in package "fmt" */
++func BrokenFunc8() {}
++
++// BrokenFunc9 mentions [nosuchpkg.Symbol] from a package that is not imported.
++/*! [nosuchpkg.Symbol]: package "nosuchpkg" is not imported */
++func BrokenFunc9() {}
++
++// BrokenConst documents a constant that mentions [NoSuchConst].
++/*! [NoSuchConst]: unknown symbol "NoSuchConst" in current package */
++const BrokenConst = 1
++
++var (
++	// BrokenVar mentions [NoSuchVarSymbol] that can't be resolved.
++	/*! [NoSuchVarSymbol]: unknown symbol "NoSuchVarSymbol" in current package */
++	BrokenVar = 2
++)
++
++// BrokenType is documented below.
++type BrokenType struct {
++	// BrokenField mentions [NoSuchFieldSymbol] that can't be resolved.
++	/*! [NoSuchFieldSymbol]: unknown symbol "NoSuchFieldSymbol" in current package */
++	BrokenField int
++}
+diff --git a/docs/overview.md b/docs/overview.md
+index 803320f..30f049e 100644
+--- a/docs/overview.md
++++ b/docs/overview.md
+@@ -6,7 +6,7 @@ This page describes checks supported by [go-critic](https://github.com/go-critic
+ 
+ ## Checkers
+ 
+-Total number of checks is 108 :rocket:
++Total number of checks is 109 :rocket:
+ 
+ * :heavy_check_mark: checker is enabled by default.
+ * :white_check_mark: checker is disabled by default.
+@@ -28,6 +28,7 @@ They also detect code that may be correct, but looks suspicious.
+ |:white_check_mark:[badRegexp](#badregexp)|Detects suspicious regexp patterns|
+ |:white_check_mark:[badSorting](#badsorting)|Detects bad usage of sort package|
+ |:white_check_mark:[badSyncOnceFunc](#badsynconcefunc)|Detects bad usage of sync.OnceFunc|
++|:white_check_mark:[brokenDocLink](#brokendoclink)|Detects broken doc-comment symbol links|
+ |:white_check_mark:[builtinShadowDecl](#builtinshadowdecl)|Detects top-level declarations that shadow the predeclared identifiers|
+ |:heavy_check_mark:[caseOrder](#caseorder)|Detects erroneous case order inside switch statements|
+ |:heavy_check_mark:[codegenComment](#codegencomment)|Detects malformed 'code generated' file comments|
+@@ -405,6 +406,36 @@ b := (x) == (y)
+ ```
+ 
+ 
++## brokenDocLink
++
++[
++  **diagnostic**
++  **experimental** ]
++
++Detects broken doc-comment symbol links.
++
++
++
++
++> A symbol link that can't be resolved by go doc renders as a plain text.
++
++**Before:**
++```go
++// Encode returns the base64 encoding of data.
++//
++// See [StdEncdoing] for the padded variant.
++func Encode(data []byte) string
++```
++
++**After:**
++```go
++// Encode returns the base64 encoding of data.
++//
++// See [StdEncoding] for the padded variant.
++func Encode(data []byte) string
++```
++
++
+ ## builtinShadow
+ 
+ [

@@ -1,0 +1,1614 @@
+diff --git a/README.md b/README.md
+index 1a610ef..8d46780 100644
+--- a/README.md
++++ b/README.md
+@@ -20,6 +20,7 @@ Updo is a command-line tool for monitoring website uptime and performance. It pr
+ - **Multi-region AWS Lambda** - Deploy across 13 global regions for worldwide monitoring coverage
+ - **Prometheus & Grafana integration** - Export metrics for visualization and long-term storage
+ - **Alert notifications** - Desktop notifications and webhook integration (Slack, Discord, custom endpoints)
++- **Policy-based alerting** - Consecutive failure/recovery thresholds, latency degradation, SSL expiry and cooldowns
+ - **Flexible HTTP support** - Custom headers, POST/PUT requests, SSL verification options, response assertions
+ - **Multiple output modes** - Interactive TUI, simple text output, or structured JSON logging
+ 
+@@ -290,6 +291,7 @@ headers = ["Authorization: Bearer token"]
+ 
+ - `refresh_interval`, `timeout`, `follow_redirects`, `accept_redirects`, `receive_alert`, `count`
+ - `webhook_url`, `webhook_headers`: Default webhook settings
++- `alert_policy`: Default alerting policy for all targets
+ - `only`, `skip`: Target filtering arrays
+ - `regions`: AWS regions for remote executors
+ 
+@@ -300,8 +302,43 @@ headers = ["Authorization: Bearer token"]
+ - `assert_text`, `should_fail`: Response validation
+ - `skip_ssl`, `follow_redirects`, `accept_redirects`: Connection options
+ - `webhook_url`, `webhook_headers`: Per-target notifications
++- `alert_policy`: Per-target alerting policy
+ - `regions`: Target-specific AWS regions
+ 
++### Alert Policies
++
++Alerts are evaluated per check against an `alert_policy`. Each target inherits `global.alert_policy`
++and can override any option:
++
++```toml
++[global.alert_policy]
++consecutive_failures = 2       # failed checks before target_down (default 1)
++consecutive_recoveries = 2     # successful checks before target_recovered (default 1)
++cooldown_seconds = 300         # suppress repeated non-recovery notifications
++latency_threshold_ms = 1500    # slow responses, 0 disables latency alerting
++latency_breach_count = 3       # consecutive slow checks before target_degraded (default 1)
++ssl_expiry_threshold_days = 21 # certificate lifetime, 0 disables SSL alerting
++
++[[targets]]
++url = "https://api.example.com"
++name = "API"
++
++[targets.alert_policy]
++latency_threshold_ms = 500
++```
++
++**States** are `healthy`, `degraded` and `down`, and are printed for every check in simple mode:
++
++```
++Response: seq=3 time=12ms status=200 uptime=100.0% alert=healthy
++Response: seq=7 time=18ms status=200 uptime=98.0% alert=degraded event=target_degraded
++Response: seq=9 time=0ms status=500 (DOWN) uptime=95.0% alert=down event=target_down
++```
++
++**Events** are `target_down`, `target_recovered`, `target_degraded`, `target_healthy` and `ssl_expiring`.
++Events are only printed (and notified) when they change, `cooldown_seconds` only limits delivery,
++recovery and healthy events are never suppressed.
++
+ ## Multi-Region Monitoring
+ 
+ Deploy remote executors as AWS Lambda functions across 13 global regions for distributed monitoring from multiple geographic locations.
+@@ -384,7 +421,15 @@ For custom webhooks, Updo sends a generic JSON payload:
+   "timestamp": "2024-01-01T12:00:00Z",
+   "response_time_ms": 1500,
+   "status_code": 500,
+-  "error": "Internal Server Error"
++  "error": "Internal Server Error",
++  "state": "down",
++  "previous_state": "healthy",
++  "reason": "2 consecutive failed checks (threshold 2)",
++  "consecutive_failures": 2,
++  "consecutive_recoveries": 0,
++  "latency_breaches": 0,
++  "ssl_expiry_days": -1,
++  "region": ""
+ }
+ ```
+ 
+diff --git a/alerts/alerts.go b/alerts/alerts.go
+new file mode 100644
+index 0000000..281a9ec
+--- /dev/null
++++ b/alerts/alerts.go
+@@ -0,0 +1,120 @@
++// Package alerts implements policy based alerting for monitored targets.
++//
++// A Tracker consumes the result of a single check together with the policy
++// configured for the target and produces a Decision. The Decision describes the
++// current state of the target, the alert event (if any) emitted by the check and
++// whether the notification should be delivered or suppressed by the cooldown.
++package alerts
++
++import "time"
++
++// Event identifies the alert produced by a single evaluation.
++type Event string
++
++const (
++	// EventNone means the check did not emit an alert event.
++	EventNone Event = ""
++	// EventTargetDown is emitted once a target fails the configured number of consecutive checks.
++	EventTargetDown Event = "target_down"
++	// EventTargetRecovered is emitted once a target succeeds the configured number of consecutive checks.
++	EventTargetRecovered Event = "target_recovered"
++	// EventTargetDegraded is emitted when an up target keeps exceeding the latency threshold.
++	EventTargetDegraded Event = "target_degraded"
++	// EventTargetHealthy is emitted when a degraded target returns below the latency threshold.
++	EventTargetHealthy Event = "target_healthy"
++	// EventSSLExpiring is emitted when a certificate lifetime drops to the configured threshold.
++	EventSSLExpiring Event = "ssl_expiring"
++)
++
++// String returns the serialized form of the event.
++func (e Event) String() string {
++	return string(e)
++}
++
++// State is the alert state of a target.
++type State string
++
++const (
++	// StateHealthy means the target is up and within the latency threshold.
++	StateHealthy State = "healthy"
++	// StateDegraded means the target is up but too slow.
++	StateDegraded State = "degraded"
++	// StateDown means the target is unreachable.
++	StateDown State = "down"
++)
++
++// String returns the serialized form of the state.
++func (s State) String() string {
++	return string(s)
++}
++
++// Policy describes when and how alerts are raised for a target.
++type Policy struct {
++	ConsecutiveFailures    int
++	ConsecutiveRecoveries  int
++	Cooldown               time.Duration
++	LatencyThreshold       time.Duration
++	LatencyBreachCount     int
++	SSLExpiryThresholdDays int
++}
++
++// Check is the outcome of a single check for a target.
++type Check struct {
++	IsUp             bool
++	ResponseTime     time.Duration
++	SSLDaysRemaining int
++}
++
++// Decision is the result of evaluating a Check against a Policy.
++type Decision struct {
++	Event                 Event
++	State                 State
++	PreviousState         State
++	Reason                string
++	ConsecutiveFailures   int
++	ConsecutiveRecoveries int
++	LatencyBreaches       int
++	SSLDaysRemaining      int
++	Suppressed            bool
++}
++
++// LatencyEnabled reports whether latency alerting is enabled for the policy.
++func (p Policy) LatencyEnabled() bool {
++	return p.LatencyThreshold > 0
++}
++
++// SSLExpiryEnabled reports whether SSL expiry alerting is enabled for the policy.
++func (p Policy) SSLExpiryEnabled() bool {
++	return p.SSLExpiryThresholdDays > 0
++}
++
++// normalizePolicy applies defaults so evaluation never depends on invalid input.
++func normalizePolicy(policy Policy) Policy {
++	normalized := policy
++
++	if normalized.ConsecutiveFailures < 1 {
++		normalized.ConsecutiveFailures = 1
++	}
++	if normalized.ConsecutiveRecoveries < 1 {
++		normalized.ConsecutiveRecoveries = 1
++	}
++	if normalized.Cooldown < 0 {
++		normalized.Cooldown = 0
++	}
++	if normalized.LatencyThreshold < 0 {
++		normalized.LatencyThreshold = 0
++	}
++	if normalized.LatencyEnabled() && normalized.LatencyBreachCount < 1 {
++		normalized.LatencyBreachCount = 1
++	}
++	if normalized.SSLExpiryThresholdDays < 0 {
++		normalized.SSLExpiryThresholdDays = 0
++	}
++
++	return normalized
++}
++
++// IsRecoveryEvent reports whether the event must never be suppressed by cooldown.
++func IsRecoveryEvent(event Event) bool {
++	return event == EventTargetRecovered || event == EventTargetHealthy
++}
+diff --git a/alerts/tracker.go b/alerts/tracker.go
+new file mode 100644
+index 0000000..96f6283
+--- /dev/null
++++ b/alerts/tracker.go
+@@ -0,0 +1,193 @@
++package alerts
++
++import (
++	"fmt"
++	"sync"
++	"time"
++)
++
++// sslDaysUnknown is reported for targets without certificate information.
++const sslDaysUnknown = -1
++
++// Tracker evaluates checks against a policy and keeps the alert state of a single target.
++type Tracker struct {
++	mu sync.Mutex
++
++	policy Policy
++
++	state          State
++	failures       int
++	recoveries     int
++	breaches       int
++	sslDays        int
++	sslAlerted     bool
++	lastNotifiedAt time.Time
++	notified       bool
++}
++
++// NewTracker creates a tracker for a single target using the given policy.
++func NewTracker(policy Policy) *Tracker {
++	return &Tracker{
++		policy:  normalizePolicy(policy),
++		state:   StateHealthy,
++		sslDays: sslDaysUnknown,
++	}
++}
++
++// State returns the current alert state of the target.
++func (t *Tracker) State() State {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	return t.state
++}
++
++// Policy returns the effective policy used by the tracker.
++func (t *Tracker) Policy() Policy {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	return t.policy
++}
++
++// Evaluate updates the tracker with the outcome of a check and reports the decision.
++func (t *Tracker) Evaluate(check Check, now time.Time) Decision {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++
++	policy := normalizePolicy(t.policy)
++	previous := t.state
++	event := EventNone
++	reason := ""
++
++	t.sslDays = check.SSLDaysRemaining
++
++	if check.IsUp {
++		t.failures = 0
++		t.recoveries++
++	} else {
++		t.recoveries = 0
++		t.failures++
++		t.breaches = 0
++	}
++
++	switch {
++	case !check.IsUp:
++		if previous != StateDown && t.failures >= policy.ConsecutiveFailures {
++			t.state = StateDown
++			event = EventTargetDown
++			reason = fmt.Sprintf("%d consecutive failed checks (threshold %d)", t.failures, policy.ConsecutiveFailures)
++		}
++	case previous == StateDown:
++		if t.recoveries >= policy.ConsecutiveRecoveries {
++			t.state = StateHealthy
++			t.breaches = 0
++			event = EventTargetRecovered
++			reason = fmt.Sprintf("%d consecutive successful checks (threshold %d)", t.recoveries, policy.ConsecutiveRecoveries)
++		}
++	default:
++		event, reason = t.evaluateUp(policy, check)
++	}
++
++	if sslEvent, sslReason := t.evaluateSSL(policy, check); sslEvent != EventNone {
++		if event == EventNone {
++			event = sslEvent
++			reason = sslReason
++		}
++	}
++
++	suppressed := t.applyCooldown(policy, event, now)
++
++	return Decision{
++		Event:                 event,
++		State:                 t.state,
++		PreviousState:         previous,
++		Reason:                reason,
++		ConsecutiveFailures:   t.failures,
++		ConsecutiveRecoveries: t.recoveries,
++		LatencyBreaches:       t.breaches,
++		SSLDaysRemaining:      t.sslDays,
++		Suppressed:            suppressed,
++	}
++}
++
++// evaluateUp handles checks of a target which is not down.
++func (t *Tracker) evaluateUp(policy Policy, check Check) (Event, string) {
++	latencyEnabled := policy.LatencyEnabled()
++
++	if latencyEnabled && check.ResponseTime > policy.LatencyThreshold {
++		t.breaches++
++	} else {
++		t.breaches = 0
++	}
++
++	if latencyEnabled && t.breaches >= policy.LatencyBreachCount {
++		t.state = StateDegraded
++		return EventTargetDegraded, fmt.Sprintf(
++			"response time %dms exceeded %dms for %d consecutive checks (threshold %d)",
++			check.ResponseTime.Milliseconds(),
++			policy.LatencyThreshold.Milliseconds(),
++			t.breaches,
++			policy.LatencyBreachCount,
++		)
++	}
++
++	if t.state == StateDegraded {
++		t.state = StateHealthy
++		return EventTargetHealthy, fmt.Sprintf(
++			"response time %dms back below %dms threshold",
++			check.ResponseTime.Milliseconds(),
++			policy.LatencyThreshold.Milliseconds(),
++		)
++	}
++
++	t.state = StateHealthy
++	return EventNone, ""
++}
++
++// evaluateSSL reports whether the certificate expiry threshold has been crossed.
++func (t *Tracker) evaluateSSL(policy Policy, check Check) (Event, string) {
++	if !policy.SSLExpiryEnabled() {
++		return EventNone, ""
++	}
++
++	days := check.SSLDaysRemaining
++
++	switch {
++	case days < 0:
++		// certificate lifetime is not applicable for this check
++		return EventNone, ""
++	case days <= policy.SSLExpiryThresholdDays:
++		if t.sslAlerted {
++			return EventNone, ""
++		}
++		t.sslAlerted = true
++		return EventSSLExpiring, fmt.Sprintf(
++			"certificate expires in %d days (threshold %d days)",
++			days,
++			policy.SSLExpiryThresholdDays,
++		)
++	default:
++		t.sslAlerted = false
++	}
++
++	return EventNone, ""
++}
++
++// applyCooldown decides whether the event delivery is suppressed and records the cooldown anchor.
++func (t *Tracker) applyCooldown(policy Policy, event Event, now time.Time) bool {
++	if event == EventNone {
++		return false
++	}
++
++	suppressed := false
++
++	if policy.Cooldown > 0 && !IsRecoveryEvent(event) && t.notified && now.Sub(t.lastNotifiedAt) < policy.Cooldown {
++		suppressed = true
++	}
++
++	if !suppressed && !IsRecoveryEvent(event) {
++		t.lastNotifiedAt = now
++		t.notified = true
++	}
++
++	return suppressed
++}
+diff --git a/config/config.go b/config/config.go
+index 9235ff8..c308912 100644
+--- a/config/config.go
++++ b/config/config.go
+@@ -3,6 +3,7 @@ package config
+ import (
+ 	"time"
+ 
++	"github.com/Owloops/updo/alerts"
+ 	"github.com/spf13/viper"
+ )
+ 
+@@ -12,41 +13,53 @@ const (
+ 	_defaultMethod          = "GET"
+ )
+ 
++// AlertPolicy controls when alerts are raised for a target.
++type AlertPolicy struct {
++	ConsecutiveFailures    int `mapstructure:"consecutive_failures"`
++	ConsecutiveRecoveries  int `mapstructure:"consecutive_recoveries"`
++	CooldownSeconds        int `mapstructure:"cooldown_seconds"`
++	LatencyThresholdMs     int `mapstructure:"latency_threshold_ms"`
++	LatencyBreachCount     int `mapstructure:"latency_breach_count"`
++	SSLExpiryThresholdDays int `mapstructure:"ssl_expiry_threshold_days"`
++}
++
+ type Target struct {
+-	URL             string   `mapstructure:"url"`
+-	Name            string   `mapstructure:"name"`
+-	RefreshInterval int      `mapstructure:"refresh_interval"`
+-	Timeout         int      `mapstructure:"timeout"`
+-	ShouldFail      bool     `mapstructure:"should_fail"`
+-	FollowRedirects bool     `mapstructure:"follow_redirects"`
+-	AcceptRedirects bool     `mapstructure:"accept_redirects"`
+-	SkipSSL         bool     `mapstructure:"skip_ssl"`
+-	AssertText      string   `mapstructure:"assert_text"`
+-	ReceiveAlert    bool     `mapstructure:"receive_alert"`
+-	Headers         []string `mapstructure:"headers"`
+-	Method          string   `mapstructure:"method"`
+-	Body            string   `mapstructure:"body"`
+-	WebhookURL      string   `mapstructure:"webhook_url"`
+-	WebhookHeaders  []string `mapstructure:"webhook_headers"`
+-	Regions         []string `mapstructure:"regions"`
++	URL             string      `mapstructure:"url"`
++	Name            string      `mapstructure:"name"`
++	RefreshInterval int         `mapstructure:"refresh_interval"`
++	Timeout         int         `mapstructure:"timeout"`
++	ShouldFail      bool        `mapstructure:"should_fail"`
++	FollowRedirects bool        `mapstructure:"follow_redirects"`
++	AcceptRedirects bool        `mapstructure:"accept_redirects"`
++	SkipSSL         bool        `mapstructure:"skip_ssl"`
++	AssertText      string      `mapstructure:"assert_text"`
++	ReceiveAlert    bool        `mapstructure:"receive_alert"`
++	Headers         []string    `mapstructure:"headers"`
++	Method          string      `mapstructure:"method"`
++	Body            string      `mapstructure:"body"`
++	WebhookURL      string      `mapstructure:"webhook_url"`
++	WebhookHeaders  []string    `mapstructure:"webhook_headers"`
++	Regions         []string    `mapstructure:"regions"`
++	AlertPolicy     AlertPolicy `mapstructure:"alert_policy"`
+ }
+ 
+ type Global struct {
+-	RefreshInterval int      `mapstructure:"refresh_interval"`
+-	Timeout         int      `mapstructure:"timeout"`
+-	ShouldFail      bool     `mapstructure:"should_fail"`
+-	FollowRedirects bool     `mapstructure:"follow_redirects"`
+-	AcceptRedirects bool     `mapstructure:"accept_redirects"`
+-	SkipSSL         bool     `mapstructure:"skip_ssl"`
+-	ReceiveAlert    bool     `mapstructure:"receive_alert"`
+-	Count           int      `mapstructure:"count"`
+-	Simple          bool     `mapstructure:"simple"`
+-	Log             bool     `mapstructure:"log"`
+-	Only            []string `mapstructure:"only"`
+-	Skip            []string `mapstructure:"skip"`
+-	WebhookURL      string   `mapstructure:"webhook_url"`
+-	WebhookHeaders  []string `mapstructure:"webhook_headers"`
+-	Regions         []string `mapstructure:"regions"`
++	RefreshInterval int         `mapstructure:"refresh_interval"`
++	Timeout         int         `mapstructure:"timeout"`
++	ShouldFail      bool        `mapstructure:"should_fail"`
++	FollowRedirects bool        `mapstructure:"follow_redirects"`
++	AcceptRedirects bool        `mapstructure:"accept_redirects"`
++	SkipSSL         bool        `mapstructure:"skip_ssl"`
++	ReceiveAlert    bool        `mapstructure:"receive_alert"`
++	Count           int         `mapstructure:"count"`
++	Simple          bool        `mapstructure:"simple"`
++	Log             bool        `mapstructure:"log"`
++	Only            []string    `mapstructure:"only"`
++	Skip            []string    `mapstructure:"skip"`
++	WebhookURL      string      `mapstructure:"webhook_url"`
++	WebhookHeaders  []string    `mapstructure:"webhook_headers"`
++	Regions         []string    `mapstructure:"regions"`
++	AlertPolicy     AlertPolicy `mapstructure:"alert_policy"`
+ }
+ 
+ type Config struct {
+@@ -103,11 +116,49 @@ func LoadConfig(configFile string) (*Config, error) {
+ 		if len(target.Regions) == 0 && len(config.Global.Regions) > 0 {
+ 			target.Regions = config.Global.Regions
+ 		}
++		target.AlertPolicy = inheritAlertPolicy(target.AlertPolicy, config.Global.AlertPolicy)
+ 	}
+ 
+ 	return &config, nil
+ }
+ 
++func inheritAlertPolicy(target, global AlertPolicy) AlertPolicy {
++	inherited := target
++
++	if inherited.ConsecutiveFailures == 0 {
++		inherited.ConsecutiveFailures = global.ConsecutiveFailures
++	}
++	if inherited.ConsecutiveRecoveries == 0 {
++		inherited.ConsecutiveRecoveries = global.ConsecutiveRecoveries
++	}
++	if inherited.CooldownSeconds == 0 {
++		inherited.CooldownSeconds = global.CooldownSeconds
++	}
++	if inherited.LatencyThresholdMs == 0 {
++		inherited.LatencyThresholdMs = global.LatencyThresholdMs
++	}
++	if inherited.LatencyBreachCount == 0 {
++		inherited.LatencyBreachCount = global.LatencyBreachCount
++	}
++	if inherited.SSLExpiryThresholdDays == 0 {
++		inherited.SSLExpiryThresholdDays = global.SSLExpiryThresholdDays
++	}
++
++	return inherited
++}
++
++// Policy converts the configured alert policy into an alerts policy.
++func (p AlertPolicy) Policy() alerts.Policy {
++	return alerts.Policy{
++		ConsecutiveFailures:    p.ConsecutiveFailures,
++		ConsecutiveRecoveries:  p.ConsecutiveRecoveries,
++		Cooldown:               time.Duration(p.CooldownSeconds) * time.Second,
++		LatencyThreshold:       time.Duration(p.LatencyThresholdMs) * time.Millisecond,
++		LatencyBreachCount:     p.LatencyBreachCount,
++		SSLExpiryThresholdDays: p.SSLExpiryThresholdDays,
++	}
++}
++
+ func (t *Target) GetRefreshInterval() time.Duration {
+ 	return time.Duration(t.RefreshInterval) * time.Second
+ }
+diff --git a/example-config.toml b/example-config.toml
+index 75bdc90..e18d65e 100644
+--- a/example-config.toml
++++ b/example-config.toml
+@@ -8,6 +8,14 @@ count = 0
+ skip = ["GitHub-API"]
+ # regions = ["us-east-1", "eu-central-1", "ap-southeast-1"]
+ 
++[global.alert_policy]
++consecutive_failures = 2
++consecutive_recoveries = 1
++cooldown_seconds = 300
++latency_threshold_ms = 2000
++latency_breach_count = 3
++ssl_expiry_threshold_days = 21
++
+ [[targets]]
+ url = "https://www.github.com"
+ name = "GitHub"
+@@ -27,6 +35,10 @@ timeout = 15
+ method = "GET"
+ headers = ["User-Agent: updo-monitor/1.0", "Accept: application/vnd.github.v3+json"]
+ 
++[targets.alert_policy]
++consecutive_failures = 1
++latency_threshold_ms = 5000
++
+ [[targets]]
+ url = "https://httpbin.org/status/200"
+ name = "HTTPBin-OK"
+diff --git a/notifications/desktop.go b/notifications/desktop.go
+index 0f5d929..45520c2 100644
+--- a/notifications/desktop.go
++++ b/notifications/desktop.go
+@@ -3,6 +3,7 @@ package notifications
+ import (
+ 	"fmt"
+ 
++	"github.com/Owloops/updo/alerts"
+ 	"github.com/gen2brain/beeep"
+ )
+ 
+@@ -12,10 +13,7 @@ func alert(message string) error {
+ }
+ 
+ func HandleAlerts(isUp bool, alertSent *bool, targetName string, targetURL string) error {
+-	displayName := targetName
+-	if displayName == "" {
+-		displayName = targetURL
+-	}
++	displayName := resolveDisplayName(targetName, targetURL)
+ 
+ 	if !isUp && !*alertSent {
+ 		err := alert(fmt.Sprintf("%s is down!", displayName))
+@@ -32,3 +30,23 @@ func HandleAlerts(isUp bool, alertSent *bool, targetName string, targetURL strin
+ 	}
+ 	return nil
+ }
++
++// HandleDecisionAlerts sends a desktop notification for an alert decision.
++// Decisions without an event or suppressed by the cooldown are ignored.
++func HandleDecisionAlerts(decision alerts.Decision, targetName string, targetURL string) error {
++	if decision.Event == alerts.EventNone || decision.Suppressed {
++		return nil
++	}
++
++	displayName := resolveDisplayName(targetName, targetURL)
++
++	message := decision.Reason
++	if message == "" {
++		message = string(decision.Event)
++	}
++
++	if err := alert(fmt.Sprintf("%s: %s", displayName, message)); err != nil {
++		return fmt.Errorf("failed to send alert: %w", err)
++	}
++	return nil
++}
+diff --git a/notifications/formatter_discord.go b/notifications/formatter_discord.go
+index a7ee4a8..0d09f90 100644
+--- a/notifications/formatter_discord.go
++++ b/notifications/formatter_discord.go
+@@ -9,6 +9,7 @@ import (
+ const (
+ 	_discordColorRed   = 15158332
+ 	_discordColorGreen = 3066993
++	_discordColorAmber = 16753920
+ )
+ 
+ type discordMessage struct {
+@@ -30,20 +31,35 @@ type discordField struct {
+ 	Inline bool   `json:"inline,omitempty"`
+ }
+ 
++// colorForEvent maps a webhook event to a discord embed color.
++func colorForEvent(event string) int {
++	switch event {
++	case _eventTargetUp, _eventTargetRecovered, _eventTargetHealthy:
++		return _discordColorGreen
++	case _eventTargetDegraded, _eventSSLExpiring:
++		return _discordColorAmber
++	default:
++		return _discordColorRed
++	}
++}
++
+ type DiscordFormatter struct{}
+ 
+ func (f *DiscordFormatter) Format(payload WebhookPayload) ([]byte, error) {
+-	symbol := _symbolDown
+-	color := _discordColorRed
+-	if payload.Event == _eventTargetUp {
+-		symbol = _symbolUp
+-		color = _discordColorGreen
+-	}
++	symbol := symbolForEvent(payload.Event)
++	color := colorForEvent(payload.Event)
+ 
+ 	content := fmt.Sprintf("%s %s", symbol, payload.Event)
+ 
+ 	var fields []discordField
+ 
++	if payload.Reason != "" {
++		fields = append(fields, discordField{
++			Name:  "Reason",
++			Value: payload.Reason,
++		})
++	}
++
+ 	if payload.Error != "" {
+ 		fields = append(fields, discordField{
+ 			Name:  "Error",
+diff --git a/notifications/formatter_slack.go b/notifications/formatter_slack.go
+index 34716a6..0700b47 100644
+--- a/notifications/formatter_slack.go
++++ b/notifications/formatter_slack.go
+@@ -6,12 +6,18 @@ import (
+ )
+ 
+ const (
+-	_eventTargetDown = "target_down"
+-	_eventTargetUp   = "target_up"
+-	_colorDanger     = "danger"
+-	_colorGood       = "good"
+-	_symbolDown      = "✘"
+-	_symbolUp        = "✔"
++	_eventTargetDown      = "target_down"
++	_eventTargetUp        = "target_up"
++	_eventTargetRecovered = "target_recovered"
++	_eventTargetDegraded  = "target_degraded"
++	_eventTargetHealthy   = "target_healthy"
++	_eventSSLExpiring     = "ssl_expiring"
++	_colorDanger          = "danger"
++	_colorWarning         = "warning"
++	_colorGood            = "good"
++	_symbolDown           = "✘"
++	_symbolUp             = "✔"
++	_symbolWarning        = "⚠"
+ )
+ 
+ type slackMessage struct {
+@@ -30,15 +36,35 @@ type slackField struct {
+ 	Short bool   `json:"short"`
+ }
+ 
++// severityForEvent maps a webhook event to a slack severity.
++func severityForEvent(event string) string {
++	switch event {
++	case _eventTargetUp, _eventTargetRecovered, _eventTargetHealthy:
++		return _colorGood
++	case _eventTargetDegraded, _eventSSLExpiring:
++		return _colorWarning
++	default:
++		return _colorDanger
++	}
++}
++
++// symbolForEvent maps a webhook event to a unicode symbol.
++func symbolForEvent(event string) string {
++	switch event {
++	case _eventTargetUp, _eventTargetRecovered, _eventTargetHealthy:
++		return _symbolUp
++	case _eventTargetDegraded, _eventSSLExpiring:
++		return _symbolWarning
++	default:
++		return _symbolDown
++	}
++}
++
+ type SlackFormatter struct{}
+ 
+ func (f *SlackFormatter) Format(payload WebhookPayload) ([]byte, error) {
+-	symbol := _symbolDown
+-	color := _colorDanger
+-	if payload.Event == _eventTargetUp {
+-		symbol = _symbolUp
+-		color = _colorGood
+-	}
++	symbol := symbolForEvent(payload.Event)
++	color := severityForEvent(payload.Event)
+ 
+ 	text := fmt.Sprintf("%s %s: %s", symbol, payload.Event, payload.Target)
+ 
+@@ -49,6 +75,21 @@ func (f *SlackFormatter) Format(payload WebhookPayload) ([]byte, error) {
+ 		Value: payload.URL,
+ 	})
+ 
++	if payload.State != "" {
++		fields = append(fields, slackField{
++			Title: "State",
++			Value: fmt.Sprintf("%s (was %s)", payload.State, payload.PreviousState),
++			Short: true,
++		})
++	}
++
++	if payload.Reason != "" {
++		fields = append(fields, slackField{
++			Title: "Reason",
++			Value: payload.Reason,
++		})
++	}
++
+ 	if payload.Error != "" {
+ 		fields = append(fields, slackField{
+ 			Title: "Error",
+diff --git a/notifications/webhook.go b/notifications/webhook.go
+index 1ffb75a..807041d 100644
+--- a/notifications/webhook.go
++++ b/notifications/webhook.go
+@@ -7,6 +7,8 @@ import (
+ 	"net/http"
+ 	"strings"
+ 	"time"
++
++	"github.com/Owloops/updo/alerts"
+ )
+ 
+ const (
+@@ -27,16 +29,28 @@ func parseHeaders(headers []string) map[string]string {
+ }
+ 
+ type WebhookPayload struct {
+-	Event          string    `json:"event"`
+-	Target         string    `json:"target"`
+-	URL            string    `json:"url"`
+-	Timestamp      time.Time `json:"timestamp"`
+-	ResponseTimeMs int64     `json:"response_time_ms"`
+-	Error          string    `json:"error,omitempty"`
+-	StatusCode     int       `json:"status_code,omitempty"`
++	Event                 string       `json:"event"`
++	Target                string       `json:"target"`
++	URL                   string       `json:"url"`
++	Timestamp             time.Time    `json:"timestamp"`
++	ResponseTimeMs        int64        `json:"response_time_ms"`
++	Error                 string       `json:"error,omitempty"`
++	StatusCode            int          `json:"status_code,omitempty"`
++	State                 alerts.State `json:"state"`
++	PreviousState         alerts.State `json:"previous_state"`
++	Reason                string       `json:"reason"`
++	ConsecutiveFailures   int          `json:"consecutive_failures"`
++	ConsecutiveRecoveries int          `json:"consecutive_recoveries"`
++	LatencyBreaches       int          `json:"latency_breaches"`
++	SSLExpiryDays         int          `json:"ssl_expiry_days"`
++	Region                string       `json:"region"`
+ }
+ 
+ func SendWebhook(webhookURL string, headers map[string]string, payload WebhookPayload) error {
++	return sendWebhook(webhookURL, headers, nil, payload)
++}
++
++func sendWebhook(webhookURL string, headers map[string]string, client *http.Client, payload WebhookPayload) error {
+ 	formatter := SelectFormatter(webhookURL)
+ 	data, err := formatter.Format(payload)
+ 	if err != nil {
+@@ -53,8 +67,10 @@ func SendWebhook(webhookURL string, headers map[string]string, payload WebhookPa
+ 		req.Header.Set(key, value)
+ 	}
+ 
+-	client := &http.Client{
+-		Timeout: _webhookTimeout,
++	if client == nil {
++		client = &http.Client{
++			Timeout: _webhookTimeout,
++		}
+ 	}
+ 
+ 	resp, err := client.Do(req)
+@@ -74,21 +90,78 @@ func SendWebhook(webhookURL string, headers map[string]string, payload WebhookPa
+ 	return nil
+ }
+ 
+-func HandleWebhookAlert(webhookURL string, headers []string, isUp bool, alertSent *bool, targetName string, targetURL string, responseTime time.Duration, statusCode int, errorMsg string) error {
+-	displayName := targetName
+-	if displayName == "" {
+-		displayName = targetURL
++// shouldNotifyDecision reports whether a decision should be delivered.
++func shouldNotifyDecision(decision alerts.Decision) bool {
++	return decision.Event != alerts.EventNone && !decision.Suppressed
++}
++
++func decisionPayload(decision alerts.Decision, targetName string, targetURL string, responseTime time.Duration, statusCode int, errorMsg string, region string) WebhookPayload {
++	return WebhookPayload{
++		Event:                 string(decision.Event),
++		Target:                resolveDisplayName(targetName, targetURL),
++		URL:                   targetURL,
++		Timestamp:             time.Now().UTC(),
++		ResponseTimeMs:        responseTime.Milliseconds(),
++		StatusCode:            statusCode,
++		Error:                 errorMsg,
++		State:                 decision.State,
++		PreviousState:         decision.PreviousState,
++		Reason:                decision.Reason,
++		ConsecutiveFailures:   decision.ConsecutiveFailures,
++		ConsecutiveRecoveries: decision.ConsecutiveRecoveries,
++		LatencyBreaches:       decision.LatencyBreaches,
++		SSLExpiryDays:         decision.SSLDaysRemaining,
++		Region:                region,
+ 	}
++}
++
++func resolveDisplayName(targetName string, targetURL string) string {
++	if targetName == "" {
++		return targetURL
++	}
++	return targetName
++}
++
++// HandleWebhookDecision sends a webhook for an alert decision using the provided HTTP client.
++func HandleWebhookDecision(url string, client *http.Client, decision alerts.Decision, name string, urlStr string, respTime time.Duration, status int, errStr string, region string) error {
++	if !shouldNotifyDecision(decision) || url == "" {
++		return nil
++	}
++
++	payload := decisionPayload(decision, name, urlStr, respTime, status, errStr, region)
++
++	if err := sendWebhook(url, nil, client, payload); err != nil {
++		return fmt.Errorf("failed to send webhook for %s: %w", payload.Target, err)
++	}
++	return nil
++}
++
++// HandleWebhookDecisionWithHeaders sends a webhook for an alert decision with custom headers.
++func HandleWebhookDecisionWithHeaders(url string, headers []string, decision alerts.Decision, name string, urlStr string, respTime time.Duration, status int, errStr string, region string) error {
++	if !shouldNotifyDecision(decision) || url == "" {
++		return nil
++	}
++
++	payload := decisionPayload(decision, name, urlStr, respTime, status, errStr, region)
++
++	if err := sendWebhook(url, parseHeaders(headers), nil, payload); err != nil {
++		return fmt.Errorf("failed to send webhook for %s: %w", payload.Target, err)
++	}
++	return nil
++}
++
++func HandleWebhookAlert(webhookURL string, headers []string, isUp bool, alertSent *bool, targetName string, targetURL string, responseTime time.Duration, statusCode int, errorMsg string) error {
++	displayName := resolveDisplayName(targetName, targetURL)
+ 
+ 	var event string
+ 	shouldSend := false
+ 
+ 	if !isUp && !*alertSent {
+-		event = "target_down"
++		event = _eventTargetDown
+ 		shouldSend = true
+ 		*alertSent = true
+ 	} else if isUp && *alertSent {
+-		event = "target_up"
++		event = _eventTargetUp
+ 		shouldSend = true
+ 		*alertSent = false
+ 	}
+diff --git a/simple/monitoring.go b/simple/monitoring.go
+index 6114707..9529fb8 100644
+--- a/simple/monitoring.go
++++ b/simple/monitoring.go
+@@ -11,6 +11,7 @@ import (
+ 	"syscall"
+ 	"time"
+ 
++	"github.com/Owloops/updo/alerts"
+ 	"github.com/Owloops/updo/aws"
+ 	"github.com/Owloops/updo/config"
+ 	"github.com/Owloops/updo/metrics"
+@@ -23,6 +24,7 @@ import (
+ const (
+ 	_resultsChannelMultiplier = 2
+ 	_signalChannelBuffer      = 1
++	_sslCacheTTL              = 1 * time.Hour
+ )
+ 
+ const (
+@@ -44,12 +46,95 @@ func getErrorMessage(result net.WebsiteCheckResult) string {
+ 	}
+ }
+ 
++// sslExpiryCache caches certificate expiry lookups so alerts do not open a TLS
++// connection on every check.
++type sslExpiryCache struct {
++	mu      sync.Mutex
++	entries map[string]sslExpiryEntry
++	now     func() time.Time
++}
++
++type sslExpiryEntry struct {
++	days      int
++	fetchedAt time.Time
++}
++
++func newSSLExpiryCache() *sslExpiryCache {
++	return &sslExpiryCache{
++		entries: make(map[string]sslExpiryEntry),
++		now:     time.Now,
++	}
++}
++
++// daysRemaining returns the certificate lifetime in days. Non HTTPS targets and
++// failed lookups return a negative value which is treated as not applicable.
++func (c *sslExpiryCache) daysRemaining(url string) int {
++	if !strings.HasPrefix(url, "https://") {
++		return -1
++	}
++
++	now := c.now()
++
++	c.mu.Lock()
++	defer c.mu.Unlock()
++
++	if entry, exists := c.entries[url]; exists && now.Sub(entry.fetchedAt) < _sslCacheTTL {
++		return entry.days
++	}
++
++	days := net.GetSSLCertExpiry(url)
++	c.entries[url] = sslExpiryEntry{days: days, fetchedAt: now}
++
++	return days
++}
++
++// alertEvaluator turns check results into alert decisions for a single target.
++type alertEvaluator struct {
++	policy   alerts.Policy
++	url      string
++	cache    *sslExpiryCache
++	mu       sync.Mutex
++	trackers map[string]*alerts.Tracker
++}
++
++func newAlertEvaluator(target config.Target, cache *sslExpiryCache) *alertEvaluator {
++	return &alertEvaluator{
++		policy:   target.AlertPolicy.Policy(),
++		url:      target.URL,
++		cache:    cache,
++		trackers: make(map[string]*alerts.Tracker),
++	}
++}
++
++// evaluate evaluates a check result for one target/region key and reports the decision.
++func (e *alertEvaluator) evaluate(key string, result net.WebsiteCheckResult) alerts.Decision {
++	e.mu.Lock()
++	tracker, exists := e.trackers[key]
++	if !exists {
++		tracker = alerts.NewTracker(e.policy)
++		e.trackers[key] = tracker
++	}
++	e.mu.Unlock()
++
++	targetURL := result.URL
++	if targetURL == "" {
++		targetURL = e.url
++	}
++
++	return tracker.Evaluate(alerts.Check{
++		IsUp:             result.IsUp,
++		ResponseTime:     result.ResponseTime,
++		SSLDaysRemaining: e.cache.daysRemaining(targetURL),
++	}, time.Now())
++}
++
+ type TargetResult struct {
+-	Target   config.Target
+-	Result   net.WebsiteCheckResult
+-	Stats    stats.Stats
+-	Sequence int
+-	Region   string
++	Target        config.Target
++	Result        net.WebsiteCheckResult
++	Stats         stats.Stats
++	Sequence      int
++	Region        string
++	AlertDecision alerts.Decision
+ }
+ 
+ type MonitoringOptions struct {
+@@ -70,8 +155,6 @@ func StartMultiTargetMonitoring(targets []config.Target, options MonitoringOptio
+ 
+ 	monitors := make(map[string]*stats.Monitor, len(allKeys))
+ 	sequences := make(map[string]*int, len(allKeys))
+-	alertStates := make(map[string]*bool, len(allKeys))
+-	webhookAlertStates := make(map[string]*bool, len(allKeys))
+ 
+ 	for _, key := range allKeys {
+ 		monitor, err := stats.NewMonitor()
+@@ -81,11 +164,7 @@ func StartMultiTargetMonitoring(targets []config.Target, options MonitoringOptio
+ 		keyStr := key.String()
+ 		monitors[keyStr] = monitor
+ 		var seq int
+-		var alert bool
+-		var webhookAlert bool
+ 		sequences[keyStr] = &seq
+-		alertStates[keyStr] = &alert
+-		webhookAlertStates[keyStr] = &webhookAlert
+ 	}
+ 
+ 	ctx, cancel := context.WithCancel(context.Background())
+@@ -137,11 +216,14 @@ func StartMultiTargetMonitoring(targets []config.Target, options MonitoringOptio
+ 		outputManager.PrintHeader()
+ 	}
+ 
++	sslCache := newSSLExpiryCache()
++
+ 	for i, target := range targets {
+ 		wg.Add(1)
+ 		go func(t config.Target, index int) {
+ 			defer wg.Done()
+-			monitorTargetSimple(ctx, t, index, monitors, sequences, alertStates, webhookAlertStates, resultsChan, options)
++			evaluator := newAlertEvaluator(t, sslCache)
++			monitorTargetSimple(ctx, t, index, monitors, sequences, evaluator, resultsChan, options)
+ 		}(target, i)
+ 	}
+ 
+@@ -170,6 +252,9 @@ func StartMultiTargetMonitoring(targets []config.Target, options MonitoringOptio
+ 					errorMsg := getErrorMessage(result.Result)
+ 					utils.LogWarning(result.Target.URL, errorMsg, result.Region)
+ 				}
++				if result.AlertDecision.Event != alerts.EventNone && result.AlertDecision.Reason != "" {
++					utils.LogWarning(result.Target.URL, result.AlertDecision.Reason, result.Region)
++				}
+ 			}
+ 
+ 			if options.PrometheusURL != "" {
+@@ -196,7 +281,7 @@ func StartMultiTargetMonitoring(targets []config.Target, options MonitoringOptio
+ 	}
+ }
+ 
+-func monitorTargetSimple(ctx context.Context, target config.Target, targetIndex int, monitors map[string]*stats.Monitor, sequences map[string]*int, alertStates map[string]*bool, webhookAlertStates map[string]*bool, resultsChan chan<- TargetResult, options MonitoringOptions) {
++func monitorTargetSimple(ctx context.Context, target config.Target, targetIndex int, monitors map[string]*stats.Monitor, sequences map[string]*int, evaluator *alertEvaluator, resultsChan chan<- TargetResult, options MonitoringOptions) {
+ 	ticker := time.NewTicker(target.GetRefreshInterval())
+ 	defer ticker.Stop()
+ 
+@@ -239,22 +324,8 @@ func monitorTargetSimple(ctx context.Context, target config.Target, targetIndex
+ 						*sequence++
+ 					}
+ 
+-					if target.ReceiveAlert {
+-						if alertSent, exists := alertStates[keyStr]; exists {
+-							if err := notifications.HandleAlerts(lambdaResult.Result.IsUp, alertSent, target.Name, lambdaResult.Result.URL); err != nil {
+-								log.Printf("Alert notification failed: %v", err)
+-							}
+-						}
+-					}
+-
+-					if target.WebhookURL != "" {
+-						errorMsg := getErrorMessage(lambdaResult.Result)
+-						if webhookAlertSent, exists := webhookAlertStates[keyStr]; exists {
+-							if err := notifications.HandleWebhookAlert(target.WebhookURL, target.WebhookHeaders, lambdaResult.Result.IsUp, webhookAlertSent, target.Name, lambdaResult.Result.URL, lambdaResult.Result.ResponseTime, lambdaResult.Result.StatusCode, errorMsg); err != nil {
+-								log.Printf("[ERROR] %v", err)
+-							}
+-						}
+-					}
++					decision := evaluator.evaluate(keyStr, lambdaResult.Result)
++					handleAlertDecision(target, lambdaResult.Result, decision, lambdaResult.Region)
+ 
+ 					seq := 0
+ 					if sequence, exists := sequences[keyStr]; exists {
+@@ -262,11 +333,12 @@ func monitorTargetSimple(ctx context.Context, target config.Target, targetIndex
+ 					}
+ 
+ 					resultsChan <- TargetResult{
+-						Target:   target,
+-						Result:   lambdaResult.Result,
+-						Stats:    monitor.GetStats(),
+-						Sequence: seq,
+-						Region:   lambdaResult.Region,
++						Target:        target,
++						Result:        lambdaResult.Result,
++						Stats:         monitor.GetStats(),
++						Sequence:      seq,
++						Region:        lambdaResult.Region,
++						AlertDecision: decision,
+ 					}
+ 				}
+ 			}
+@@ -282,22 +354,8 @@ func monitorTargetSimple(ctx context.Context, target config.Target, targetIndex
+ 					*sequence++
+ 				}
+ 
+-				if target.ReceiveAlert {
+-					if alertSent, exists := alertStates[keyStr]; exists {
+-						if err := notifications.HandleAlerts(result.IsUp, alertSent, target.Name, target.URL); err != nil {
+-							log.Printf("Alert notification failed: %v", err)
+-						}
+-					}
+-				}
+-
+-				if target.WebhookURL != "" {
+-					errorMsg := getErrorMessage(result)
+-					if webhookAlertSent, exists := webhookAlertStates[keyStr]; exists {
+-						if err := notifications.HandleWebhookAlert(target.WebhookURL, target.WebhookHeaders, result.IsUp, webhookAlertSent, target.Name, target.URL, result.ResponseTime, result.StatusCode, errorMsg); err != nil {
+-							log.Printf("[ERROR] %v", err)
+-						}
+-					}
+-				}
++				decision := evaluator.evaluate(keyStr, result)
++				handleAlertDecision(target, result, decision, "")
+ 
+ 				seq := 0
+ 				if sequence, exists := sequences[keyStr]; exists {
+@@ -305,11 +363,12 @@ func monitorTargetSimple(ctx context.Context, target config.Target, targetIndex
+ 				}
+ 
+ 				resultsChan <- TargetResult{
+-					Target:   target,
+-					Result:   result,
+-					Stats:    monitor.GetStats(),
+-					Sequence: seq,
+-					Region:   "",
++					Target:        target,
++					Result:        result,
++					Stats:         monitor.GetStats(),
++					Sequence:      seq,
++					Region:        "",
++					AlertDecision: decision,
+ 				}
+ 			}
+ 		}
+@@ -334,3 +393,28 @@ func monitorTargetSimple(ctx context.Context, target config.Target, targetIndex
+ 		}
+ 	}
+ }
++
++func handleAlertDecision(target config.Target, result net.WebsiteCheckResult, decision alerts.Decision, region string) {
++	if target.ReceiveAlert {
++		if err := notifications.HandleDecisionAlerts(decision, target.Name, result.URL); err != nil {
++			log.Printf("Alert notification failed: %v", err)
++		}
++	}
++
++	if target.WebhookURL != "" {
++		errorMsg := getErrorMessage(result)
++		if err := notifications.HandleWebhookDecisionWithHeaders(
++			target.WebhookURL,
++			target.WebhookHeaders,
++			decision,
++			target.Name,
++			result.URL,
++			result.ResponseTime,
++			result.StatusCode,
++			errorMsg,
++			region,
++		); err != nil {
++			log.Printf("[ERROR] %v", err)
++		}
++	}
++}
+diff --git a/simple/simple.go b/simple/simple.go
+index 6a01b0a..8d09b24 100644
+--- a/simple/simple.go
++++ b/simple/simple.go
+@@ -5,6 +5,7 @@ import (
+ 	"strings"
+ 	"sync"
+ 
++	"github.com/Owloops/updo/alerts"
+ 	"github.com/Owloops/updo/config"
+ 	"github.com/Owloops/updo/net"
+ 	"github.com/Owloops/updo/stats"
+@@ -84,24 +85,40 @@ func (m *OutputManager) PrintResult(result TargetResult) {
+ 		regionInfo = fmt.Sprintf(" [%s]", result.Region)
+ 	}
+ 
++	alertInfo := formatAlertInfo(result.AlertDecision)
++
+ 	if m.isSingle {
+-		fmt.Printf("Response%s%s: seq=%d time=%dms %s uptime=%.1f%%\n",
++		fmt.Printf("Response%s%s: seq=%d time=%dms %s uptime=%.1f%%%s\n",
+ 			ipInfo,
+ 			regionInfo,
+ 			result.Sequence,
+ 			result.Result.ResponseTime.Milliseconds(),
+ 			statusInfo,
+-			result.Stats.UptimePercent)
++			result.Stats.UptimePercent,
++			alertInfo)
+ 	} else {
+-		fmt.Printf("%s response%s%s: seq=%d time=%dms %s uptime=%.1f%%\n",
++		fmt.Printf("%s response%s%s: seq=%d time=%dms %s uptime=%.1f%%%s\n",
+ 			result.Target.Name,
+ 			ipInfo,
+ 			regionInfo,
+ 			result.Sequence,
+ 			result.Result.ResponseTime.Milliseconds(),
+ 			statusInfo,
+-			result.Stats.UptimePercent)
++			result.Stats.UptimePercent,
++			alertInfo)
++	}
++}
++
++// formatAlertInfo renders the alert state and, when an alert event was emitted, the event.
++func formatAlertInfo(decision alerts.Decision) string {
++	info := ""
++	if decision.State != "" {
++		info = fmt.Sprintf(" alert=%s", decision.State)
++	}
++	if decision.Event != alerts.EventNone {
++		info += fmt.Sprintf(" event=%s", decision.Event)
+ 	}
++	return info
+ }
+ 
+ func (m *OutputManager) PrintFinalStatistics(monitors map[string]*stats.Monitor, targets []config.Target, logMode bool) {
+diff --git a/tui/alerting.go b/tui/alerting.go
+new file mode 100644
+index 0000000..e372845
+--- /dev/null
++++ b/tui/alerting.go
+@@ -0,0 +1,95 @@
++package tui
++
++import (
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/Owloops/updo/alerts"
++	"github.com/Owloops/updo/config"
++	"github.com/Owloops/updo/net"
++)
++
++const _sslCacheTTL = 1 * time.Hour
++
++// sslExpiryCache caches certificate expiry lookups so alerts do not open a TLS
++// connection on every check.
++type sslExpiryCache struct {
++	mu      sync.Mutex
++	entries map[string]sslExpiryEntry
++	now     func() time.Time
++}
++
++type sslExpiryEntry struct {
++	days      int
++	fetchedAt time.Time
++}
++
++func newSSLExpiryCache() *sslExpiryCache {
++	return &sslExpiryCache{
++		entries: make(map[string]sslExpiryEntry),
++		now:     time.Now,
++	}
++}
++
++// daysRemaining returns the certificate lifetime in days. Non HTTPS targets and
++// failed lookups return a negative value which is treated as not applicable.
++func (c *sslExpiryCache) daysRemaining(url string) int {
++	if !strings.HasPrefix(url, "https://") {
++		return -1
++	}
++
++	now := c.now()
++
++	c.mu.Lock()
++	defer c.mu.Unlock()
++
++	if entry, exists := c.entries[url]; exists && now.Sub(entry.fetchedAt) < _sslCacheTTL {
++		return entry.days
++	}
++
++	days := net.GetSSLCertExpiry(url)
++	c.entries[url] = sslExpiryEntry{days: days, fetchedAt: now}
++
++	return days
++}
++
++// alertEvaluator turns check results into alert decisions for a single target.
++type alertEvaluator struct {
++	policy   alerts.Policy
++	url      string
++	cache    *sslExpiryCache
++	mu       sync.Mutex
++	trackers map[string]*alerts.Tracker
++}
++
++func newAlertEvaluator(target config.Target, cache *sslExpiryCache) *alertEvaluator {
++	return &alertEvaluator{
++		policy:   target.AlertPolicy.Policy(),
++		url:      target.URL,
++		cache:    cache,
++		trackers: make(map[string]*alerts.Tracker),
++	}
++}
++
++// evaluate evaluates a check result for one target/region key and reports the decision.
++func (e *alertEvaluator) evaluate(key string, result net.WebsiteCheckResult) alerts.Decision {
++	e.mu.Lock()
++	tracker, exists := e.trackers[key]
++	if !exists {
++		tracker = alerts.NewTracker(e.policy)
++		e.trackers[key] = tracker
++	}
++	e.mu.Unlock()
++
++	targetURL := result.URL
++	if targetURL == "" {
++		targetURL = e.url
++	}
++
++	return tracker.Evaluate(alerts.Check{
++		IsUp:             result.IsUp,
++		ResponseTime:     result.ResponseTime,
++		SSLDaysRemaining: e.cache.daysRemaining(targetURL),
++	}, time.Now())
++}
+diff --git a/tui/monitoring.go b/tui/monitoring.go
+index 8e6b78f..f6e3202 100644
+--- a/tui/monitoring.go
++++ b/tui/monitoring.go
+@@ -8,6 +8,7 @@ import (
+ 	"sync"
+ 	"time"
+ 
++	"github.com/Owloops/updo/alerts"
+ 	"github.com/Owloops/updo/aws"
+ 	"github.com/Owloops/updo/config"
+ 	"github.com/Owloops/updo/metrics"
+@@ -18,13 +19,14 @@ import (
+ )
+ 
+ type TargetData struct {
+-	Target       config.Target
+-	Result       net.WebsiteCheckResult
+-	Stats        stats.Stats
+-	TargetKey    stats.TargetKey
+-	WebhookError error
+-	LambdaError  error
+-	AlertError   error
++	Target        config.Target
++	Result        net.WebsiteCheckResult
++	Stats         stats.Stats
++	TargetKey     stats.TargetKey
++	AlertDecision alerts.Decision
++	WebhookError  error
++	LambdaError   error
++	AlertError    error
+ }
+ 
+ type Options struct {
+@@ -86,8 +88,6 @@ func StartMonitoring(targets []config.Target, options Options) {
+ 
+ 	monitors := make(map[string]*stats.Monitor, len(allKeys))
+ 	sequences := make(map[string]*int, len(allKeys))
+-	alertStates := make(map[string]*bool, len(allKeys))
+-	webhookAlertStates := make(map[string]*bool, len(allKeys))
+ 
+ 	for _, key := range allKeys {
+ 		monitor, err := stats.NewMonitor()
+@@ -96,11 +96,7 @@ func StartMonitoring(targets []config.Target, options Options) {
+ 		}
+ 		monitors[key.String()] = monitor
+ 		seq := 0
+-		alert := false
+-		webhookAlert := false
+ 		sequences[key.String()] = &seq
+-		alertStates[key.String()] = &alert
+-		webhookAlertStates[key.String()] = &webhookAlert
+ 	}
+ 
+ 	ctx, cancel := context.WithCancel(context.Background())
+@@ -113,7 +109,8 @@ func StartMonitoring(targets []config.Target, options Options) {
+ 		wg.Add(1)
+ 		go func(t config.Target, index int) {
+ 			defer wg.Done()
+-			monitorTargetTUI(ctx, t, index, monitors, sequences, alertStates, webhookAlertStates, dataChannel, options)
++			evaluator := newAlertEvaluator(t, newSSLExpiryCache())
++			monitorTargetTUI(ctx, t, index, monitors, sequences, evaluator, dataChannel, options)
+ 		}(target, i)
+ 	}
+ 
+@@ -261,7 +258,7 @@ func StartMonitoring(targets []config.Target, options Options) {
+ 	}
+ }
+ 
+-func monitorTargetTUI(ctx context.Context, target config.Target, targetIndex int, monitors map[string]*stats.Monitor, sequences map[string]*int, alertStates map[string]*bool, webhookAlertStates map[string]*bool, dataChannel chan<- TargetData, options Options) {
++func monitorTargetTUI(ctx context.Context, target config.Target, targetIndex int, monitors map[string]*stats.Monitor, sequences map[string]*int, evaluator *alertEvaluator, dataChannel chan<- TargetData, options Options) {
+ 	ticker := time.NewTicker(target.GetRefreshInterval())
+ 	defer ticker.Stop()
+ 
+@@ -319,16 +316,17 @@ func monitorTargetTUI(ctx context.Context, target config.Target, targetIndex int
+ 						*sequence++
+ 					}
+ 
++					decision := evaluator.evaluate(targetKeyStr, lambdaResult.Result)
++
+ 					if target.ReceiveAlert {
+-						if alertSent, exists := alertStates[targetKeyStr]; exists {
+-							if err := notifications.HandleAlerts(lambdaResult.Result.IsUp, alertSent, target.Name, lambdaResult.Result.URL); err != nil {
+-								dataChannel <- TargetData{
+-									Target:     target,
+-									Result:     lambdaResult.Result,
+-									Stats:      monitor.GetStats(),
+-									TargetKey:  targetKey,
+-									AlertError: err,
+-								}
++						if err := notifications.HandleDecisionAlerts(decision, target.Name, lambdaResult.Result.URL); err != nil {
++							dataChannel <- TargetData{
++								Target:        target,
++								Result:        lambdaResult.Result,
++								Stats:         monitor.GetStats(),
++								TargetKey:     targetKey,
++								AlertDecision: decision,
++								AlertError:    err,
+ 							}
+ 						}
+ 					}
+@@ -345,25 +343,35 @@ func monitorTargetTUI(ctx context.Context, target config.Target, targetIndex int
+ 								errorMsg = "Request failed"
+ 							}
+ 						}
+-						if webhookAlertSent, exists := webhookAlertStates[targetKeyStr]; exists {
+-							if err := notifications.HandleWebhookAlert(target.WebhookURL, target.WebhookHeaders, lambdaResult.Result.IsUp, webhookAlertSent, target.Name, lambdaResult.Result.URL, lambdaResult.Result.ResponseTime, lambdaResult.Result.StatusCode, errorMsg); err != nil {
+-								dataChannel <- TargetData{
+-									Target:       target,
+-									Result:       lambdaResult.Result,
+-									Stats:        stats.Stats{},
+-									TargetKey:    targetKey,
+-									WebhookError: err,
+-								}
++						if err := notifications.HandleWebhookDecisionWithHeaders(
++							target.WebhookURL,
++							target.WebhookHeaders,
++							decision,
++							target.Name,
++							lambdaResult.Result.URL,
++							lambdaResult.Result.ResponseTime,
++							lambdaResult.Result.StatusCode,
++							errorMsg,
++							lambdaResult.Region,
++						); err != nil {
++							dataChannel <- TargetData{
++								Target:        target,
++								Result:        lambdaResult.Result,
++								Stats:         stats.Stats{},
++								TargetKey:     targetKey,
++								AlertDecision: decision,
++								WebhookError:  err,
+ 							}
+ 						}
+ 					}
+ 
+-					stats := monitor.GetStats()
++					currentStats := monitor.GetStats()
+ 					dataChannel <- TargetData{
+-						Target:    target,
+-						Result:    lambdaResult.Result,
+-						Stats:     stats,
+-						TargetKey: targetKey,
++						Target:        target,
++						Result:        lambdaResult.Result,
++						Stats:         currentStats,
++						TargetKey:     targetKey,
++						AlertDecision: decision,
+ 					}
+ 				}
+ 			}
+@@ -379,17 +387,17 @@ func monitorTargetTUI(ctx context.Context, target config.Target, targetIndex int
+ 					*sequence++
+ 				}
+ 
++				decision := evaluator.evaluate(targetKeyStr, result)
++
+ 				if target.ReceiveAlert {
+-					if alertSent, exists := alertStates[targetKeyStr]; exists {
+-						if err := notifications.HandleAlerts(result.IsUp, alertSent, target.Name, target.URL); err != nil {
+-							stats := monitor.GetStats()
+-							dataChannel <- TargetData{
+-								Target:     target,
+-								Result:     result,
+-								Stats:      stats,
+-								TargetKey:  targetKey,
+-								AlertError: err,
+-							}
++					if err := notifications.HandleDecisionAlerts(decision, target.Name, result.URL); err != nil {
++						dataChannel <- TargetData{
++							Target:        target,
++							Result:        result,
++							Stats:         monitor.GetStats(),
++							TargetKey:     targetKey,
++							AlertDecision: decision,
++							AlertError:    err,
+ 						}
+ 					}
+ 				}
+@@ -399,35 +407,35 @@ func monitorTargetTUI(ctx context.Context, target config.Target, targetIndex int
+ 					if !result.IsUp {
+ 						errorMsg = fmt.Sprintf("Status code: %d", result.StatusCode)
+ 					}
+-					if webhookAlertSent, exists := webhookAlertStates[targetKeyStr]; exists {
+-						if err := notifications.HandleWebhookAlert(
+-							target.WebhookURL,
+-							target.WebhookHeaders,
+-							result.IsUp,
+-							webhookAlertSent,
+-							target.Name,
+-							target.URL,
+-							result.ResponseTime,
+-							result.StatusCode,
+-							errorMsg,
+-						); err != nil {
+-							dataChannel <- TargetData{
+-								Target:       target,
+-								Result:       result,
+-								Stats:        stats.Stats{},
+-								TargetKey:    targetKey,
+-								WebhookError: err,
+-							}
++					if err := notifications.HandleWebhookDecisionWithHeaders(
++						target.WebhookURL,
++						target.WebhookHeaders,
++						decision,
++						target.Name,
++						result.URL,
++						result.ResponseTime,
++						result.StatusCode,
++						errorMsg,
++						"",
++					); err != nil {
++						dataChannel <- TargetData{
++							Target:        target,
++							Result:        result,
++							Stats:         stats.Stats{},
++							TargetKey:     targetKey,
++							AlertDecision: decision,
++							WebhookError:  err,
+ 						}
+ 					}
+ 				}
+ 
+-				stats := monitor.GetStats()
++				currentStats := monitor.GetStats()
+ 				dataChannel <- TargetData{
+-					Target:    target,
+-					Result:    result,
+-					Stats:     stats,
+-					TargetKey: targetKey,
++					Target:        target,
++					Result:        result,
++					Stats:         currentStats,
++					TargetKey:     targetKey,
++					AlertDecision: decision,
+ 				}
+ 			}
+ 		}

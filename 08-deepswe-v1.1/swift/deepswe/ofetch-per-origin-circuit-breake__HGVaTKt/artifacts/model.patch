@@ -1,0 +1,1437 @@
+diff --git a/README.md b/README.md
+index ff610bf..5140b01 100644
+--- a/README.md
++++ b/README.md
+@@ -126,6 +126,46 @@ await ofetch("http://google.com/404", {
+ });
+ ```
+ 
++## 🔌 Circuit Breaker (experimental)
++
++`ofetch` can optionally track request failures per origin and stop calling an unhealthy origin for a while. It is **opt-in** via the `circuitBreaker` request option:
++
++```ts
++await ofetch("http://unstable.example.com/api", {
++  circuitBreaker: true,
++});
++```
++
++The circuit has three states:
++
++- `closed`: requests are allowed. Once the amount of **consecutive failures** reaches `threshold`, the circuit opens.
++- `open`: requests are rejected immediately (`Circuit breaker is open`) without calling `fetch` until `cooldown` has elapsed.
++- `half-open`: a limited amount of probe requests (`halfOpenMaxRequests`) is allowed. A successful probe closes the circuit again, a failed one reopens it (restarting the cooldown).
++
++State is stored per origin (not per path) and shared with clients derived using `.create()`.
++
++**Defaults:**
++
++- `threshold`: `5`
++- `cooldown`: `30000` (ms)
++- `halfOpenMaxRequests`: `1`
++- `failureStatusCodes`: `[408, 409, 425, 429, 500, 502, 503, 504]`
++
++A failure is counted for network errors, body read and response parsing errors, errors thrown by hooks and for every response status included in `failureStatusCodes`. One logical request (including internal retries) counts as a single failure and a successful request resets the failure streak.
++
++All options can be customized:
++
++```ts
++await ofetch("http://unstable.example.com/api", {
++  circuitBreaker: {
++    threshold: 3, // open the circuit after 3 consecutive failures
++    cooldown: 5000, // ms to wait before probing again
++    halfOpenMaxRequests: 2, // concurrent probe requests while half-open
++    failureStatusCodes: [429, 500, 503],
++  },
++});
++```
++
+ ## ✔️ Timeout
+ 
+ You can specify `timeout` in milliseconds to automatically abort a request after a timeout (default is disabled).
+diff --git a/src/circuit-breaker.ts b/src/circuit-breaker.ts
+new file mode 100644
+index 0000000..6966e7a
+--- /dev/null
++++ b/src/circuit-breaker.ts
+@@ -0,0 +1,291 @@
++import type {
++  CircuitBreakerOptions,
++  CircuitBreakerState,
++  FetchRequest,
++} from "./types.ts";
++
++/**
++ * Default amount of consecutive failures before the circuit is opened.
++ */
++export const circuitBreakerDefaultThreshold = 5;
++
++/**
++ * Default amount of time (ms) the circuit stays open before allowing a probe.
++ */
++export const circuitBreakerDefaultCooldown = 30_000;
++
++/**
++ * Default amount of concurrent requests allowed while the circuit is half-open.
++ */
++export const circuitBreakerDefaultHalfOpenMaxRequests = 1;
++
++/**
++ * Default list of response status codes counted as circuit breaker failures.
++ * https://developer.mozilla.org/en-US/docs/Web/HTTP/Status
++ */
++export const circuitBreakerDefaultFailureStatusCodes: number[] = [
++  408, // Request Timeout
++  409, // Conflict
++  425, // Too Early (Experimental)
++  429, // Too Many Requests
++  500, // Internal Server Error
++  502, // Bad Gateway
++  503, // Service Unavailable
++  504, // Gateway Timeout
++];
++
++export interface ResolvedCircuitBreakerOptions {
++  threshold: number;
++  cooldown: number;
++  halfOpenMaxRequests: number;
++  failureStatusCodes: Set<number>;
++}
++
++export interface CircuitBreakerEntry {
++  /** Consecutive failures while the circuit is closed. */
++  failures: number;
++  /** Current circuit state. */
++  state: CircuitBreakerState;
++  /** Timestamp (`Date.now()`) of the last failure that opened the circuit. */
++  openedAt: number;
++  /** Amount of in-flight half-open probe requests. */
++  halfOpenRequests: number;
++}
++
++/** Circuit state per origin. */
++export type CircuitBreakerStore = Map<string, CircuitBreakerEntry>;
++
++/**
++ * A reservation held by a single logical request.
++ *
++ * Retries of the same logical request share the same lease.
++ */
++export interface CircuitBreakerLease {
++  /** Circuit key (origin). */
++  key: string;
++  entry: CircuitBreakerEntry;
++  options: ResolvedCircuitBreakerOptions;
++  /** Whether the lease holds a half-open probe slot. */
++  probe: boolean;
++  /** Whether the outcome has been recorded already. */
++  settled: boolean;
++}
++
++export type CircuitBreakerOutcome = "success" | "failure" | "neutral";
++
++/** Key used when the origin of a request cannot be resolved. */
++const unknownOriginKey = "*";
++
++// Circuit state is shared between clients created with `.create()`.
++const circuitStores = new WeakMap<object, CircuitBreakerStore>();
++
++/**
++ * Returns the (lazily created) circuit state store of a `createFetch` instance.
++ */
++export function getCircuitBreakerStore(options: object): CircuitBreakerStore {
++  let store = circuitStores.get(options);
++  if (!store) {
++    store = new Map();
++    circuitStores.set(options, store);
++  }
++  return store;
++}
++
++/**
++ * Makes a derived `createFetch` instance share the circuit state of its parent.
++ */
++export function inheritCircuitBreakerStore(
++  parentOptions: object,
++  childOptions: object
++): void {
++  const store = circuitStores.get(parentOptions);
++  if (store) {
++    circuitStores.set(childOptions, store);
++  }
++}
++
++/**
++ * Normalizes the `circuitBreaker` request option.
++ *
++ * Returns `undefined` when the circuit breaker is not enabled.
++ */
++export function resolveCircuitBreakerOptions(
++  input: boolean | CircuitBreakerOptions | undefined
++): ResolvedCircuitBreakerOptions | undefined {
++  if (!input) {
++    return undefined;
++  }
++  const options: CircuitBreakerOptions = typeof input === "object" ? input : {};
++  return {
++    threshold:
++      typeof options.threshold === "number"
++        ? options.threshold
++        : circuitBreakerDefaultThreshold,
++    cooldown:
++      typeof options.cooldown === "number"
++        ? options.cooldown
++        : circuitBreakerDefaultCooldown,
++    halfOpenMaxRequests:
++      typeof options.halfOpenMaxRequests === "number"
++        ? options.halfOpenMaxRequests
++        : circuitBreakerDefaultHalfOpenMaxRequests,
++    failureStatusCodes: new Set(
++      options.failureStatusCodes ?? circuitBreakerDefaultFailureStatusCodes
++    ),
++  };
++}
++
++/**
++ * Resolves the circuit breaker key (origin) of a request input.
++ *
++ * Supports `string`, `URL` and `Request` inputs.
++ */
++export function resolveRequestOrigin(request: FetchRequest): string {
++  let url: string | undefined;
++  if (typeof request === "string") {
++    url = request;
++  } else if (request instanceof URL) {
++    url = request.href;
++  } else if (request && typeof (request as Request).url === "string") {
++    url = (request as Request).url;
++  }
++  if (url) {
++    try {
++      return new URL(url).origin || unknownOriginKey;
++    } catch {
++      // Fall through to the fallback key below (relative urls, etc.)
++    }
++  }
++  return unknownOriginKey;
++}
++
++function getEntry(
++  store: CircuitBreakerStore,
++  key: string
++): CircuitBreakerEntry {
++  let entry = store.get(key);
++  if (!entry) {
++    entry = {
++      failures: 0,
++      state: "closed",
++      openedAt: 0,
++      halfOpenRequests: 0,
++    };
++    store.set(key, entry);
++  }
++  return entry;
++}
++
++function openCircuit(entry: CircuitBreakerEntry): void {
++  entry.state = "open";
++  entry.openedAt = Date.now();
++}
++
++/**
++ * Checks the circuit of an origin and reserves a slot for the logical request.
++ *
++ * Returns `undefined` when the request has to be blocked (fast fail).
++ */
++export function acquireCircuitBreakerLease(
++  store: CircuitBreakerStore,
++  key: string,
++  options: ResolvedCircuitBreakerOptions
++): CircuitBreakerLease | undefined {
++  const entry = getEntry(store, key);
++
++  // Open -> half-open once the cooldown has elapsed
++  if (
++    entry.state === "open" &&
++    Date.now() - entry.openedAt >= options.cooldown
++  ) {
++    entry.state = "half-open";
++    entry.halfOpenRequests = 0;
++  }
++
++  if (entry.state === "open") {
++    return undefined;
++  }
++
++  if (entry.state === "half-open") {
++    if (entry.halfOpenRequests >= options.halfOpenMaxRequests) {
++      return undefined;
++    }
++    entry.halfOpenRequests++;
++    return { key, entry, options, probe: true, settled: false };
++  }
++
++  return { key, entry, options, probe: false, settled: false };
++}
++
++/**
++ * Resolves the outcome of a logical request that ended with a response.
++ */
++export function resolveCircuitBreakerOutcome(
++  options: ResolvedCircuitBreakerOptions,
++  status: number | undefined
++): CircuitBreakerOutcome {
++  if (status === undefined || status < 400) {
++    return "success";
++  }
++  return options.failureStatusCodes.has(status) ? "failure" : "neutral";
++}
++
++/**
++ * Records the outcome of a logical request that ended with a response
++ * (or without any response at all) and releases its slot.
++ */
++export function settleCircuitBreakerResponse(
++  lease: CircuitBreakerLease | undefined,
++  response: { status: number } | undefined
++): void {
++  settleCircuitBreakerLease(
++    lease,
++    lease && response
++      ? resolveCircuitBreakerOutcome(lease.options, response.status)
++      : "failure"
++  );
++}
++
++/**
++ * Records the outcome of a logical request and releases its slot.
++ */
++export function settleCircuitBreakerLease(
++  lease: CircuitBreakerLease | undefined,
++  outcome: CircuitBreakerOutcome
++): void {
++  if (!lease || lease.settled) {
++    return;
++  }
++  lease.settled = true;
++
++  const { entry, options } = lease;
++
++  if (lease.probe) {
++    lease.probe = false;
++    entry.halfOpenRequests = Math.max(0, entry.halfOpenRequests - 1);
++  }
++
++  if (outcome === "neutral") {
++    // Neither counted as a success nor a failure.
++    return;
++  }
++
++  if (outcome === "failure") {
++    if (entry.state === "half-open") {
++      // Failed probe: restart cooldown from now.
++      openCircuit(entry);
++      return;
++    }
++    entry.failures++;
++    if (entry.failures >= options.threshold) {
++      openCircuit(entry);
++    }
++    return;
++  }
++
++  // success
++  if (entry.state === "half-open") {
++    entry.state = "closed";
++  }
++  entry.failures = 0;
++}
+diff --git a/src/fetch.ts b/src/fetch.ts
+index 10c9158..6c96c6d 100644
+--- a/src/fetch.ts
++++ b/src/fetch.ts
+@@ -8,9 +8,21 @@ import {
+   resolveFetchOptions,
+   callHooks,
+ } from "./utils.ts";
++import {
++  acquireCircuitBreakerLease,
++  getCircuitBreakerStore,
++  inheritCircuitBreakerStore,
++  resolveCircuitBreakerOptions,
++  resolveCircuitBreakerOutcome,
++  resolveRequestOrigin,
++  settleCircuitBreakerLease,
++  settleCircuitBreakerResponse,
++} from "./circuit-breaker.ts";
++import type { CircuitBreakerLease } from "./circuit-breaker.ts";
+ import type {
+   CreateFetchOptions,
+   FetchResponse,
++  MappedResponseType,
+   ResponseType,
+   FetchContext,
+   $Fetch,
+@@ -18,6 +30,20 @@ import type {
+   FetchOptions,
+ } from "./types.ts";
+ 
++/**
++ * Internal raw fetch signature.
++ *
++ * The optional third argument carries the circuit breaker lease of the
++ * logical request and is shared with internal retries.
++ */
++interface InternalFetchRaw {
++  <T = any, R extends ResponseType = "json">(
++    request: FetchRequest,
++    options?: FetchOptions<R>,
++    circuit?: CircuitBreakerLease
++  ): Promise<FetchResponse<MappedResponseType<R, T>>>;
++}
++
+ // https://developer.mozilla.org/en-US/docs/Web/HTTP/Status
+ const retryStatusCodes = new Set([
+   408, // Request Timeout
+@@ -36,7 +62,13 @@ const nullBodyResponses = new Set([101, 204, 205, 304]);
+ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
+   const { fetch = globalThis.fetch } = globalOptions;
+ 
+-  async function onError(context: FetchContext): Promise<FetchResponse<any>> {
++  // Circuit state is shared between all clients derived with `.create()`.
++  const circuitStore = getCircuitBreakerStore(globalOptions);
++
++  async function onError(
++    context: FetchContext,
++    circuit?: CircuitBreakerLease
++  ): Promise<FetchResponse<any>> {
+     // Is Abort
+     // If it is an active abort, it will not retry automatically.
+     // https://developer.mozilla.org/en-US/docs/Web/API/DOMException#error_names
+@@ -69,10 +101,14 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
+           await new Promise((resolve) => setTimeout(resolve, retryDelay));
+         }
+         // Timeout
+-        return $fetchRaw(context.request, {
+-          ...context.options,
+-          retry: retries - 1,
+-        });
++        return $fetchRaw(
++          context.request,
++          {
++            ...context.options,
++            retry: retries - 1,
++          },
++          circuit
++        );
+       }
+     }
+ 
+@@ -83,13 +119,21 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
+     if (Error.captureStackTrace) {
+       Error.captureStackTrace(error, $fetchRaw);
+     }
++
++    // The logical request failed without a chance to retry.
++    settleCircuitBreakerResponse(circuit, context.response);
++
+     throw error;
+   }
+ 
+-  const $fetchRaw: $Fetch["raw"] = async function $fetchRaw<
++  const $fetchRaw: InternalFetchRaw = async function $fetchRaw<
+     T = any,
+     R extends ResponseType = "json",
+-  >(_request: FetchRequest, _options: FetchOptions<R> = {}) {
++  >(
++    _request: FetchRequest,
++    _options: FetchOptions<R> = {},
++    _circuit?: CircuitBreakerLease
++  ) {
+     const context: FetchContext = {
+       request: _request,
+       options: resolveFetchOptions<R, T>(
+@@ -177,83 +221,150 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
+         : AbortSignal.timeout(context.options.timeout);
+     }
+ 
+-    try {
+-      context.response = await fetch(
+-        context.request,
+-        context.options as RequestInit
++    // Circuit breaker (per origin)
++    // Internal retries share the circuit lease of their logical request.
++    let circuit: CircuitBreakerLease | undefined = _circuit;
++    if (!circuit && context.options.circuitBreaker !== undefined) {
++      const circuitOptions = resolveCircuitBreakerOptions(
++        context.options.circuitBreaker
+       );
+-    } catch (error) {
+-      context.error = error as Error;
+-      if (context.options.onRequestError) {
+-        await callHooks(
+-          context as FetchContext & { error: Error },
+-          context.options.onRequestError
+-        );
+-      }
+-      return await onError(context);
+-    } finally {
+-      if (abortTimeout) {
+-        clearTimeout(abortTimeout);
++      if (circuitOptions) {
++        const key = resolveRequestOrigin(context.request);
++        circuit = acquireCircuitBreakerLease(circuitStore, key, circuitOptions);
++        if (!circuit) {
++          // Fast fail without calling `fetch`.
++          context.error = new Error(`Circuit breaker is open for ${key}`);
++          const circuitError = createFetchError(context);
++          if (Error.captureStackTrace) {
++            Error.captureStackTrace(circuitError, $fetchRaw);
++          }
++          throw circuitError;
++        }
+       }
+     }
+ 
+-    const hasBody =
+-      (context.response.body ||
+-        // https://github.com/unjs/ofetch/issues/324
+-        // https://github.com/unjs/ofetch/issues/294
+-        // https://github.com/JakeChampion/fetch/issues/1454
+-        (context.response as any)._bodyInit) &&
+-      !nullBodyResponses.has(context.response.status) &&
+-      context.options.method !== "HEAD";
+-    if (hasBody) {
+-      const responseType =
+-        (context.options.parseResponse
+-          ? "json"
+-          : context.options.responseType) ||
+-        detectResponseType(context.response.headers.get("content-type") || "");
+-
+-      switch (responseType) {
+-        case "json": {
+-          const data = await context.response.text();
+-          if (data) {
+-            const parseFunction = context.options.parseResponse || JSON.parse;
+-            context.response._data = parseFunction(data);
++    const settleCircuit = (outcome: "success" | "failure" | "neutral") => {
++      settleCircuitBreakerLease(circuit, outcome);
++    };
++
++    try {
++      try {
++        context.response = await fetch(
++          context.request,
++          context.options as RequestInit
++        );
++      } catch (error) {
++        context.error = error as Error;
++        if (context.options.onRequestError) {
++          try {
++            await callHooks(
++              context as FetchContext & { error: Error },
++              context.options.onRequestError
++            );
++          } catch (error_) {
++            settleCircuit("failure");
++            throw error_;
+           }
+-          break;
+         }
+-        case "stream": {
+-          context.response._data =
+-            context.response.body || (context.response as any)._bodyInit; // (see refs above)
+-          break;
++        return await onError(context, circuit);
++      } finally {
++        if (abortTimeout) {
++          clearTimeout(abortTimeout);
+         }
+-        default: {
+-          context.response._data = await context.response[responseType]();
++      }
++
++      const hasBody =
++        (context.response.body ||
++          // https://github.com/unjs/ofetch/issues/324
++          // https://github.com/unjs/ofetch/issues/294
++          // https://github.com/JakeChampion/fetch/issues/1454
++          (context.response as any)._bodyInit) &&
++        !nullBodyResponses.has(context.response.status) &&
++        context.options.method !== "HEAD";
++      if (hasBody) {
++        try {
++          const responseType =
++            (context.options.parseResponse
++              ? "json"
++              : context.options.responseType) ||
++            detectResponseType(
++              context.response.headers.get("content-type") || ""
++            );
++
++          switch (responseType) {
++            case "json": {
++              const data = await context.response.text();
++              if (data) {
++                const parseFunction =
++                  context.options.parseResponse || JSON.parse;
++                context.response._data = parseFunction(data);
++              }
++              break;
++            }
++            case "stream": {
++              context.response._data =
++                context.response.body || (context.response as any)._bodyInit; // (see refs above)
++              break;
++            }
++            default: {
++              context.response._data = await context.response[responseType]();
++            }
++          }
++        } catch (error) {
++          // Body read, parsing and `parseResponse` errors
++          settleCircuit("failure");
++          throw error;
+         }
+       }
+-    }
+ 
+-    if (context.options.onResponse) {
+-      await callHooks(
+-        context as FetchContext & { response: FetchResponse<any> },
+-        context.options.onResponse
++      if (context.options.onResponse) {
++        try {
++          await callHooks(
++            context as FetchContext & { response: FetchResponse<any> },
++            context.options.onResponse
++          );
++        } catch (error) {
++          settleCircuit("failure");
++          throw error;
++        }
++      }
++
++      if (
++        !context.options.ignoreResponseError &&
++        context.response.status >= 400 &&
++        context.response.status < 600
++      ) {
++        if (context.options.onResponseError) {
++          try {
++            await callHooks(
++              context as FetchContext & { response: FetchResponse<any> },
++              context.options.onResponseError
++            );
++          } catch (error) {
++            settleCircuit("failure");
++            throw error;
++          }
++        }
++        return await onError(context, circuit);
++      }
++
++      settleCircuit(
++        circuit
++          ? resolveCircuitBreakerOutcome(
++              circuit.options,
++              context.response.status
++            )
++          : "success"
+       );
+-    }
+ 
+-    if (
+-      !context.options.ignoreResponseError &&
+-      context.response.status >= 400 &&
+-      context.response.status < 600
+-    ) {
+-      if (context.options.onResponseError) {
+-        await callHooks(
+-          context as FetchContext & { response: FetchResponse<any> },
+-          context.options.onResponseError
+-        );
++      return context.response;
++    } catch (error) {
++      // Safety net: make sure the outcome of the logical request is always settled.
++      if (circuit && !circuit.settled) {
++        settleCircuitBreakerResponse(circuit, context.response);
+       }
+-      return await onError(context);
++      throw error;
+     }
+-
+-    return context.response;
+   };
+ 
+   const $fetch = async function $fetch(request, options) {
+@@ -265,8 +376,8 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
+ 
+   $fetch.native = (...args) => fetch(...args);
+ 
+-  $fetch.create = (defaultOptions = {}, customGlobalOptions = {}) =>
+-    createFetch({
++  $fetch.create = (defaultOptions = {}, customGlobalOptions = {}) => {
++    const derivedOptions: CreateFetchOptions = {
+       ...globalOptions,
+       ...customGlobalOptions,
+       defaults: {
+@@ -274,7 +385,11 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
+         ...customGlobalOptions.defaults,
+         ...defaultOptions,
+       },
+-    });
++    };
++    // Derived clients share the circuit state of their parent.
++    inheritCircuitBreakerStore(globalOptions, derivedOptions);
++    return createFetch(derivedOptions);
++  };
+ 
+   return $fetch;
+ }
+diff --git a/src/types.ts b/src/types.ts
+index 66a84fa..2159b52 100644
+--- a/src/types.ts
++++ b/src/types.ts
+@@ -15,6 +15,43 @@ export interface $Fetch {
+   create(defaults: FetchOptions, globalOptions?: CreateFetchOptions): $Fetch;
+ }
+ 
++// --------------------------
++// Circuit Breaker
++// --------------------------
++
++export type CircuitBreakerState = "closed" | "open" | "half-open";
++
++export interface CircuitBreakerOptions {
++  /**
++   * Amount of consecutive failures before the circuit is opened.
++   *
++   * Default is `5`.
++   */
++  threshold?: number;
++
++  /**
++   * Amount of time (in milliseconds) the circuit stays open before allowing a
++   * single half-open probe request.
++   *
++   * Default is `30_000` (30 seconds).
++   */
++  cooldown?: number;
++
++  /**
++   * Maximum amount of concurrent half-open probe requests.
++   *
++   * Default is `1`.
++   */
++  halfOpenMaxRequests?: number;
++
++  /**
++   * Response status codes counted as circuit breaker failures.
++   *
++   * Default is `[408, 409, 425, 429, 500, 502, 503, 504]`.
++   */
++  failureStatusCodes?: number[];
++}
++
+ // --------------------------
+ // Options
+ // --------------------------
+@@ -68,6 +105,14 @@ export interface FetchOptions<R extends ResponseType = ResponseType, T = any>
+ 
+   /** Default is [408, 409, 425, 429, 500, 502, 503, 504] */
+   retryStatusCodes?: number[];
++
++  /**
++   * Opt-in per-origin circuit breaker.
++   *
++   * Set to `true` to use the default options or pass a custom
++   * {@link CircuitBreakerOptions} object.
++   */
++  circuitBreaker?: boolean | CircuitBreakerOptions;
+ }
+ 
+ export interface ResolvedFetchOptions<
+@@ -159,7 +204,7 @@ export interface IFetchError<T = any> extends Error {
+ 
+ export type Fetch = typeof globalThis.fetch;
+ 
+-export type FetchRequest = RequestInfo;
++export type FetchRequest = RequestInfo | URL;
+ 
+ export interface SearchParameters {
+   [key: string]: any;
+diff --git a/test/circuit-breaker.test.ts b/test/circuit-breaker.test.ts
+new file mode 100644
+index 0000000..c15e950
+--- /dev/null
++++ b/test/circuit-breaker.test.ts
+@@ -0,0 +1,646 @@
++import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
++import { createFetch } from "../src/index.ts";
++import type { $Fetch, FetchOptions } from "../src/index.ts";
++
++const originA = "http://api-a.test";
++const originB = "http://api-b.test";
++
++const json = (body: any, status = 200) =>
++  new Response(JSON.stringify(body), {
++    status,
++    headers: { "content-type": "application/json" },
++  });
++
++function setup(handler: (...args: any[]) => any) {
++  const fetch = vi.fn(handler);
++  const client = createFetch({ fetch: fetch as any });
++  return { fetch, client };
++}
++
++describe("circuitBreaker", () => {
++  beforeEach(() => {
++    vi.useFakeTimers();
++  });
++  afterEach(() => {
++    vi.useRealTimers();
++  });
++
++  it("is opt-in", async () => {
++    const { fetch, client } = setup(() => json({ error: true }, 500));
++    for (let i = 0; i < 10; i++) {
++      await expect(client(`${originA}/x`, { retry: 0 })).rejects.toThrow();
++    }
++    expect(fetch).toHaveBeenCalledTimes(10);
++  });
++
++  it("opens after default threshold (5) and fast fails", async () => {
++    const { fetch, client } = setup(() => json({ error: true }, 500));
++
++    for (let i = 0; i < 5; i++) {
++      await expect(
++        client(`${originA}/x`, { circuitBreaker: true, retry: 0 })
++      ).rejects.toThrow();
++    }
++
++    await expect(
++      client(`${originA}/y`, { circuitBreaker: true })
++    ).rejects.toThrow("Circuit breaker is open");
++    expect(fetch).toHaveBeenCalledTimes(5);
++  });
++
++  it("uses custom threshold and failureStatusCodes", async () => {
++    const { fetch, client } = setup(() => json({ ok: 1 }));
++
++    const options: FetchOptions = {
++      circuitBreaker: {
++        threshold: 2,
++        cooldown: 1000,
++        failureStatusCodes: [418],
++      },
++      retry: 0,
++    };
++
++    await expect(client(`${originA}/a`, options)).resolves.toEqual({ ok: 1 });
++
++    // 500 is not a failure status (it only rejects)
++    fetch.mockImplementation(() => json({ error: true }, 500));
++    await expect(client(`${originA}/b`, options)).rejects.toThrow("500");
++    await expect(client(`${originA}/c`, options)).rejects.toThrow("500");
++    expect(fetch).toHaveBeenCalledTimes(3);
++
++    // 418 is a failure status
++    fetch.mockImplementation(() => json({ teapot: true }, 418));
++    await expect(client(`${originA}/d`, options)).rejects.toThrow("418");
++    await expect(client(`${originA}/e`, options)).rejects.toThrow("418");
++    await expect(client(`${originA}/f`, options)).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++    expect(fetch).toHaveBeenCalledTimes(5);
++  });
++
++  it("resets the streak on success", async () => {
++    const { fetch, client } = setup(() => json({ error: true }, 500));
++    const options: FetchOptions = {
++      circuitBreaker: { threshold: 3 },
++      retry: 0,
++    };
++
++    await expect(client(`${originA}/x`, options)).rejects.toThrow();
++    await expect(client(`${originA}/x`, options)).rejects.toThrow();
++
++    // success resets the streak
++    fetch.mockImplementation(() => json({ ok: 1 }));
++    await expect(client(`${originA}/x`, options)).resolves.toEqual({ ok: 1 });
++
++    fetch.mockImplementation(() => json({ error: true }, 500));
++    await expect(client(`${originA}/x`, options)).rejects.toThrow();
++    await expect(client(`${originA}/x`, options)).rejects.toThrow();
++
++    // streak is 2 < 3, so the circuit is still closed
++    await expect(client(`${originA}/x`, options)).rejects.toThrow("500");
++    expect(fetch).toHaveBeenCalledTimes(6);
++  });
++
++  it("counts network errors", async () => {
++    const { fetch, client } = setup(() => {
++      throw new TypeError("fetch failed");
++    });
++    for (let i = 0; i < 5; i++) {
++      await expect(
++        client(`${originA}/x`, { circuitBreaker: true, retry: 0 })
++      ).rejects.toThrow("fetch failed");
++    }
++    await expect(
++      client(`${originA}/x`, { circuitBreaker: true })
++    ).rejects.toThrow("Circuit breaker is open");
++    expect(fetch).toHaveBeenCalledTimes(5);
++  });
++
++  it("counts response body read errors", async () => {
++    const reused = json({ ok: 1 });
++    await reused.text();
++    const { fetch, client } = setup(() => reused);
++
++    for (let i = 0; i < 5; i++) {
++      await expect(
++        client(`${originA}/x`, { circuitBreaker: true, retry: 0 })
++      ).rejects.toThrow();
++    }
++    await expect(
++      client(`${originA}/x`, { circuitBreaker: true })
++    ).rejects.toThrow("Circuit breaker is open");
++    expect(fetch).toHaveBeenCalledTimes(5);
++  });
++
++  it("counts parseResponse errors and does not retry them", async () => {
++    const parseResponse = vi.fn(() => {
++      throw new Error("boom parse");
++    });
++    const { fetch, client } = setup(() => json({ ok: 1 }));
++    for (let i = 0; i < 5; i++) {
++      await expect(
++        client(`${originA}/x`, {
++          circuitBreaker: true,
++          parseResponse,
++          retry: 3,
++        })
++      ).rejects.toThrow("boom parse");
++    }
++    expect(parseResponse).toHaveBeenCalledTimes(5);
++    expect(fetch).toHaveBeenCalledTimes(5);
++    await expect(
++      client(`${originA}/x`, { circuitBreaker: true })
++    ).rejects.toThrow("Circuit breaker is open");
++  });
++
++  it("counts hook errors", async () => {
++    // onResponse
++    {
++      const { fetch, client } = setup(() => json({ ok: 1 }));
++      for (let i = 0; i < 3; i++) {
++        await expect(
++          client(`${originA}/x`, {
++            circuitBreaker: { threshold: 3 },
++            retry: 0,
++            onResponse: () => {
++              throw new Error("boom onResponse");
++            },
++          })
++        ).rejects.toThrow("boom onResponse");
++      }
++      await expect(
++        client(`${originA}/x`, { circuitBreaker: { threshold: 3 } })
++      ).rejects.toThrow("Circuit breaker is open");
++      expect(fetch).toHaveBeenCalledTimes(3);
++    }
++    // onResponseError
++    {
++      const { fetch, client } = setup(() => json({ error: 1 }, 403));
++      for (let i = 0; i < 3; i++) {
++        await expect(
++          client(`${originA}/x`, {
++            circuitBreaker: { threshold: 3, failureStatusCodes: [403] },
++            retry: 0,
++            onResponseError: () => {
++              throw new Error("boom onResponseError");
++            },
++          })
++        ).rejects.toThrow("boom onResponseError");
++      }
++      await expect(
++        client(`${originA}/x`, {
++          circuitBreaker: { threshold: 3, failureStatusCodes: [403] },
++        })
++      ).rejects.toThrow("Circuit breaker is open");
++      expect(fetch).toHaveBeenCalledTimes(3);
++    }
++    // onRequestError
++    {
++      const { fetch, client } = setup(() => {
++        throw new TypeError("fetch failed");
++      });
++      for (let i = 0; i < 3; i++) {
++        await expect(
++          client(`${originA}/x`, {
++            circuitBreaker: { threshold: 3 },
++            retry: 0,
++            onRequestError: () => {
++              throw new Error("boom onRequestError");
++            },
++          })
++        ).rejects.toThrow("boom onRequestError");
++      }
++      await expect(
++        client(`${originA}/x`, { circuitBreaker: { threshold: 3 } })
++      ).rejects.toThrow("Circuit breaker is open");
++      expect(fetch).toHaveBeenCalledTimes(3);
++    }
++  });
++
++  it("counts listed status failures with ignoreResponseError", async () => {
++    const { fetch, client } = setup(() => json({ error: true }, 500));
++    for (let i = 0; i < 5; i++) {
++      await expect(
++        client(`${originA}/x`, {
++          circuitBreaker: { threshold: 5 },
++          retry: 0,
++          ignoreResponseError: true,
++        })
++      ).resolves.toEqual({ error: true });
++    }
++    await expect(
++      client(`${originA}/x`, { circuitBreaker: { threshold: 5 } })
++    ).rejects.toThrow("Circuit breaker is open");
++    expect(fetch).toHaveBeenCalledTimes(5);
++  });
++
++  it("does not count non-listed error statuses", async () => {
++    const { fetch, client } = setup(() => json({ error: true }, 403));
++    const options = { circuitBreaker: { threshold: 2 }, retry: 0 } as const;
++    for (let i = 0; i < 5; i++) {
++      await expect(client(`${originA}/x`, options)).rejects.toThrow();
++    }
++    expect(fetch).toHaveBeenCalledTimes(5);
++  });
++
++  it("non-listed statuses do not reset the streak", async () => {
++    const responses = [500, 403, 500];
++    let index = 0;
++    const { fetch, client } = setup(() =>
++      json({ error: true }, responses[index++])
++    );
++    const options = { circuitBreaker: { threshold: 2 }, retry: 0 } as const;
++
++    await expect(client(`${originA}/x`, options)).rejects.toThrow(); // failure 1
++    await expect(client(`${originA}/x`, options)).rejects.toThrow(); // neutral
++    await expect(client(`${originA}/x`, options)).rejects.toThrow(); // failure 2 -> open
++    await expect(client(`${originA}/x`, options)).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++    expect(fetch).toHaveBeenCalledTimes(3);
++  });
++
++  it("records exactly one failure per logical request with retries", async () => {
++    const { fetch, client } = setup(() => json({ error: true }, 500));
++    const options = {
++      circuitBreaker: { threshold: 2 },
++      retry: 2,
++    } as const;
++
++    await expect(client(`${originA}/x`, options)).rejects.toThrow();
++    expect(fetch).toHaveBeenCalledTimes(3);
++
++    await expect(client(`${originA}/x`, options)).rejects.toThrow();
++    expect(fetch).toHaveBeenCalledTimes(6);
++
++    await expect(client(`${originA}/x`, options)).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++    expect(fetch).toHaveBeenCalledTimes(6);
++  });
++
++  it("counts network errors once per logical request with retries", async () => {
++    const { fetch, client } = setup(() => {
++      throw new TypeError("fetch failed");
++    });
++    const options: FetchOptions = {
++      circuitBreaker: { threshold: 2 },
++      retry: 1,
++    };
++
++    await expect(client(`${originA}/x`, options)).rejects.toThrow(
++      "fetch failed"
++    );
++    expect(fetch).toHaveBeenCalledTimes(2);
++
++    await expect(client(`${originA}/x`, options)).rejects.toThrow(
++      "fetch failed"
++    );
++    expect(fetch).toHaveBeenCalledTimes(4);
++
++    await expect(client(`${originA}/x`, options)).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++    expect(fetch).toHaveBeenCalledTimes(4);
++  });
++
++  it("applies to `raw` requests and uses the default cooldown", async () => {
++    const { fetch, client } = setup(() => json({ error: true }, 503));
++    for (let i = 0; i < 5; i++) {
++      await expect(
++        client.raw(`${originA}/x`, { circuitBreaker: true, retry: 0 })
++      ).rejects.toThrow();
++    }
++    await expect(
++      client.raw(`${originA}/x`, { circuitBreaker: true })
++    ).rejects.toThrow("Circuit breaker is open");
++    expect(fetch).toHaveBeenCalledTimes(5);
++
++    // default cooldown is 30 seconds
++    vi.advanceTimersByTime(29_999);
++    await expect(
++      client.raw(`${originA}/x`, { circuitBreaker: true })
++    ).rejects.toThrow("Circuit breaker is open");
++    expect(fetch).toHaveBeenCalledTimes(5);
++
++    vi.advanceTimersByTime(1);
++    await expect(
++      client.raw(`${originA}/x`, { circuitBreaker: true, retry: 0 })
++    ).rejects.toThrow("503");
++    expect(fetch).toHaveBeenCalledTimes(6);
++  });
++
++  it("blocked requests skip fetch but still run pre-fetch hooks", async () => {
++    const { fetch, client } = setup(() => json({ error: true }, 500));
++    const onRequest = vi.fn();
++    const onResponse = vi.fn();
++    const options: FetchOptions = {
++      circuitBreaker: { threshold: 1, cooldown: 1000 },
++      retry: 0,
++      onRequest,
++      onResponse,
++    };
++
++    await expect(client(`${originA}/x`, options)).rejects.toThrow("500");
++    expect(fetch).toHaveBeenCalledTimes(1);
++
++    await expect(client(`${originA}/x`, options)).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++    expect(fetch).toHaveBeenCalledTimes(1);
++    expect(onRequest).toHaveBeenCalledTimes(2);
++    expect(onResponse).toHaveBeenCalledTimes(1);
++  });
++
++  it("supports defaults and inherits them in derived clients", async () => {
++    const { fetch } = setup(() => json({ error: true }, 500));
++    const withDefaults = createFetch({
++      fetch: fetch as any,
++      defaults: { circuitBreaker: { threshold: 2 }, retry: 0 },
++    });
++    const child = withDefaults.create({});
++
++    await withDefaults(`${originA}/x`).catch(() => {});
++    await child(`${originA}/y`).catch(() => {});
++    await expect(child(`${originA}/z`)).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++    expect(fetch).toHaveBeenCalledTimes(2);
++  });
++
++  it("keeps state isolated between separate clients", async () => {
++    const fetch = vi.fn(() => Promise.resolve(json({ error: true }, 500)));
++    const first = createFetch({ fetch: fetch as any });
++    const second = createFetch({ fetch: fetch as any });
++    const options: FetchOptions = {
++      circuitBreaker: { threshold: 1 },
++      retry: 0,
++    };
++
++    await expect(first(`${originA}/x`, options)).rejects.toThrow("500");
++    await expect(first(`${originA}/x`, options)).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++    // other client instances are not affected
++    await expect(second(`${originA}/x`, options)).rejects.toThrow("500");
++  });
++
++  it("keys state by origin", async () => {
++    const { fetch, client } = setup(() => json({ error: true }, 500));
++    const options = { circuitBreaker: { threshold: 2 }, retry: 0 } as const;
++
++    await client(`${originA}/1`, options).catch(() => {});
++    await client(`${originB}/1`, options).catch(() => {});
++    await client(`${originA}/2`, options).catch(() => {});
++
++    // origin A reached the threshold, origin B did not
++    await expect(client(`${originA}/3`, options)).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++    await expect(client(`${originB}/2`, options)).rejects.toThrow("500");
++    expect(fetch).toHaveBeenCalledTimes(4);
++  });
++
++  it("resolves relative requests with baseURL", async () => {
++    const { fetch, client } = setup(() => json({ error: true }, 500));
++    const options = {
++      circuitBreaker: { threshold: 2 },
++      retry: 0,
++      baseURL: originA,
++    } as const;
++
++    await client("/a", options).catch(() => {});
++    await client("/b", options).catch(() => {});
++    await expect(client("/c", options)).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++    expect(fetch).toHaveBeenCalledTimes(2);
++  });
++
++  it("supports string, URL and Request inputs", async () => {
++    const { fetch, client } = setup(() => json({ error: true }, 500));
++    const options = { circuitBreaker: { threshold: 3 }, retry: 0 } as const;
++
++    await client(`${originA}/a`, options).catch(() => {});
++    await client(new URL(`${originA}/b`), options).catch(() => {});
++    await client(new Request(`${originA}/c`), options).catch(() => {});
++
++    await expect(client(`${originA}/d`, options)).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++    expect(fetch).toHaveBeenCalledTimes(3);
++  });
++
++  it("keys state by the request after onRequest mutation", async () => {
++    const { fetch, client } = setup(() => json({ error: true }, 500));
++    const options: FetchOptions = {
++      circuitBreaker: { threshold: 2 },
++      retry: 0,
++      onRequest(ctx) {
++        ctx.request = `${originA}/rewritten`;
++      },
++    };
++
++    // both requests are keyed by the mutated origin
++    await client("/one", options).catch(() => {});
++    await client(new URL(`${originB}/two`), options).catch(() => {});
++    expect(fetch).toHaveBeenCalledTimes(2);
++
++    await expect(client(`${originB}/three`, options)).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++  });
++
++  it("shares state between derived clients", async () => {
++    const { fetch, client } = setup(() => json({ error: true }, 500));
++    const child: $Fetch = client.create({ retry: 0 });
++    const options = { circuitBreaker: { threshold: 2 } } as const;
++
++    await client(`${originA}/x`, { ...options, retry: 0 }).catch(() => {});
++    await child(`${originA}/y`, { ...options, retry: 0 }).catch(() => {});
++    await expect(child(`${originA}/z`, options)).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++    await expect(client(`${originA}/z`, options)).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++    expect(fetch).toHaveBeenCalledTimes(2);
++  });
++
++  it("half-open probe closes the circuit after cooldown", async () => {
++    let failing = true;
++    const { fetch, client } = setup(() =>
++      failing ? json({ error: true }, 500) : json({ ok: 1 })
++    );
++    const options = {
++      circuitBreaker: { threshold: 2, cooldown: 1000 },
++      retry: 0,
++    } as const;
++
++    await client(`${originA}/x`, options).catch(() => {});
++    await client(`${originA}/x`, options).catch(() => {});
++    expect(fetch).toHaveBeenCalledTimes(2);
++
++    await expect(client(`${originA}/x`, options)).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++    expect(fetch).toHaveBeenCalledTimes(2);
++
++    vi.advanceTimersByTime(999);
++    await expect(client(`${originA}/x`, options)).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++    expect(fetch).toHaveBeenCalledTimes(2);
++
++    vi.advanceTimersByTime(1);
++    failing = false;
++    await expect(client(`${originA}/x`, options)).resolves.toEqual({ ok: 1 });
++    expect(fetch).toHaveBeenCalledTimes(3);
++
++    // circuit is closed again
++    await expect(client(`${originA}/x`, options)).resolves.toEqual({ ok: 1 });
++    expect(fetch).toHaveBeenCalledTimes(4);
++  });
++
++  it("half-open failure restarts the cooldown", async () => {
++    let failing = true;
++    const { fetch, client } = setup(() =>
++      failing ? json({ error: true }, 500) : json({ ok: 1 })
++    );
++    const options = {
++      circuitBreaker: { threshold: 1, cooldown: 1000 },
++      retry: 0,
++    } as const;
++
++    await client(`${originA}/x`, options).catch(() => {});
++    expect(fetch).toHaveBeenCalledTimes(1);
++
++    vi.advanceTimersByTime(1000);
++    await expect(client(`${originA}/x`, options)).rejects.toThrow("500");
++    expect(fetch).toHaveBeenCalledTimes(2);
++
++    // cooldown restarts from the failed probe
++    vi.advanceTimersByTime(999);
++    await expect(client(`${originA}/x`, options)).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++    expect(fetch).toHaveBeenCalledTimes(2);
++
++    vi.advanceTimersByTime(1);
++    failing = false;
++    await expect(client(`${originA}/x`, options)).resolves.toEqual({ ok: 1 });
++    expect(fetch).toHaveBeenCalledTimes(3);
++  });
++
++  it("allows only halfOpenMaxRequests concurrent probes", async () => {
++    let failing = true;
++    const pending: (() => void)[] = [];
++    const fetch = vi.fn(() =>
++      failing
++        ? Promise.resolve(json({ error: true }, 500))
++        : new Promise((resolve) => {
++            pending.push(() => resolve(json({ ok: 1 })));
++          })
++    );
++    const client = createFetch({ fetch: fetch as any });
++    const options: FetchOptions = {
++      circuitBreaker: {
++        threshold: 1,
++        cooldown: 1000,
++        halfOpenMaxRequests: 2,
++      },
++      retry: 0,
++    };
++
++    await expect(client(`${originA}/x`, options)).rejects.toThrow("500");
++    expect(fetch).toHaveBeenCalledTimes(1);
++
++    vi.advanceTimersByTime(1000);
++    failing = false;
++
++    const first = client(`${originA}/x`, options).catch((error) => error);
++    const second = client(`${originA}/x`, options).catch((error) => error);
++    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
++
++    // no more probe slots
++    await expect(client(`${originA}/x`, options)).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++    expect(fetch).toHaveBeenCalledTimes(3);
++
++    for (const resolve of pending.splice(0)) {
++      resolve();
++    }
++    await expect(first).resolves.toEqual({ ok: 1 });
++    await expect(second).resolves.toEqual({ ok: 1 });
++
++    // circuit is closed again
++    failing = true;
++    expect(fetch).toHaveBeenCalledTimes(3);
++  });
++
++  it("half-open neutral status does not close the circuit", async () => {
++    let status = 500;
++    const { fetch, client } = setup(() => json({ error: true }, status));
++    const options = {
++      circuitBreaker: { threshold: 1, cooldown: 1000 },
++      retry: 0,
++    } as const;
++
++    await client(`${originA}/x`, options).catch(() => {});
++    vi.advanceTimersByTime(1000);
++
++    // probe with a non-listed status
++    status = 403;
++    await expect(client(`${originA}/x`, options)).rejects.toThrow("403");
++    expect(fetch).toHaveBeenCalledTimes(2);
++
++    // still half-open: a new probe is allowed
++    status = 200;
++    await expect(client(`${originA}/x`, options)).resolves.toEqual({
++      error: true,
++    });
++    expect(fetch).toHaveBeenCalledTimes(3);
++  });
++
++  it("keeps the probe slot during retries", async () => {
++    let hangProbe: ((resolve: () => void) => void) | undefined;
++    const fetch = vi.fn(() => {
++      if (hangProbe) {
++        const take = hangProbe;
++        hangProbe = undefined;
++        return new Promise((resolve) => {
++          take(() => resolve(json({ error: true }, 500)));
++        });
++      }
++      return Promise.resolve(json({ error: true }, 500));
++    });
++    const client = createFetch({ fetch: fetch as any });
++    const options: FetchOptions = {
++      circuitBreaker: { threshold: 1, cooldown: 1000 },
++      retry: 3,
++    };
++
++    await client(`${originA}/x`, options).catch(() => {});
++    expect(fetch).toHaveBeenCalledTimes(4);
++
++    vi.advanceTimersByTime(1000);
++    let release: (() => void) | undefined;
++    hangProbe = (resolve) => {
++      release = resolve;
++    };
++    const first = client(`${originA}/x`, options).catch((error) => error);
++    // first attempt of the probe is in flight
++    expect(fetch).toHaveBeenCalledTimes(5);
++
++    // the probe slot is held for the whole logical request (including retries)
++    await expect(client(`${originA}/x`, options)).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++    expect(fetch).toHaveBeenCalledTimes(5);
++
++    release!();
++    await first;
++    expect(fetch).toHaveBeenCalledTimes(8);
++  });
++});
+diff --git a/test/index.test.ts b/test/index.test.ts
+index 5ac20b0..c857d02 100644
+--- a/test/index.test.ts
++++ b/test/index.test.ts
+@@ -506,14 +506,15 @@ describe("ofetch", () => {
+   });
+ 
+   it("default fetch options", async () => {
+-    await $fetch("https://jsonplaceholder.typicode.com/todos/1", {});
++    // Uses the local test server to avoid requiring network access
++    await $fetch(getURL("ok"), {});
+     expect(fetch).toHaveBeenCalledOnce();
+     const options = fetch.mock.calls[0][1];
+     expect(options).toStrictEqual({
+       headers: expect.any(Headers),
+     });
+     fetch.mockReset();
+-    await $fetch("https://jsonplaceholder.typicode.com/todos/1", {
++    await $fetch(getURL("ok"), {
+       timeout: 10_000,
+     });
+     expect(fetch).toHaveBeenCalledOnce();

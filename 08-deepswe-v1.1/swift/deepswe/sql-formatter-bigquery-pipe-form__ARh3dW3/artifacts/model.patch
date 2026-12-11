@@ -1,0 +1,469 @@
+diff --git a/src/formatter/ExpressionFormatter.ts b/src/formatter/ExpressionFormatter.ts
+index a306e22f..7230b807 100644
+--- a/src/formatter/ExpressionFormatter.ts
++++ b/src/formatter/ExpressionFormatter.ts
+@@ -11,6 +11,7 @@ import {
+   BetweenPredicateNode,
+   SetOperationNode,
+   ClauseNode,
++  PipeClauseNode,
+   FunctionCallNode,
+   LimitClauseNode,
+   NodeType,
+@@ -118,6 +119,8 @@ export default class ExpressionFormatter {
+         return this.formatCaseElse(node);
+       case NodeType.clause:
+         return this.formatClause(node);
++      case NodeType.pipe_clause:
++        return this.formatPipeClause(node);
+       case NodeType.set_operation:
+         return this.formatSetOperation(node);
+       case NodeType.limit_clause:
+@@ -247,6 +250,44 @@ export default class ExpressionFormatter {
+     this.layout = this.formatSubExpression(node.result);
+   }
+ 
++  // Formats a single step of BigQuery pipe syntax:
++  //
++  //    |> <clause keyword> ...
++  //
++  // The |> operator and the clause keyword always stay on the same line,
++  // at the base indentation level. The clause body is either placed on the
++  // same line (like with LIMIT and JOIN) or on the next line, indented
++  // one level deeper (like with WHERE and SELECT).
++  private formatPipeClause(node: PipeClauseNode) {
++    this.layout.add(WS.NEWLINE, WS.INDENT, node.pipeOperator, WS.SPACE);
++
++    if (this.isOnelinePipeClause(node)) {
++      this.layout.add(this.showKw(node.nameKw), WS.SPACE);
++      this.layout = this.formatSubExpression(node.children);
++    } else {
++      this.layout.add(this.showKw(node.nameKw), WS.NEWLINE);
++      this.layout.indentation.increaseTopLevel();
++      this.layout.add(WS.INDENT);
++      this.layout = this.formatSubExpression(node.children);
++      if (node.subClause) {
++        // Sub-clause (like GROUP BY inside AGGREGATE) gets yet another
++        // level of indentation, on top of the pipe clause body.
++        this.formatNode(node.subClause);
++      }
++      this.layout.indentation.decreaseTopLevel();
++    }
++  }
++
++  // Pipe operators like LIMIT, JOIN and AS keep their body
++  // on the same line with the keyword.
++  private isOnelinePipeClause(node: PipeClauseNode): boolean {
++    return (
++      node.nameKw.tokenType === TokenType.LIMIT ||
++      node.nameKw.tokenType === TokenType.RESERVED_JOIN ||
++      node.nameKw.text === 'AS'
++    );
++  }
++
+   private formatClause(node: ClauseNode) {
+     if (this.isOnelineClause(node)) {
+       this.formatClauseInOnelineStyle(node);
+diff --git a/src/languages/bigquery/bigquery.formatter.ts b/src/languages/bigquery/bigquery.formatter.ts
+index 39895101..6806f201 100644
+--- a/src/languages/bigquery/bigquery.formatter.ts
++++ b/src/languages/bigquery/bigquery.formatter.ts
+@@ -190,6 +190,7 @@ export const bigquery: DialectOptions = {
+     variableTypes: [{ regex: String.raw`@@\w+` }],
+     lineCommentTypes: ['--', '#'],
+     operators: ['&', '|', '^', '~', '>>', '<<', '||', '=>'],
++    pipeSyntax: true,
+     postProcess,
+   },
+   formatOptions: {
+@@ -199,9 +200,89 @@ export const bigquery: DialectOptions = {
+ };
+ 
+ function postProcess(tokens: Token[]): Token[] {
+-  return detectArraySubscripts(combineParameterizedTypes(tokens));
++  return detectArraySubscripts(combineParameterizedTypes(detectPipeClauses(tokens)));
+ }
+ 
++// Pipe-exclusive clause keywords, which only act as clauses
++// when they follow the |> pipe operator.
++// See: https://cloud.google.com/bigquery/docs/reference/standard-sql/pipe-syntax
++const pipeOnlyClauseKeywords = ['AGGREGATE', 'EXTEND', 'PIVOT', 'UNPIVOT', 'RENAME'];
++
++// Converts pipe clauses to structured tokens:
++// - Pipe-exclusive keywords like AGGREGATE and EXTEND (which are plain
++//   identifiers everywhere else) become reserved clauses when following |>
++// - GROUP BY inside AGGREGATE becomes a sub-clause of the pipe clause
++function detectPipeClauses(tokens: Token[]): Token[] {
++  const result = [...tokens];
++  for (let i = 0; i < result.length; i++) {
++    if (result[i].type !== TokenType.RESERVED_PIPE) {
++      continue;
++    }
++    const keywordIndex = nextSignificantTokenIndex(result, i);
++    const keyword = result[keywordIndex];
++    if (keyword && pipeOnlyClauseKeywords.includes(keyword.text.toUpperCase())) {
++      result[keywordIndex] = {
++        ...keyword,
++        type: TokenType.RESERVED_CLAUSE,
++        text: keyword.text.toUpperCase(),
++      };
++    }
++    if (result[keywordIndex]?.text === 'AGGREGATE') {
++      const groupByIndex = findPipeSubClauseIndex(result, keywordIndex);
++      if (groupByIndex >= 0) {
++        result[groupByIndex] = {
++          ...result[groupByIndex],
++          type: TokenType.RESERVED_PIPE_SUB_CLAUSE,
++        };
++      }
++    }
++  }
++  return result;
++}
++
++// Index of the next non-comment token (or -1 when there is none)
++function nextSignificantTokenIndex(tokens: Token[], index: number): number {
++  for (let i = index + 1; i < tokens.length; i++) {
++    if (!isComment(tokens[i])) {
++      return i;
++    }
++  }
++  return -1;
++}
++
++// Finds the GROUP BY token inside the same pipe step, or -1 when there is none
++function findPipeSubClauseIndex(tokens: Token[], index: number): number {
++  let parenthesisLevel = 0;
++  for (let i = index + 1; i < tokens.length; i++) {
++    const token = tokens[i];
++    switch (token.type) {
++      case TokenType.OPEN_PAREN:
++        parenthesisLevel++;
++        break;
++      case TokenType.CLOSE_PAREN:
++        parenthesisLevel--;
++        break;
++      case TokenType.DELIMITER:
++        return -1; // end of statement
++      case TokenType.RESERVED_PIPE:
++      case TokenType.EOF:
++        return -1; // end of the pipe step
++      default:
++        if (token.type === TokenType.RESERVED_CLAUSE && token.text === 'GROUP BY') {
++          if (parenthesisLevel === 0) {
++            return i;
++          }
++        }
++    }
++  }
++  return -1;
++}
++
++const isComment = (token: Token): boolean =>
++  token.type === TokenType.BLOCK_COMMENT ||
++  token.type === TokenType.LINE_COMMENT ||
++  token.type === TokenType.DISABLE_COMMENT;
++
+ // Converts OFFSET token inside array from RESERVED_CLAUSE to RESERVED_FUNCTION_NAME
+ // See: https://cloud.google.com/bigquery/docs/reference/standard-sql/functions-and-operators#array_subscript_operator
+ function detectArraySubscripts(tokens: Token[]) {
+diff --git a/src/lexer/Tokenizer.ts b/src/lexer/Tokenizer.ts
+index ba761de0..bded1143 100644
+--- a/src/lexer/Tokenizer.ts
++++ b/src/lexer/Tokenizer.ts
+@@ -185,6 +185,10 @@ export default class Tokenizer {
+         type: TokenType.CLOSE_PAREN,
+         regex: regex.parenthesis('close', cfg.extraParens),
+       },
++      {
++        type: TokenType.RESERVED_PIPE,
++        regex: cfg.pipeSyntax ? /\|>/uy : undefined,
++      },
+       {
+         type: TokenType.OPERATOR,
+         regex: regex.operator([
+diff --git a/src/lexer/TokenizerOptions.ts b/src/lexer/TokenizerOptions.ts
+index 7be5ac04..889c202f 100644
+--- a/src/lexer/TokenizerOptions.ts
++++ b/src/lexer/TokenizerOptions.ts
+@@ -64,6 +64,8 @@ export interface TokenizerOptions {
+   reservedSetOperations: string[];
+   // Various joins like LEFT OUTER JOIN
+   reservedJoins: string[];
++  // True to support pipe syntax, where clauses are chained with the |> operator
++  pipeSyntax?: boolean;
+   // These are essentially multi-word sequences of keywords,
+   // that we prioritize over all other keywords (RESERVED_* tokens)
+   reservedKeywordPhrases?: string[];
+diff --git a/src/lexer/token.ts b/src/lexer/token.ts
+index 345a46e2..4423a6fa 100644
+--- a/src/lexer/token.ts
++++ b/src/lexer/token.ts
+@@ -12,6 +12,8 @@ export enum TokenType {
+   RESERVED_DATA_TYPE_PHRASE = 'RESERVED_DATA_TYPE_PHRASE',
+   RESERVED_SET_OPERATION = 'RESERVED_SET_OPERATION',
+   RESERVED_CLAUSE = 'RESERVED_CLAUSE',
++  RESERVED_PIPE = 'RESERVED_PIPE', // The |> pipe operator of BigQuery pipe syntax
++  RESERVED_PIPE_SUB_CLAUSE = 'RESERVED_PIPE_SUB_CLAUSE', // Sub-clause inside a pipe clause (e.g. GROUP BY inside AGGREGATE)
+   RESERVED_SELECT = 'RESERVED_SELECT',
+   RESERVED_JOIN = 'RESERVED_JOIN',
+   ARRAY_IDENTIFIER = 'ARRAY_IDENTIFIER', // IDENTIFIER token in front of [
+diff --git a/src/parser/ast.ts b/src/parser/ast.ts
+index 39616421..d702a423 100644
+--- a/src/parser/ast.ts
++++ b/src/parser/ast.ts
+@@ -3,6 +3,7 @@ import { TokenType } from '../lexer/token.js';
+ export enum NodeType {
+   statement = 'statement',
+   clause = 'clause',
++  pipe_clause = 'pipe_clause',
+   set_operation = 'set_operation',
+   function_call = 'function_call',
+   parameterized_data_type = 'parameterized_data_type',
+@@ -44,6 +45,17 @@ export interface ClauseNode extends BaseNode {
+   children: AstNode[];
+ }
+ 
++// A single step of BigQuery pipe syntax: |> <clause keyword> <body>
++export interface PipeClauseNode extends BaseNode {
++  type: NodeType.pipe_clause;
++  // The |> operator
++  pipeOperator: string;
++  nameKw: KeywordNode;
++  children: AstNode[];
++  // Optional sub-clause nested inside the pipe clause (e.g. GROUP BY inside AGGREGATE)
++  subClause?: ClauseNode;
++}
++
+ export interface SetOperationNode extends BaseNode {
+   type: NodeType.set_operation;
+   nameKw: KeywordNode;
+@@ -189,6 +201,7 @@ export type CommentNode = LineCommentNode | BlockCommentNode | DisableCommentNod
+ 
+ export type AstNode =
+   | ClauseNode
++  | PipeClauseNode
+   | SetOperationNode
+   | FunctionCallNode
+   | ParameterizedDataTypeNode
+diff --git a/src/parser/grammar.ne b/src/parser/grammar.ne
+index 6b4cef14..3312b442 100644
+--- a/src/parser/grammar.ne
++++ b/src/parser/grammar.ne
+@@ -97,7 +97,8 @@ clause ->
+   ( limit_clause
+   | select_clause
+   | other_clause
+-  | set_operation ) {% unwrap %}
++  | set_operation
++  | pipe_clause ) {% unwrap %}
+ 
+ limit_clause -> %LIMIT _ expression_chain_ (%COMMA free_form_sql:+):? {%
+   ([limitToken, _, exp1, optional]) => {
+@@ -154,6 +155,36 @@ set_operation -> %RESERVED_SET_OPERATION free_form_sql:* {%
+   })
+ %}
+ 
++# A single step of BigQuery pipe syntax: |> <clause> ...
++pipe_clause -> %RESERVED_PIPE _ pipe_clause_name free_form_sql:* pipe_sub_clause:? {%
++  ([pipeToken, _, nameToken, children, subClause]) => ({
++    type: NodeType.pipe_clause,
++    pipeOperator: pipeToken.text,
++    nameKw: addComments(toKeywordNode(nameToken), { leading: _ }),
++    children,
++    ...(subClause ? { subClause } : {}),
++  })
++%}
++
++# The clause keyword that follows the |> pipe operator
++pipe_clause_name ->
++  ( %RESERVED_CLAUSE
++  | %RESERVED_SELECT
++  | %RESERVED_SET_OPERATION
++  | %RESERVED_KEYWORD
++  | %RESERVED_KEYWORD_PHRASE
++  | %LIMIT
++  | %RESERVED_JOIN ) {% ([[token]]) => token %}
++
++# Sub-clause nested inside a pipe clause, e.g. GROUP BY inside AGGREGATE
++pipe_sub_clause -> %RESERVED_PIPE_SUB_CLAUSE free_form_sql:* {%
++  ([nameToken, children]) => ({
++    type: NodeType.clause,
++    nameKw: toKeywordNode(nameToken),
++    children,
++  })
++%}
++
+ expression_chain_ -> expression_with_comments_:+ {% id %}
+ 
+ expression_chain -> expression _expression_with_comments:* {%
+diff --git a/test/bigquery.test.ts b/test/bigquery.test.ts
+index 596cd884..03f236d4 100644
+--- a/test/bigquery.test.ts
++++ b/test/bigquery.test.ts
+@@ -601,4 +601,165 @@ describe('BigQueryFormatter', () => {
+       expect(format(input, { linesBetweenQueries: 0 })).toBe(input);
+     });
+   });
++
++  describe('BigQuery pipe syntax', () => {
++    it(`Formats pipe query with simple clauses`, () => {
++      const input = `FROM mytable |> WHERE x > 100 |> SELECT a, b |> ORDER BY a |> LIMIT 10`;
++      const expected = dedent`
++        FROM
++          mytable
++        |> WHERE
++          x > 100
++        |> SELECT
++          a,
++          b
++        |> ORDER BY
++          a
++        |> LIMIT 10`;
++      expect(format(input)).toBe(expected);
++    });
++
++    it(`Formats pipe-exclusive clauses`, () => {
++      const input = dedent`
++        FROM mytable
++        |> AGGREGATE COUNT(*) GROUP BY product
++        |> EXTEND total_cost AS price * quantity
++        |> SET price = price * 0.9
++        |> DROP discount
++        |> AS discounted`;
++      const expected = dedent`
++        FROM
++          mytable
++        |> AGGREGATE
++          COUNT(*)
++          GROUP BY
++            product
++        |> EXTEND
++          total_cost AS price * quantity
++        |> SET
++          price = price * 0.9
++        |> DROP
++          discount
++        |> AS discounted`;
++      expect(format(input)).toBe(expected);
++    });
++
++    it(`Formats one-line pipe clauses on the same line with the keyword`, () => {
++      const input = `FROM t1 |> JOIN t2 ON t1.x = t2.x |> LEFT OUTER JOIN t3 USING (x) |> AS foo |> LIMIT 100`;
++      const expected = dedent`
++        FROM
++          t1
++        |> JOIN t2 ON t1.x = t2.x
++        |> LEFT OUTER JOIN t3 USING (x)
++        |> AS foo
++        |> LIMIT 100`;
++      expect(format(input)).toBe(expected);
++    });
++
++    it(`Formats AGGREGATE without GROUP BY`, () => {
++      const input = `FROM t |> AGGREGATE SUM(price) AS total`;
++      const expected = dedent`
++        FROM
++          t
++        |> AGGREGATE
++          SUM(price) AS total`;
++      expect(format(input)).toBe(expected);
++    });
++
++    it(`Formats pipe query nested inside parenthesis`, () => {
++      const input = `SELECT * FROM (FROM mytable |> WHERE x > 1 |> SELECT a) AS sub`;
++      const expected = dedent`
++        SELECT
++          *
++        FROM
++          (
++            FROM
++              mytable
++            |> WHERE
++              x > 1
++            |> SELECT
++              a
++          ) AS sub`;
++      expect(format(input)).toBe(expected);
++    });
++
++    it(`Attaches semicolon after the last pipe step`, () => {
++      const input = `FROM t |> WHERE x |> SELECT a;`;
++      const expected = dedent`
++        FROM
++          t
++        |> WHERE
++          x
++        |> SELECT
++          a;`;
++      expect(format(input)).toBe(expected);
++    });
++
++    it(`Formats pipe and traditional queries independently`, () => {
++      const input = `FROM t |> SELECT a; SELECT b FROM u;`;
++      const expected = dedent`
++        FROM
++          t
++        |> SELECT
++          a;
++
++        SELECT
++          b
++        FROM
++          u;`;
++      expect(format(input, { linesBetweenQueries: 1 })).toBe(expected);
++    });
++
++    it(`Treats |> as a single operator, not as bitwise OR and greater-than`, () => {
++      const input = `SELECT a | b, c > d FROM t`;
++      const expected = dedent`
++        SELECT
++          a | b,
++          c > d
++        FROM
++          t`;
++      expect(format(input)).toBe(expected);
++    });
++
++    it(`Keeps pipe keywords outside of pipe syntax as identifiers`, () => {
++      const input = `SELECT aggregate, extend FROM t`;
++      const expected = dedent`
++        SELECT
++          aggregate,
++          extend
++        FROM
++          t`;
++      expect(format(input)).toBe(expected);
++    });
++
++    it(`Applies keywordCase to pipe keywords`, () => {
++      const input = `from t |> aggregate count(*) group by a |> extend 1 as x |> as y |> limit 3`;
++      const expected = dedent`
++        FROM
++          t
++        |> AGGREGATE
++          count(*)
++          GROUP BY
++            a
++        |> EXTEND
++          1 AS x
++        |> AS y
++        |> LIMIT 3`;
++      expect(format(input, { keywordCase: 'upper' })).toBe(expected);
++    });
++
++    it(`Preserves pipe keywords in raw case`, () => {
++      const input = `from t |> Aggregate count(*) Group By a |> Extend 1 as x`;
++      const expected = dedent`
++        from
++          t
++        |> Aggregate
++          count(*)
++          Group By
++            a
++        |> Extend
++          1 as x`;
++      expect(format(input)).toBe(expected);
++    });
++  });
+ });

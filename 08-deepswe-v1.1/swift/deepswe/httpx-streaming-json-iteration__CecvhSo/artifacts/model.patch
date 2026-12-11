@@ -1,0 +1,965 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 57fa44b..9118ccd 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -13,6 +13,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
+ ### Added
+ 
+ * Expose `FunctionAuth` from the public API. (#3699)
++* Add `response.iter_json()` and `response.aiter_json()` for streaming JSON
++  values, supporting the `application/json`, `application/*+json`,
++  `application/ndjson`, `application/x-ndjson`, and `application/json-seq`
++  content types.
+ 
+ ## 0.28.1 (6th December, 2024)
+ 
+diff --git a/docs/api.md b/docs/api.md
+index f1bd50c..df074f4 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -77,6 +77,7 @@
+ * `def .iter_bytes([chunk_size])` - **bytes iterator**
+ * `def .iter_text([chunk_size])` - **text iterator**
+ * `def .iter_lines()` - **text iterator**
++* `def .iter_json()` - **JSON values iterator**
+ * `def .close()` - **None**
+ * `def .next()` - **Response**
+ * `def .aread()` - **bytes**
+@@ -84,6 +85,7 @@
+ * `def .aiter_bytes([chunk_size])` - **async bytes iterator**
+ * `def .aiter_text([chunk_size])` - **async text iterator**
+ * `def .aiter_lines()` - **async text iterator**
++* `def .aiter_json()` - **async JSON values iterator**
+ * `def .aclose()` - **None**
+ * `def .anext()` - **Response**
+ 
+diff --git a/docs/quickstart.md b/docs/quickstart.md
+index e140b53..cc130b1 100644
+--- a/docs/quickstart.md
++++ b/docs/quickstart.md
+@@ -366,6 +366,30 @@ Or stream the text, on a line-by-line basis...
+ 
+ HTTPX will use universal line endings, normalising all cases to `\n`.
+ 
++You can also stream JSON values, one at a time, using `iter_json()`.
++
++```pycon
++>>> with httpx.stream("GET", "https://www.example.com") as r:
++...     for value in r.iter_json():
++...         print(value)
++```
++
++The `iter_json()` method supports the `application/json`, `application/*+json`,
++`application/ndjson`, `application/x-ndjson`, and `application/json-seq`
++content types. Any other content type will raise a `httpx.DecodingError`.
++Responses with a top-level JSON array are iterated item by item, while the
++newline delimited and JSON text sequence content types are iterated one JSON
++value per line, or per record.
++
++The async equivalent is `aiter_json()`.
++
++```pycon
++>>> async with httpx.AsyncClient() as client:
++...     async with client.stream("GET", "https://www.example.com") as r:
++...         async for value in r.aiter_json():
++...             print(value)
++```
++
+ In some cases you might want to access the raw bytes on the response without applying any HTTP content decoding. In this case any content encoding that the web server has applied such as `gzip`, `deflate`, `brotli`, or `zstd` will
+ not be automatically decoded.
+ 
+diff --git a/httpx/_decoders.py b/httpx/_decoders.py
+index 899dfad..510f326 100644
+--- a/httpx/_decoders.py
++++ b/httpx/_decoders.py
+@@ -8,6 +8,7 @@ from __future__ import annotations
+ 
+ import codecs
+ import io
++import json as jsonlib
+ import typing
+ import zlib
+ 
+@@ -378,6 +379,431 @@ class LineDecoder:
+         return lines
+ 
+ 
++# JSON streaming
++#
++# The JSON streaming media types that we support are...
++#
++# * 'application/json' and any 'application/*+json' media type,
++#   containing a single JSON text. See https://www.rfc-editor.org/rfc/rfc8259
++# * 'application/ndjson' and 'application/x-ndjson' media types,
++#   containing newline delimited JSON values.
++#   See https://github.com/ndjson/ndjson-spec
++# * 'application/json-seq', containing JSON text sequences.
++#   See https://www.rfc-editor.org/rfc/rfc7464
++
++JSON_WHITESPACE = " \t\n\r"
++UTF8_BOM = "\ufeff"
++RECORD_SEPARATOR = "\x1e"
++
++JSON_DECODER = jsonlib.JSONDecoder()
++
++
++def _detect_json_encoding(data: bytes) -> str:
++    """
++    Return the text encoding to use for JSON content.
++
++    JSON content is required to be UTF-8, UTF-16, or UTF-32 encoded.
++    We support any of these, with or without a byte order mark.
++    """
++    for bom, encoding in (
++        # Note that the UTF-32LE byte order mark is a superset of the
++        # UTF-16LE byte order mark, so it must be checked first.
++        (codecs.BOM_UTF32_LE, "utf-32"),
++        (codecs.BOM_UTF32_BE, "utf-32"),
++        (codecs.BOM_UTF8, "utf-8"),
++        (codecs.BOM_UTF16_LE, "utf-16"),
++        (codecs.BOM_UTF16_BE, "utf-16"),
++    ):
++        if data.startswith(bom):
++            return encoding
++
++    # Without a byte order mark we use the positions of any null bytes
++    # in order to determine both the encoding and the byte order.
++    head = data[:4]
++    if head[:1] == b"\x00":
++        if head[1:3] == b"\x00\x00":
++            return "utf-32-be"
++        return "utf-16-be"
++    if head[1:2] == b"\x00":
++        if head[2:4] == b"\x00\x00":
++            return "utf-32-le"
++        return "utf-16-le"
++    return "utf-8"
++
++
++def _skip_json_whitespace(text: str, index: int = 0) -> int:
++    while index < len(text) and text[index] in JSON_WHITESPACE:
++        index += 1
++    return index
++
++
++def _parse_json_text(text: str) -> typing.Any:
++    """
++    Parse exactly one JSON text, allowing surrounding whitespace.
++    """
++    index = _skip_json_whitespace(text)
++    value, end = JSON_DECODER.raw_decode(text, index)
++    if text[end:].strip(JSON_WHITESPACE):
++        raise jsonlib.JSONDecodeError("Extra data", text, end)
++    return value
++
++
++class JSONTextDecoder:
++    """
++    Handles incrementally decoding bytes into JSON text.
++
++    If an encoding is not given then we use JSON encoding detection,
++    which handles UTF-8, UTF-16, and UTF-32, with or without a BOM.
++    """
++
++    def __init__(self, encoding: str | None = None) -> None:
++        self._decoder: codecs.IncrementalDecoder | None = (
++            None
++            if encoding is None
++            else codecs.getincrementaldecoder(encoding)(errors="strict")
++        )
++        self._buffer = b""
++
++    def decode(self, data: bytes) -> str:
++        if self._decoder is None:
++            self._buffer += data
++            # We need at least four bytes in order to determine between
++            # UTF-8, UTF-16, and UTF-32 content.
++            if len(self._buffer) < 4:
++                return ""
++            encoding = _detect_json_encoding(self._buffer)
++            self._decoder = codecs.getincrementaldecoder(encoding)(errors="strict")
++            data, self._buffer = self._buffer, b""
++        return self._decode(data)
++
++    def flush(self) -> str:
++        if self._decoder is None:
++            if not self._buffer:
++                return ""
++            self._decoder = codecs.getincrementaldecoder(
++                _detect_json_encoding(self._buffer)
++            )(errors="strict")
++            data, self._buffer = self._buffer, b""
++            return self._decode(data, final=True)
++        return self._decode(b"", final=True)
++
++    def _decode(self, data: bytes, final: bool = False) -> str:
++        assert self._decoder is not None
++        try:
++            return self._decoder.decode(data, final)
++        except (LookupError, UnicodeDecodeError) as exc:
++            raise DecodingError(str(exc)) from exc
++
++
++class JSONStreamParser:
++    """
++    Base class for the JSON streaming parsers,
++    which incrementally parse JSON values from text content.
++    """
++
++    def decode(self, text: str) -> list[typing.Any]:
++        raise NotImplementedError()  # pragma: no cover
++
++    def flush(self) -> list[typing.Any]:
++        raise NotImplementedError()  # pragma: no cover
++
++
++class JSONValueDecoder(JSONStreamParser):
++    """
++    Handles incrementally parsing a single JSON text,
++    as used by the 'application/json' and 'application/*+json' media types.
++
++    Any top-level array is iterated over item by item.
++    """
++
++    def __init__(self) -> None:
++        self._buffer = ""
++        self._state = "start"
++        self._error: ValueError | None = None
++
++    def decode(self, text: str) -> list[typing.Any]:
++        self._buffer += text
++        return self._parse(final=False)
++
++    def flush(self) -> list[typing.Any]:
++        return self._parse(final=True)
++
++    def _parse(self, final: bool) -> list[typing.Any]:
++        values: list[typing.Any] = []
++        buffer = self._buffer
++        index = 0
++        state = self._state
++
++        while state != "done":
++            index = _skip_json_whitespace(buffer, index)
++
++            if state == "trailing":
++                # Any trailing content is only allowed to be whitespace.
++                if index >= len(buffer):
++                    break
++                raise DecodingError("Extra data after JSON value.")
++
++            if state == "start":
++                # Allow an optional UTF-8 BOM and any surrounding whitespace.
++                while index < len(buffer) and buffer[index] == UTF8_BOM:
++                    index += 1
++                index = _skip_json_whitespace(buffer, index)
++                if index >= len(buffer):
++                    break
++                if buffer[index] == "[":
++                    state = "open"
++                    index += 1
++                    continue
++                parsed = self._parse_value(buffer, index, final=final)
++                if parsed is None:
++                    break
++                value, index = parsed
++                values.append(value)
++                state = "trailing"
++                continue
++
++            if index >= len(buffer):
++                if not final:
++                    # We need more content before we can continue.
++                    break
++                raise self._decoding_error()
++
++            if state == "open":
++                # Either a closing bracket for an empty array, or a value.
++                if buffer[index] == "]":
++                    state = "done"
++                    index += 1
++                    continue
++                state = "value"
++                continue
++
++            if state == "value":
++                if buffer[index] == "]":
++                    raise DecodingError("Expecting value in JSON array.")
++                parsed = self._parse_value(buffer, index, final=final)
++                if parsed is None:
++                    break
++                value, index = parsed
++                values.append(value)
++                state = "separator"
++                continue
++
++            # state == "separator". Expecting a comma or a closing bracket.
++            if buffer[index] == ",":
++                index += 1
++                state = "value"
++                continue
++            if buffer[index] == "]":
++                state = "done"
++                index += 1
++                continue
++            raise DecodingError("Expecting ',' delimiter in JSON array.")
++
++        if final:
++            if state == "done":
++                if buffer[index:].strip(JSON_WHITESPACE):
++                    raise DecodingError("Extra data after JSON value.")
++            elif state == "trailing":
++                pass
++            else:
++                raise self._decoding_error()
++
++        self._buffer = buffer[index:]
++        self._state = state
++        return values
++
++    def _parse_value(
++        self, text: str, index: int, final: bool
++    ) -> tuple[typing.Any, int] | None:
++        """
++        Parse a single JSON value, returning the value along with the index
++        immediately after it.
++
++        Returns `None` if the value is incomplete, or invalid.
++        """
++        try:
++            value, end = JSON_DECODER.raw_decode(text, index)
++        except ValueError as exc:
++            self._error = exc
++            return None
++
++        if (
++            not final
++            and (
++                # The value may continue beyond the end of the content that
++                # we currently have, since for example "12" may be "123".
++                end == len(text)
++                # Numbers may continue with a fraction or an exponent.
++                or (
++                    isinstance(value, (int, float))
++                    and text[end : end + 1] in "0123456789.eE+-"
++                )
++            )
++        ):
++            return None
++
++        return value, end
++
++    def _decoding_error(self) -> DecodingError:
++        if self._error is not None:
++            return DecodingError(str(self._error))
++        return DecodingError("Expecting value.")
++
++
++class NDJSONDecoder(JSONStreamParser):
++    """
++    Handles incrementally parsing newline delimited JSON values,
++    as used by the 'application/ndjson' and 'application/x-ndjson' media types.
++    """
++
++    def __init__(self) -> None:
++        self._buffer = ""
++        self._allow_bom = True
++
++    def decode(self, text: str) -> list[typing.Any]:
++        self._buffer += text
++        return self._parse(final=False)
++
++    def flush(self) -> list[typing.Any]:
++        return self._parse(final=True)
++
++    def _parse(self, final: bool) -> list[typing.Any]:
++        values: list[typing.Any] = []
++        buffer = self._buffer
++        index = 0
++
++        while True:
++            # Lines may be delimited by "\n", "\r", or "\r\n".
++            positions = [
++                position
++                for position in (buffer.find("\n", index), buffer.find("\r", index))
++                if position != -1
++            ]
++            if not positions:
++                break
++
++            line_end = min(positions)
++            line = buffer[index:line_end]
++            index = line_end + 1
++            if buffer[line_end] == "\r" and buffer[index : index + 1] == "\n":
++                index += 1
++
++            value = self._parse_line(line)
++            if value is not None:
++                values.append(value)
++
++        self._buffer = buffer[index:]
++        if final and self._buffer:
++            # Any remaining content is the final line, without a line ending.
++            value = self._parse_line(self._buffer)
++            self._buffer = ""
++            if value is not None:
++                values.append(value)
++
++        return values
++
++    def _parse_line(self, line: str) -> typing.Any | None:
++        if self._allow_bom and line.startswith(UTF8_BOM):
++            # A UTF-8 BOM is only allowed at the start of the first line.
++            line = line[1:]
++        if not line.strip(JSON_WHITESPACE):
++            # Blank lines are ignored.
++            return None
++        self._allow_bom = False
++        try:
++            return _parse_json_text(line)
++        except ValueError as exc:
++            raise DecodingError(str(exc)) from exc
++
++
++class JSONSeqDecoder(JSONStreamParser):
++    """
++    Handles incrementally parsing JSON text sequences,
++    as used by the 'application/json-seq' media type.
++
++    See https://www.rfc-editor.org/rfc/rfc7464
++    """
++
++    def __init__(self) -> None:
++        self._buffer = ""
++        self._started = False
++
++    def decode(self, text: str) -> list[typing.Any]:
++        self._buffer += text
++        return self._parse(final=False)
++
++    def flush(self) -> list[typing.Any]:
++        return self._parse(final=True)
++
++    def _parse(self, final: bool) -> list[typing.Any]:
++        if not self._started:
++            index = _skip_json_whitespace(self._buffer)
++            if index >= len(self._buffer):
++                # Either empty content, or leading whitespace only.
++                self._buffer = self._buffer[index:]
++                return []
++            if self._buffer[index] != RECORD_SEPARATOR:
++                raise DecodingError("Expecting record separator.")
++            self._started = True
++            self._buffer = self._buffer[index + 1 :]
++
++        values: list[typing.Any] = []
++        buffer = self._buffer
++        index = 0
++        while True:
++            # A record is only complete once another record separator is seen.
++            position = buffer.find(RECORD_SEPARATOR, index)
++            if position == -1:
++                break
++            value = self._parse_record(buffer[index:position])
++            if value is not None:
++                values.append(value)
++            index = position + 1
++        self._buffer = buffer[index:]
++
++        if final:
++            value = self._parse_record(self._buffer, final=True)
++            self._buffer = ""
++            if value is not None:
++                values.append(value)
++
++        return values
++
++    def _parse_record(self, record: str, final: bool = False) -> typing.Any | None:
++        if record.endswith("\n"):
++            # Records are only ever terminated by a single line feed.
++            record = record[:-1]
++        if not record.strip(JSON_WHITESPACE):
++            if final:
++                raise DecodingError("Expecting value.")
++            # Empty records are only allowed between two record separators.
++            return None
++        try:
++            return _parse_json_text(record)
++        except ValueError as exc:
++            raise DecodingError(str(exc)) from exc
++
++
++class JSONStreamDecoder:
++    """
++    Handles incrementally decoding JSON values from byte content.
++    """
++
++    def __init__(
++        self, parser_cls: type[JSONStreamParser], encoding: str | None
++    ) -> None:
++        self._text_decoder = JSONTextDecoder(encoding=encoding)
++        self._parser = parser_cls()
++
++    def decode(self, data: bytes) -> list[typing.Any]:
++        return self._parser.decode(self._text_decoder.decode(data))
++
++    def flush(self) -> list[typing.Any]:
++        values = self._parser.decode(self._text_decoder.flush())
++        values += self._parser.flush()
++        return values
++
++
+ SUPPORTED_DECODERS = {
+     "identity": IdentityDecoder,
+     "gzip": GZipDecoder,
+diff --git a/httpx/_models.py b/httpx/_models.py
+index 2cc8632..9a06a73 100644
+--- a/httpx/_models.py
++++ b/httpx/_models.py
+@@ -16,13 +16,19 @@ from ._decoders import (
+     ByteChunker,
+     ContentDecoder,
+     IdentityDecoder,
++    JSONSeqDecoder,
++    JSONStreamDecoder,
++    JSONStreamParser,
++    JSONValueDecoder,
+     LineDecoder,
+     MultiDecoder,
++    NDJSONDecoder,
+     TextChunker,
+     TextDecoder,
+ )
+ from ._exceptions import (
+     CookieConflict,
++    DecodingError,
+     HTTPStatusError,
+     RequestNotRead,
+     ResponseNotRead,
+@@ -90,6 +96,48 @@ def _parse_content_type_charset(content_type: str) -> str | None:
+     return msg.get_content_charset(failobj=None)
+ 
+ 
++def _get_json_stream_decoder(headers: Headers) -> JSONStreamDecoder:
++    """
++    Return a decoder for iterating over JSON values in a response.
++
++    Raises `DecodingError` unless the content type is a JSON streaming
++    media type.
++    """
++    content_type = headers.get("Content-Type")
++    if content_type is None:
++        raise DecodingError(
++            "Expected a JSON content type, "
++            "but no 'Content-Type' header was included on the response."
++        )
++
++    message = email.message.Message()
++    message["content-type"] = content_type
++    media_type = message.get_content_type()
++
++    parser_cls: type[JSONStreamParser]
++    if media_type in ("application/ndjson", "application/x-ndjson"):
++        parser_cls = NDJSONDecoder
++    elif media_type == "application/json-seq":
++        parser_cls = JSONSeqDecoder
++    elif media_type == "application/json" or (
++        media_type.startswith("application/") and media_type.endswith("+json")
++    ):
++        parser_cls = JSONValueDecoder
++    else:
++        raise DecodingError(
++            "Expected a JSON content type, "
++            f"but the response content type is {media_type!r}."
++        )
++
++    # A 'charset' parameter, if included, must be a valid codec.
++    # Any other encoding uses JSON encoding detection.
++    charset = _parse_content_type_charset(content_type)
++    if charset is not None and not _is_known_encoding(charset):
++        raise DecodingError(f"Unknown charset {charset!r} in content type.")
++
++    return JSONStreamDecoder(parser_cls, charset)
++
++
+ def _parse_header_links(value: str) -> list[dict[str, str]]:
+     """
+     Returns a list of parsed link headers, for more info see:
+@@ -932,6 +980,35 @@ class Response:
+             for line in decoder.flush():
+                 yield line
+ 
++    def iter_json(self) -> typing.Iterator[typing.Any]:
++        """
++        An iterator over the JSON values in the response content.
++
++        Supports the 'application/json', 'application/*+json',
++        'application/ndjson', 'application/x-ndjson', and
++        'application/json-seq' content types.
++        """
++        decoder = _get_json_stream_decoder(self.headers)
++        self._check_json_stream_available()
++        return self._iter_json(decoder)
++
++    def _check_json_stream_available(self) -> None:
++        # In-memory responses may be iterated over repeatedly,
++        # while streaming responses may only be iterated over once.
++        if not hasattr(self, "_content"):
++            if self.is_stream_consumed:
++                raise StreamConsumed()
++            if self.is_closed:
++                raise StreamClosed()
++
++    def _iter_json(self, decoder: JSONStreamDecoder) -> typing.Iterator[typing.Any]:
++        with request_context(request=self._request):
++            for byte_content in self.iter_bytes():
++                for value in decoder.decode(byte_content):
++                    yield value
++            for value in decoder.flush():
++                yield value
++
+     def iter_raw(self, chunk_size: int | None = None) -> typing.Iterator[bytes]:
+         """
+         A byte-iterator over the raw response content.
+@@ -1034,6 +1111,21 @@ class Response:
+             for line in decoder.flush():
+                 yield line
+ 
++    async def aiter_json(self) -> typing.AsyncIterator[typing.Any]:
++        """
++        An async iterator over the JSON values in the response content.
++
++        Supports the 'application/json', 'application/*+json',
++        'application/ndjson', 'application/x-ndjson', and
++        'application/json-seq' content types.
++        """
++        decoder = _get_json_stream_decoder(self.headers)
++        async for byte_content in self.aiter_bytes():
++            for value in decoder.decode(byte_content):
++                yield value
++        for value in decoder.flush():
++            yield value
++
+     async def aiter_raw(
+         self, chunk_size: int | None = None
+     ) -> typing.AsyncIterator[bytes]:
+diff --git a/tests/models/test_responses.py b/tests/models/test_responses.py
+index d2972da..30e9801 100644
+--- a/tests/models/test_responses.py
++++ b/tests/models/test_responses.py
+@@ -1038,3 +1038,315 @@ def test_response_decode_text_using_explicit_encoding():
+     assert response.reason_phrase == "OK"
+     assert response.encoding == "cp1252"
+     assert response.text == text
++
++
++def json_streaming_body(*chunks: bytes) -> typing.Iterator[bytes]:
++    for chunk in chunks:
++        yield chunk
++
++
++async def async_json_streaming_body(*chunks: bytes) -> typing.AsyncIterator[bytes]:
++    for chunk in chunks:
++        yield chunk
++
++
++def json_response(
++    content: bytes | typing.Iterator[bytes], content_type: str
++) -> httpx.Response:
++    return httpx.Response(200, headers={"Content-Type": content_type}, content=content)
++
++
++RS = "\x1e"
++
++
++@pytest.mark.parametrize(
++    "content_type",
++    [
++        "application/json",
++        "application/json; charset=utf-8",
++        "APPLICATION/JSON",
++        "Application/VND.API+JSON",
++        "application/vnd.foo.bar+json;charset=UTF-8",
++        "application/ndjson",
++        "application/x-ndjson",
++        "application/json-seq",
++        "application/json-seq; charset=utf-16",
++    ],
++)
++def test_iter_json_content_types(content_type: str) -> None:
++    # Content types that are supported, and that do not raise errors
++    # before the content has been iterated over.
++    httpx.Response(200, headers={"Content-Type": content_type}, content=b"")
++
++
++@pytest.mark.parametrize(
++    "content_type",
++    [
++        None,
++        "",
++        "text/plain",
++        "text/json",
++        "json",
++        "application/xml",
++        "application/jsonx",
++        "image/svg+json",
++    ],
++)
++def test_iter_json_unsupported_content_types(content_type: str | None) -> None:
++    headers = {} if content_type is None else {"Content-Type": content_type}
++    response = httpx.Response(200, headers=headers, content=b"[]")
++    with pytest.raises(httpx.DecodingError):
++        list(response.iter_json())
++
++
++@pytest.mark.parametrize("charset", ["unknown", ""])
++def test_iter_json_unsupported_charset(charset: str) -> None:
++    response = json_response(b"[]", f"application/json; charset={charset}")
++    with pytest.raises(httpx.DecodingError):
++        list(response.iter_json())
++
++
++@pytest.mark.parametrize(
++    "content,expected",
++    [
++        (b"[1, 2, 3]", [1, 2, 3]),
++        (b"[]", []),
++        (b"[ ]", []),
++        (b'{"a": 1}', [{"a": 1}]),
++        (b"1", [1]),
++        (b'"hello"', ["hello"]),
++        (b"true", [True]),
++        (b"null", [None]),
++        (b"  \n[1,2]\r\n ", [1, 2]),
++        (b"\xef\xbb\xbf[1,2]", [1, 2]),
++        (b"\xef\xbb\xbf1", [1]),
++        (b"  \xef\xbb\xbf  1", [1]),
++        (b'[ 1 , {"a": [2]}, "x" ]', [1, {"a": [2]}, "x"]),
++        (b"-1.5e+10", [-1.5e10]),
++    ],
++)
++def test_iter_json_single_json_text(content: bytes, expected: list[typing.Any]) -> None:
++    response = json_response(content, "application/json")
++    assert list(response.iter_json()) == expected
++
++
++@pytest.mark.parametrize(
++    "content",
++    [
++        b"",
++        b"   ",
++        b"{}{}",
++        b"[1] 2",
++        b"1 2",
++        b"[1 2]",
++        b"[1,]",
++        b"[,1]",
++        b"[1,",
++        b"[1",
++        b"{",
++        b"nul",
++        b'{"a": 1',
++        b"hello",
++        b"['single']",
++    ],
++)
++def test_iter_json_single_json_text_errors(content: bytes) -> None:
++    response = json_response(content, "application/json")
++    with pytest.raises(httpx.DecodingError):
++        list(response.iter_json())
++
++
++@pytest.mark.parametrize(
++    "content,expected",
++    [
++        (b'{"a": 1}\n{"a": 2}\n', [{"a": 1}, {"a": 2}]),
++        (b"1\n2\r\n3\r4", [1, 2, 3, 4]),
++        (b"\n\n1\n\n\n2\n\n", [1, 2]),
++        (b"   \n\t\n1\n", [1]),
++        (b" 1 \n 2 \n", [1, 2]),
++        (b"\xef\xbb\xbf1\n2\n", [1, 2]),
++        (b"\xef\xbb\xbf\n1\n", [1]),
++        (b"1", [1]),
++        (b"[]", [[]]),
++        (b"[1, 2]\n[3]\n", [[1, 2], [3]]),
++        (b"", []),
++        (b"\n \n", []),
++    ],
++)
++def test_iter_json_ndjson(content: bytes, expected: list[typing.Any]) -> None:
++    response = json_response(content, "application/x-ndjson")
++    assert list(response.iter_json()) == expected
++
++
++@pytest.mark.parametrize(
++    "content",
++    [b"1\n2 3\n", b"1\nnul\n", b"1\n\xef\xbb\xbf2\n", b"1\n\xef\xbb\xbf"],
++)
++def test_iter_json_ndjson_errors(content: bytes) -> None:
++    response = json_response(content, "application/ndjson")
++    with pytest.raises(httpx.DecodingError):
++        list(response.iter_json())
++
++
++@pytest.mark.parametrize(
++    "content,expected",
++    [
++        (f"{RS}1\n{RS}2\n".encode(), [1, 2]),
++        (f"  \n{RS}1\n{RS}2".encode(), [1, 2]),
++        (f"{RS}{RS}1\n".encode(), [1]),
++        (f"{RS}  {RS}1\n".encode(), [1]),
++        (f"{RS}\n{RS}1\n".encode(), [1]),
++        (f"{RS}1\n\n{RS}2\n".encode(), [1, 2]),
++        (f'{RS}{{"a": 1}}\n'.encode(), [{"a": 1}]),
++        (f"{RS}1".encode(), [1]),
++        (f"{RS}1\n\n".encode(), [1]),
++        (b"", []),
++        (b"  \n ", []),
++    ],
++)
++def test_iter_json_seq(content: bytes, expected: list[typing.Any]) -> None:
++    response = json_response(content, "application/json-seq")
++    assert list(response.iter_json()) == expected
++
++
++@pytest.mark.parametrize(
++    "content",
++    [
++        b"1\n",
++        b" x",
++        f"{RS}".encode(),
++        f"{RS}\n".encode(),
++        f"{RS} \n".encode(),
++        f"{RS}1\n{RS}".encode(),
++        f"{RS}1\n{RS}\n".encode(),
++        f"{RS}1\n{RS}  \n".encode(),
++        f"{RS}1\n{RS}x\n".encode(),
++        f"{RS}1 2\n".encode(),
++    ],
++)
++def test_iter_json_seq_errors(content: bytes) -> None:
++    response = json_response(content, "application/json-seq")
++    with pytest.raises(httpx.DecodingError):
++        list(response.iter_json())
++
++
++@pytest.mark.parametrize(
++    "encoding",
++    [
++        "utf-8",
++        "utf-16",
++        "utf-16-le",
++        "utf-16-be",
++        "utf-32",
++        "utf-32-le",
++        "utf-32-be",
++    ],
++)
++def test_iter_json_encodings(encoding: str) -> None:
++    content = json.dumps([1, {"a": "caf\u00e9"}], ensure_ascii=False)
++    payload = content.encode(encoding)
++    expected = [1, {"a": "caf\u00e9"}]
++
++    # Using JSON encoding detection, with no 'charset' parameter.
++    response = json_response(payload, "application/json")
++    assert list(response.iter_json()) == expected
++
++    # Using the 'charset' parameter.
++    response = json_response(payload, f"application/json; charset={encoding}")
++    assert list(response.iter_json()) == expected
++
++
++@pytest.mark.parametrize(
++    "encoding", ["utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le", "utf-32-be"]
++)
++def test_iter_json_ndjson_encodings(encoding: str) -> None:
++    payload = "\n".join(['{"a": 1}', "2", "3"]).encode(encoding)
++    response = json_response(payload, "application/ndjson")
++    assert list(response.iter_json()) == [{"a": 1}, 2, 3]
++
++
++def test_iter_json_invalid_encoding() -> None:
++    response = json_response(b'{"a": "\xff"}', "application/json; charset=utf-8")
++    with pytest.raises(httpx.DecodingError):
++        list(response.iter_json())
++
++
++def test_iter_json_split_across_chunks() -> None:
++    payload = json.dumps(["caf\u00e9", "na\u00efve"]).encode("utf-16-le")
++    chunks = [payload[index : index + 1] for index in range(len(payload))]
++    response = json_response(iter(chunks), "application/json")
++    assert list(response.iter_json()) == ["caf\u00e9", "na\u00efve"]
++
++
++def test_iter_json_streams_and_closes() -> None:
++    response = httpx.Response(
++        200,
++        headers={"Content-Type": "application/x-ndjson"},
++        content=json_streaming_body(b'{"a": 1}\n', b'{"a": 2}\n'),
++    )
++
++    assert not response.is_closed
++    assert list(response.iter_json()) == [{"a": 1}, {"a": 2}]
++    assert response.is_closed
++
++    with pytest.raises(httpx.StreamConsumed):
++        list(response.iter_json())
++
++
++def test_iter_json_yields_values_incrementally() -> None:
++    response = httpx.Response(
++        200,
++        headers={"Content-Type": "application/x-ndjson"},
++        content=json_streaming_body(b"1\n", b"2\n", b"3\n"),
++    )
++
++    iterator = response.iter_json()
++    assert next(iterator) == 1
++    assert not response.is_closed
++    assert list(iterator) == [2, 3]
++    assert response.is_closed
++
++
++def test_iter_json_on_closed_response() -> None:
++    response = httpx.Response(
++        200, headers={"Content-Type": "application/json"}, content=streaming_body()
++    )
++    response.close()
++    with pytest.raises(httpx.StreamClosed):
++        list(response.iter_json())
++
++
++def test_iter_json_on_in_memory_response_is_repeatable() -> None:
++    response = json_response(b"[1, 2]", "application/json")
++    assert list(response.iter_json()) == [1, 2]
++    assert list(response.iter_json()) == [1, 2]
++
++
++@pytest.mark.anyio
++async def test_aiter_json_streams_and_closes() -> None:
++    response = httpx.Response(
++        200,
++        headers={"Content-Type": "application/json-seq"},
++        content=async_json_streaming_body(f"{RS}1\n".encode(), f"{RS}2\n".encode()),
++    )
++
++    assert not response.is_closed
++    assert [value async for value in response.aiter_json()] == [1, 2]
++    assert response.is_closed
++
++    with pytest.raises(httpx.StreamConsumed):
++        [value async for value in response.aiter_json()]
++
++
++@pytest.mark.anyio
++async def test_aiter_json_on_in_memory_response_is_repeatable() -> None:
++    response = json_response(b"[1, 2]", "application/json")
++    assert [value async for value in response.aiter_json()] == [1, 2]
++    assert [value async for value in response.aiter_json()] == [1, 2]
++
++
++@pytest.mark.anyio
++async def test_aiter_json_unsupported_content_type() -> None:
++    response = httpx.Response(200, headers={"Content-Type": "text/plain"}, content=b"1")
++    with pytest.raises(httpx.DecodingError):
++        [value async for value in response.aiter_json()]

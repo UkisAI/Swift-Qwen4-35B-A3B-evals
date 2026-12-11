@@ -1,0 +1,1416 @@
+diff --git a/s2/shapeindex_coding.go b/s2/shapeindex_coding.go
+new file mode 100644
+index 0000000..7231fa9
+--- /dev/null
++++ b/s2/shapeindex_coding.go
+@@ -0,0 +1,752 @@
++// Copyright 2025 Google Inc. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package s2
++
++import (
++	"fmt"
++	"io"
++	"math"
++	"slices"
++	"sync/atomic"
++
++	"github.com/golang/geo/r3"
++)
++
++// shapeIndexEncodingVersion is the version of the encoding format used by
++// ShapeIndex.Encode. Decoding data with a different version is an error.
++const shapeIndexEncodingVersion = int8(1)
++
++// Limits on the values that are read while decoding an encoded ShapeIndex.
++//
++// These values exist to keep corrupted or malicious data from triggering very
++// large allocations or other unreasonable behavior. Note that decoded counts
++// are never used to size an allocation directly (see decodeCapacity), so these
++// limits are only a first line of defense and never reject data that could
++// actually be decoded.
++const (
++	// maxEncodedShapeIndexShapes is the maximum number of shapes in an index.
++	maxEncodedShapeIndexShapes = 1 << 28
++
++	// maxEncodedShapeIndexCells is the maximum number of cells in an index.
++	maxEncodedShapeIndexCells = 1 << 30
++
++	// maxEncodedShapeIndexCellShapes is the maximum number of clipped shapes
++	// in a single index cell.
++	maxEncodedShapeIndexCellShapes = 1 << 28
++
++	// maxEncodedShapeIndexEdges is the maximum number of edges of a Shape.
++	maxEncodedShapeIndexEdges = maxEncodedVertices
++
++	// maxEncodedShapeIndexVertices is the maximum number of vertices of a Shape.
++	maxEncodedShapeIndexVertices = maxEncodedVertices
++
++	// maxEncodedShapeIndexChains is the maximum number of chains of a Shape.
++	maxEncodedShapeIndexChains = maxEncodedVertices
++
++	// maxEncodedShapeIndexMaxEdgesPerCell bounds the maximum number of edges
++	// per cell that an index can use.
++	maxEncodedShapeIndexMaxEdgesPerCell = 1 << 20
++)
++
++// maxDecodePrefetch bounds how many elements are allocated up front based on a
++// decoded count. Larger values are grown incrementally as the corresponding
++// data is actually read, which keeps malformed data from causing a huge
++// allocation.
++const maxDecodePrefetch = 1024
++
++// decodeCapacity returns how many elements should be preallocated for a count
++// that was read from an encoded ShapeIndex.
++func decodeCapacity(n uint64) int {
++	if n > maxDecodePrefetch {
++		return maxDecodePrefetch
++	}
++	return int(n)
++}
++
++// The tags that identify the type of each encoded Shape. These values are not
++// the same as the ones returned by Shape.typeTag because not every built-in
++// Shape type has a distinct typeTag.
++const (
++	// shapeTagNone is written for a nil Shape.
++	shapeTagNone byte = iota
++	shapeTagPolygon
++	shapeTagPolyline
++	shapeTagPointVector
++	shapeTagLaxPolyline
++	shapeTagLaxPolygon
++	shapeTagLoop
++	shapeTagLaxLoop
++
++	// shapeTagGeneric is used for Shape implementations that have no
++	// dedicated encoding. Their edges and chains are stored explicitly.
++	shapeTagGeneric
++)
++
++// Encode encodes the ShapeIndex. The index is built first if it has any
++// pending updates, so the complete cell structure is always included.
++//
++// Shape IDs are part of the encoded form, which means that a decoded index
++// refers to the same shapes and has the same cell contents as the original.
++// Decoded indexes do not need to be rebuilt; queries work immediately.
++func (s *ShapeIndex) Encode(w io.Writer) error {
++	e := &encoder{w: w}
++	s.encode(e)
++	return e.err
++}
++
++func (s *ShapeIndex) encode(e *encoder) {
++	// Ensure the index is up to date so that all of the pending shapes are
++	// reflected in the encoded cell structure.
++	s.maybeApplyUpdates()
++
++	e.writeInt8(shapeIndexEncodingVersion)
++	e.writeInt32(int32(s.maxEdgesPerCell))
++	e.writeUvarint(uint64(uint32(s.nextID)))
++
++	// Shapes are encoded in increasing order of their ID so that the encoding
++	// is deterministic. Shapes that were removed leave gaps in the ID space.
++	ids := make([]int32, 0, len(s.shapes))
++	for id := range s.shapes {
++		ids = append(ids, id)
++	}
++	slices.Sort(ids)
++
++	e.writeUvarint(uint64(len(ids)))
++	for _, id := range ids {
++		e.writeUvarint(uint64(uint32(id)))
++		encodeShape(e, s.shapes[id])
++	}
++
++	// The cells are encoded in the order they appear in the index, which is
++	// increasing order of CellID.
++	e.writeUvarint(uint64(len(s.cells)))
++	for _, id := range s.cells {
++		e.writeUint64(uint64(id))
++
++		var clipped []*clippedShape
++		if cell := s.cellMap[id]; cell != nil {
++			clipped = cell.shapes
++		}
++
++		e.writeUvarint(uint64(len(clipped)))
++		for _, c := range clipped {
++			e.writeUvarint(uint64(uint32(c.shapeID)))
++			e.writeBool(c.containsCenter)
++			e.writeUvarint(uint64(len(c.edges)))
++			for _, edge := range c.edges {
++				e.writeUvarint(uint64(edge))
++			}
++		}
++	}
++}
++
++// Decode decodes a ShapeIndex that was encoded by Encode. Any existing
++// contents of this index are discarded.
++//
++// The decoded index is immediately usable; there is no need to call Build
++// since the complete cell structure is restored. Shape IDs are restored as
++// they were, so the decoded index matches the original.
++//
++// Malformed input (including truncated data and counts that are too large to
++// be reasonable) returns an error and leaves the index in an undefined state.
++func (s *ShapeIndex) Decode(r io.Reader) error {
++	d := &decoder{r: asByteReader(r)}
++	s.decode(d)
++	return d.err
++}
++
++func (s *ShapeIndex) decode(d *decoder) {
++	*s = ShapeIndex{
++		maxEdgesPerCell: 10,
++		shapes:          make(map[int32]Shape),
++		cellMap:         make(map[CellID]*ShapeIndexCell),
++	}
++
++	version := d.readInt8()
++	if d.err != nil {
++		return
++	}
++	if version != shapeIndexEncodingVersion {
++		d.err = fmt.Errorf("s2: cannot decode ShapeIndex version %d; supported version is %d",
++			version, shapeIndexEncodingVersion)
++		return
++	}
++
++	maxEdgesPerCell := d.readUint32()
++	if d.err != nil {
++		return
++	}
++	if maxEdgesPerCell == 0 || maxEdgesPerCell > maxEncodedShapeIndexMaxEdgesPerCell {
++		d.err = fmt.Errorf("s2: invalid max edges per cell (%d; max is %d)",
++			maxEdgesPerCell, maxEncodedShapeIndexMaxEdgesPerCell)
++		return
++	}
++	s.maxEdgesPerCell = int(maxEdgesPerCell)
++
++	nextID := d.readUvarint()
++	if d.err != nil {
++		return
++	}
++	if nextID > math.MaxInt32 {
++		d.err = fmt.Errorf("s2: too many shape IDs (%d; max is %d)", nextID, math.MaxInt32)
++		return
++	}
++	s.nextID = int32(nextID)
++
++	numShapes := d.readUvarint()
++	if d.err != nil {
++		return
++	}
++	if numShapes > maxEncodedShapeIndexShapes || numShapes > nextID {
++		d.err = fmt.Errorf("s2: too many shapes (%d; max is %d)", numShapes, maxEncodedShapeIndexShapes)
++		return
++	}
++	for range numShapes {
++		id := d.readUvarint()
++		if d.err != nil {
++			return
++		}
++		if id >= nextID {
++			d.err = fmt.Errorf("s2: shape ID %d is out of range (max is %d)", id, nextID-1)
++			return
++		}
++		shape := decodeShape(d)
++		if d.err != nil {
++			return
++		}
++		if shape == nil {
++			continue
++		}
++		if _, ok := s.shapes[int32(id)]; ok {
++			d.err = fmt.Errorf("s2: duplicate shape ID %d", id)
++			return
++		}
++		s.shapes[int32(id)] = shape
++	}
++
++	numCells := d.readUvarint()
++	if d.err != nil {
++		return
++	}
++	if numCells > maxEncodedShapeIndexCells {
++		d.err = fmt.Errorf("s2: too many cells (%d; max is %d)", numCells, maxEncodedShapeIndexCells)
++		return
++	}
++
++	var prev CellID
++	for i := range numCells {
++		cellID := CellID(d.readUint64())
++		if d.err != nil {
++			return
++		}
++		if !cellID.IsValid() {
++			d.err = fmt.Errorf("s2: invalid cell ID %d at position %d", uint64(cellID), i)
++			return
++		}
++		// The cells must be in increasing order so that the index can be
++		// searched by CellID.
++		if i > 0 && cellID <= prev {
++			d.err = fmt.Errorf("s2: cell IDs are not in increasing order (%d follows %d)",
++				uint64(cellID), uint64(prev))
++			return
++		}
++		prev = cellID
++
++		numClipped := d.readUvarint()
++		if d.err != nil {
++			return
++		}
++		if numClipped > maxEncodedShapeIndexCellShapes {
++			d.err = fmt.Errorf("s2: too many clipped shapes in cell (%d; max is %d)",
++				numClipped, maxEncodedShapeIndexCellShapes)
++			return
++		}
++
++		cell := &ShapeIndexCell{}
++		for range numClipped {
++			c := decodeClippedShape(d)
++			if d.err != nil {
++				return
++			}
++			cell.shapes = append(cell.shapes, c)
++		}
++
++		s.cellMap[cellID] = cell
++		s.cells = append(s.cells, cellID)
++	}
++
++	// All of the shapes that were decoded have already been indexed, so no
++	// updates need to be applied.
++	s.pendingAdditionsPos = int32(len(s.shapes))
++	atomic.StoreInt32(&s.status, fresh)
++}
++
++// decodeClippedShape decodes one clipped shape.
++func decodeClippedShape(d *decoder) *clippedShape {
++	shapeID := d.readUvarint()
++	if d.err != nil {
++		return nil
++	}
++	if shapeID > math.MaxInt32 {
++		d.err = fmt.Errorf("s2: shape ID %d is out of range", shapeID)
++		return nil
++	}
++
++	containsCenter := d.readBool()
++	numEdges := d.readUvarint()
++	if d.err != nil {
++		return nil
++	}
++	if numEdges > maxEncodedShapeIndexEdges {
++		d.err = fmt.Errorf("s2: too many edges in clipped shape (%d; max is %d)",
++			numEdges, maxEncodedShapeIndexEdges)
++		return nil
++	}
++
++	c := &clippedShape{
++		shapeID:        int32(shapeID),
++		containsCenter: containsCenter,
++		edges:          make([]int, 0, decodeCapacity(numEdges)),
++	}
++	for range numEdges {
++		edge := d.readUvarint()
++		if d.err != nil {
++			return nil
++		}
++		if edge > math.MaxInt32 {
++			d.err = fmt.Errorf("s2: edge ID %d is out of range", edge)
++			return nil
++		}
++		c.edges = append(c.edges, int(edge))
++	}
++	return c
++}
++
++// encodePoints encodes a sequence of Points. Whether the slice is nil or
++// empty is preserved so that decoded values match the original exactly.
++func encodePoints(e *encoder, pts []Point) {
++	e.writeBool(pts == nil)
++	e.writeUvarint(uint64(len(pts)))
++	for _, p := range pts {
++		e.writeFloat64(p.X)
++		e.writeFloat64(p.Y)
++		e.writeFloat64(p.Z)
++	}
++}
++
++// decodePoints decodes a sequence of Points.
++func decodePoints(d *decoder) []Point {
++	isNil := d.readBool()
++	n := d.readUvarint()
++	if d.err != nil {
++		return nil
++	}
++	if n > maxEncodedShapeIndexVertices {
++		d.err = fmt.Errorf("s2: too many vertices (%d; max is %d)", n, maxEncodedShapeIndexVertices)
++		return nil
++	}
++	if isNil {
++		return nil
++	}
++
++	pts := make([]Point, 0, decodeCapacity(n))
++	for range n {
++		x := d.readFloat64()
++		y := d.readFloat64()
++		z := d.readFloat64()
++		if d.err != nil {
++			return nil
++		}
++		pts = append(pts, Point{r3.Vector{X: x, Y: y, Z: z}})
++	}
++	return pts
++}
++
++// shapeTagForShape returns the tag used to encode the given Shape.
++func shapeTagForShape(s Shape) byte {
++	switch v := s.(type) {
++	case nil:
++		return shapeTagNone
++	case *Loop:
++		return shapeTagLoop
++	case *Polygon:
++		return shapeTagPolygon
++	case *Polyline:
++		return shapeTagPolyline
++	case *PointVector:
++		return shapeTagPointVector
++	case *LaxPolyline:
++		return shapeTagLaxPolyline
++	case *LaxPolygon:
++		if laxPolygonIsEncodable(v) {
++			return shapeTagLaxPolygon
++		}
++		return shapeTagGeneric
++	case *LaxLoop:
++		return shapeTagLaxLoop
++	default:
++		return shapeTagGeneric
++	}
++}
++
++// encodeShape encodes the given Shape preceded by the tag that identifies its type.
++func encodeShape(e *encoder, s Shape) {
++	if e.err != nil {
++		return
++	}
++
++	tag := shapeTagForShape(s)
++	e.writeUint8(tag)
++
++	switch v := s.(type) {
++	case nil:
++		// Nothing else to do.
++	case *Loop:
++		// Loop.encode does not preserve the nil-ness of the vertices and
++		// Loop.decode does not preserve the subregion bound, so both are
++		// stored in addition to the Loop encoding.
++		e.writeBool(v.vertices == nil)
++		v.encode(e)
++		v.subregionBound.encode(e)
++	case *Polygon:
++		// The lossless form is used so that the vertices are preserved exactly.
++		// Polygon.decode does not preserve the nil-ness of the loops or the
++		// subregion bound, so both are stored in addition to the Polygon
++		// encoding.
++		e.writeBool(v.loops == nil)
++		v.encodeLossless(e)
++		v.subregionBound.encode(e)
++	case *Polyline:
++		encodePoints(e, *v)
++	case *PointVector:
++		encodePoints(e, *v)
++	case *LaxPolyline:
++		encodePoints(e, v.vertices)
++	case *LaxPolygon:
++		if !laxPolygonIsEncodable(v) {
++			encodeGenericShape(e, v)
++			break
++		}
++		loops := laxPolygonLoops(v)
++		e.writeUvarint(uint64(len(loops)))
++		for _, pts := range loops {
++			encodePoints(e, pts)
++		}
++	case *LaxLoop:
++		encodePoints(e, v.vertices)
++	default:
++		encodeGenericShape(e, v)
++	}
++}
++
++// decodeShape decodes a Shape that was written by encodeShape.
++func decodeShape(d *decoder) Shape {
++	if d.err != nil {
++		return nil
++	}
++
++	switch tag := d.readUint8(); tag {
++	case shapeTagNone:
++		return nil
++	case shapeTagLoop:
++		verticesNil := d.readBool()
++		l := &Loop{}
++		l.decode(d)
++		l.subregionBound.decode(d)
++		if d.err != nil {
++			return nil
++		}
++		if verticesNil {
++			l.vertices = nil
++		}
++		return l
++	case shapeTagPolygon:
++		loopsNil := d.readBool()
++		// Polygons are always encoded in the lossless form, which means the
++		// version byte is read and discarded here.
++		version := int8(d.readUint8())
++		if d.err != nil {
++			return nil
++		}
++		if version != encodingVersion {
++			d.err = fmt.Errorf("s2: cannot decode Polygon version %d; supported version is %d",
++				version, encodingVersion)
++			return nil
++		}
++		p := &Polygon{}
++		p.decode(d)
++		p.subregionBound.decode(d)
++		if d.err != nil {
++			return nil
++		}
++		if loopsNil {
++			p.loops = nil
++		}
++		return p
++	case shapeTagPolyline:
++		p := Polyline(decodePoints(d))
++		if d.err != nil {
++			return nil
++		}
++		return &p
++	case shapeTagPointVector:
++		pts := decodePoints(d)
++		if d.err != nil {
++			return nil
++		}
++		p := PointVector(pts)
++		return &p
++	case shapeTagLaxPolyline:
++		pts := decodePoints(d)
++		if d.err != nil {
++			return nil
++		}
++		return &LaxPolyline{vertices: pts}
++	case shapeTagLaxPolygon:
++		p := decodeLaxPolygon(d)
++		if d.err != nil {
++			return nil
++		}
++		return p
++	case shapeTagLaxLoop:
++		pts := decodePoints(d)
++		if d.err != nil {
++			return nil
++		}
++		return &LaxLoop{numVertices: len(pts), vertices: pts}
++	case shapeTagGeneric:
++		return decodeGenericShape(d)
++	default:
++		d.err = fmt.Errorf("s2: unknown Shape type tag %d", tag)
++		return nil
++	}
++}
++
++// laxPolygonIsEncodable reports whether the given LaxPolygon is in a state
++// that can be encoded as a set of loops.
++func laxPolygonIsEncodable(p *LaxPolygon) bool {
++	switch {
++	case p.numLoops < 0:
++		return false
++	case p.numLoops == 0 || p.numLoops == 1:
++		return true
++	case len(p.cumulativeVertices) < p.numLoops+1:
++		return false
++	}
++
++	for i := range p.numLoops {
++		start, end := p.cumulativeVertices[i], p.cumulativeVertices[i+1]
++		if start < 0 || end < start || end > len(p.vertices) {
++			return false
++		}
++	}
++	return true
++}
++
++// laxPolygonLoops returns the vertices of each loop of the given LaxPolygon.
++// It requires laxPolygonIsEncodable.
++func laxPolygonLoops(p *LaxPolygon) [][]Point {
++	switch p.numLoops {
++	case 0:
++		return [][]Point{}
++	case 1:
++		return [][]Point{p.vertices}
++	}
++
++	loops := make([][]Point, 0, p.numLoops)
++	for i := range p.numLoops {
++		loops = append(loops, p.vertices[p.cumulativeVertices[i]:p.cumulativeVertices[i+1]])
++	}
++	return loops
++}
++
++// decodeLaxPolygon decodes a LaxPolygon written by encodeShape.
++func decodeLaxPolygon(d *decoder) *LaxPolygon {
++	numLoops := d.readUvarint()
++	if d.err != nil {
++		return nil
++	}
++	if numLoops > maxEncodedShapeIndexChains {
++		d.err = fmt.Errorf("s2: too many loops (%d; max is %d)", numLoops, maxEncodedShapeIndexChains)
++		return nil
++	}
++
++	loops := make([][]Point, 0, decodeCapacity(numLoops))
++	for range numLoops {
++		pts := decodePoints(d)
++		if d.err != nil {
++			return nil
++		}
++		loops = append(loops, pts)
++	}
++	return LaxPolygonFromPoints(loops)
++}
++
++// genericShape is a Shape that stores an arbitrary set of edges and chains.
++// It is used to encode Shape implementations that have no dedicated encoding
++// so that their geometry is preserved.
++type genericShape struct {
++	edges     []Edge
++	chains    []Chain
++	refPoint  ReferencePoint
++	dimension int
++}
++
++func (g *genericShape) NumEdges() int                  { return len(g.edges) }
++func (g *genericShape) Edge(i int) Edge                { return g.edges[i] }
++func (g *genericShape) ReferencePoint() ReferencePoint { return g.refPoint }
++func (g *genericShape) NumChains() int                 { return len(g.chains) }
++func (g *genericShape) Chain(chainID int) Chain        { return g.chains[chainID] }
++func (g *genericShape) ChainEdge(chainID, offset int) Edge {
++	return g.edges[g.chains[chainID].Start+offset]
++}
++func (g *genericShape) ChainPosition(edgeID int) ChainPosition {
++	i := 0
++	for i+1 < len(g.chains) && g.chains[i+1].Start <= edgeID {
++		i++
++	}
++	if len(g.chains) == 0 {
++		return ChainPosition{}
++	}
++	return ChainPosition{ChainID: i, Offset: edgeID - g.chains[i].Start}
++}
++func (g *genericShape) Dimension() int    { return g.dimension }
++func (g *genericShape) IsEmpty() bool     { return defaultShapeIsEmpty(g) }
++func (g *genericShape) IsFull() bool      { return defaultShapeIsFull(g) }
++func (g *genericShape) typeTag() typeTag  { return typeTagNone }
++func (g *genericShape) privateInterface() {}
++
++// encodeGenericShape encodes the given Shape using its edges and chains.
++func encodeGenericShape(e *encoder, s Shape) {
++	dimension := s.Dimension()
++	if dimension < 0 || dimension > 2 {
++		e.err = fmt.Errorf("s2: cannot encode shape of dimension %d", dimension)
++		return
++	}
++
++	numEdges := s.NumEdges()
++	if numEdges < 0 || numEdges > maxEncodedShapeIndexEdges {
++		e.err = fmt.Errorf("s2: too many edges (%d; max is %d)", numEdges, maxEncodedShapeIndexEdges)
++		return
++	}
++	numChains := s.NumChains()
++	if numChains < 0 || numChains > maxEncodedShapeIndexChains {
++		e.err = fmt.Errorf("s2: too many chains (%d; max is %d)", numChains, maxEncodedShapeIndexChains)
++		return
++	}
++
++	refPoint := s.ReferencePoint()
++
++	e.writeInt8(int8(dimension))
++	e.writeFloat64(refPoint.Point.X)
++	e.writeFloat64(refPoint.Point.Y)
++	e.writeFloat64(refPoint.Point.Z)
++	e.writeBool(refPoint.Contained)
++
++	e.writeUvarint(uint64(numEdges))
++	for i := range numEdges {
++		edge := s.Edge(i)
++		e.writeFloat64(edge.V0.X)
++		e.writeFloat64(edge.V0.Y)
++		e.writeFloat64(edge.V0.Z)
++		e.writeFloat64(edge.V1.X)
++		e.writeFloat64(edge.V1.Y)
++		e.writeFloat64(edge.V1.Z)
++	}
++
++	e.writeUvarint(uint64(numChains))
++	for i := range numChains {
++		chain := s.Chain(i)
++		e.writeUvarint(uint64(chain.Start))
++		e.writeUvarint(uint64(chain.Length))
++	}
++}
++
++// decodeGenericShape decodes a Shape written by encodeGenericShape.
++func decodeGenericShape(d *decoder) *genericShape {
++	dimension := int(d.readInt8())
++	if d.err != nil {
++		return nil
++	}
++	if dimension < 0 || dimension > 2 {
++		d.err = fmt.Errorf("s2: invalid shape dimension %d", dimension)
++		return nil
++	}
++
++	refPoint := ReferencePoint{}
++	refPoint.Point.X = d.readFloat64()
++	refPoint.Point.Y = d.readFloat64()
++	refPoint.Point.Z = d.readFloat64()
++	refPoint.Contained = d.readBool()
++	if d.err != nil {
++		return nil
++	}
++
++	numEdges := d.readUvarint()
++	if d.err != nil {
++		return nil
++	}
++	if numEdges > maxEncodedShapeIndexEdges {
++		d.err = fmt.Errorf("s2: too many edges (%d; max is %d)", numEdges, maxEncodedShapeIndexEdges)
++		return nil
++	}
++
++	g := &genericShape{
++		dimension: dimension,
++		refPoint:  refPoint,
++		edges:     make([]Edge, 0, decodeCapacity(numEdges)),
++	}
++	for range numEdges {
++		edge := Edge{}
++		edge.V0.X = d.readFloat64()
++		edge.V0.Y = d.readFloat64()
++		edge.V0.Z = d.readFloat64()
++		edge.V1.X = d.readFloat64()
++		edge.V1.Y = d.readFloat64()
++		edge.V1.Z = d.readFloat64()
++		if d.err != nil {
++			return nil
++		}
++		g.edges = append(g.edges, edge)
++	}
++
++	numChains := d.readUvarint()
++	if d.err != nil {
++		return nil
++	}
++	if numChains > maxEncodedShapeIndexChains {
++		d.err = fmt.Errorf("s2: too many chains (%d; max is %d)", numChains, maxEncodedShapeIndexChains)
++		return nil
++	}
++	for range numChains {
++		start := d.readUvarint()
++		length := d.readUvarint()
++		if d.err != nil {
++			return nil
++		}
++		if start > math.MaxInt32 || length > math.MaxInt32 {
++			d.err = fmt.Errorf("s2: chain (%d, %d) is out of range", start, length)
++			return nil
++		}
++		// Chains cover edge IDs, so they cannot extend past the last edge.
++		if start > uint64(len(g.edges)) || length > uint64(len(g.edges))-uint64(start) {
++			d.err = fmt.Errorf("s2: chain (%d, %d) extends past the %d edges", start, length, len(g.edges))
++			return nil
++		}
++		g.chains = append(g.chains, Chain{Start: int(start), Length: int(length)})
++	}
++
++	return g
++}
+diff --git a/s2/shapeindex_coding_test.go b/s2/shapeindex_coding_test.go
+new file mode 100644
+index 0000000..73047b9
+--- /dev/null
++++ b/s2/shapeindex_coding_test.go
+@@ -0,0 +1,652 @@
++// Copyright 2025 Google Inc. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package s2
++
++import (
++	"bytes"
++	"io"
++	"math"
++	"math/rand"
++	"reflect"
++	"testing"
++	"testing/iotest"
++
++	"github.com/golang/geo/s1"
++)
++
++// codingPt returns the Point for the given latitude and longitude in degrees.
++func codingPt(lat, lng float64) Point {
++	return PointFromLatLng(LatLng{Lat: s1.Angle(lat) * s1.Degree, Lng: s1.Angle(lng) * s1.Degree})
++}
++
++// codingLoop returns a Loop covering a small region of the sphere.
++func codingLoop(lat, lng float64) *Loop {
++	return LoopFromPoints([]Point{
++		codingPt(lat, lng),
++		codingPt(lat, lng+5),
++		codingPt(lat+5, lng+5),
++		codingPt(lat+5, lng),
++	})
++}
++
++// codingShapesEqual reports whether two shapes describe the same geometry.
++func codingShapesEqual(a, b Shape) bool {
++	if a == nil || b == nil {
++		return a == nil && b == nil
++	}
++	if a.Dimension() != b.Dimension() || a.NumEdges() != b.NumEdges() || a.NumChains() != b.NumChains() {
++		return false
++	}
++	if a.ReferencePoint() != b.ReferencePoint() {
++		return false
++	}
++	for i := range a.NumEdges() {
++		if a.Edge(i) != b.Edge(i) {
++			return false
++		}
++	}
++	for i := range a.NumChains() {
++		if a.Chain(i) != b.Chain(i) {
++			return false
++		}
++		if a.ChainPosition(i) != b.ChainPosition(i) {
++			return false
++		}
++	}
++	return true
++}
++
++// codingRoundTripIndex encodes the given index and decodes it into a new index.
++func codingRoundTripIndex(t *testing.T, index *ShapeIndex) *ShapeIndex {
++	t.Helper()
++
++	var buf bytes.Buffer
++	if err := index.Encode(&buf); err != nil {
++		t.Fatalf("Encode failed: %v", err)
++	}
++	if buf.Len() == 0 {
++		t.Fatalf("Encode of an index produced no bytes")
++	}
++
++	got := NewShapeIndex()
++	if err := got.Decode(bytes.NewReader(buf.Bytes())); err != nil {
++		t.Fatalf("Decode failed: %v", err)
++	}
++	return got
++}
++
++// codingCompareIndexes checks that two indexes have the same shapes and the
++// same cell contents.
++func codingCompareIndexes(t *testing.T, want, got *ShapeIndex) {
++	t.Helper()
++
++	if want.nextID != got.nextID {
++		t.Errorf("nextID = %d, want %d", got.nextID, want.nextID)
++	}
++	if want.maxEdgesPerCell != got.maxEdgesPerCell {
++		t.Errorf("maxEdgesPerCell = %d, want %d", got.maxEdgesPerCell, want.maxEdgesPerCell)
++	}
++	if len(want.shapes) != len(got.shapes) {
++		t.Fatalf("len(shapes) = %d, want %d", len(got.shapes), len(want.shapes))
++	}
++	for id, wantShape := range want.shapes {
++		gotShape, ok := got.shapes[id]
++		if !ok {
++			t.Errorf("shape %d is missing from the decoded index", id)
++			continue
++		}
++		if reflect.TypeOf(wantShape) == reflect.TypeOf(gotShape) {
++			// Shapes of a known type must be restored exactly.
++			if !reflect.DeepEqual(wantShape, gotShape) {
++				t.Errorf("shape %d = %#v, want %#v", id, gotShape, wantShape)
++			}
++			continue
++		}
++		// Shapes without a dedicated encoding are restored using their
++		// edges and chains.
++		if !codingShapesEqual(wantShape, gotShape) {
++			t.Errorf("shape %d = %#v, want %#v", id, gotShape, wantShape)
++		}
++	}
++
++	if len(want.cells) != len(got.cells) {
++		t.Fatalf("len(cells) = %d, want %d", len(got.cells), len(want.cells))
++	}
++	for i, id := range want.cells {
++		wantCell, gotCell := want.cellMap[id], got.cellMap[id]
++		if gotCell == nil {
++			t.Fatalf("cell %d is missing from the decoded index", uint64(id))
++		}
++		if i > 0 && want.cells[i-1] >= id {
++			t.Errorf("cell IDs are not in increasing order")
++		}
++		if len(gotCell.shapes) != len(wantCell.shapes) {
++			t.Fatalf("cell %d has %d clipped shapes, want %d",
++				uint64(id), len(gotCell.shapes), len(wantCell.shapes))
++		}
++		for j, wantClipped := range wantCell.shapes {
++			gotClipped := gotCell.shapes[j]
++			if gotClipped.shapeID != wantClipped.shapeID {
++				t.Errorf("cell %d clipped shape %d has shapeID %d, want %d",
++					uint64(id), j, gotClipped.shapeID, wantClipped.shapeID)
++			}
++			if gotClipped.containsCenter != wantClipped.containsCenter {
++				t.Errorf("cell %d clipped shape %d has containsCenter %t, want %t",
++					uint64(id), j, gotClipped.containsCenter, wantClipped.containsCenter)
++			}
++			if !reflect.DeepEqual(gotClipped.edges, wantClipped.edges) {
++				t.Errorf("cell %d clipped shape %d has edges %v, want %v",
++					uint64(id), j, gotClipped.edges, wantClipped.edges)
++			}
++		}
++	}
++}
++
++func TestShapeIndexCodingRoundTripAllShapeTypes(t *testing.T) {
++	index := NewShapeIndex()
++	index.Add(&PointVector{codingPt(32.5, -92.9), codingPt(13.5, 102.9)})
++
++	polyline := Polyline([]Point{codingPt(0, 0), codingPt(0, 10), codingPt(10, 10)})
++	index.Add(&polyline)
++
++	loop := codingLoop(0, 0)
++	index.Add(loop)
++	index.Add(PolygonFromLoops([]*Loop{loop}))
++
++	index.Add(LaxPolylineFromPoints([]Point{codingPt(-10, 0), codingPt(-10, 10)}))
++	index.Add(LaxLoopFromPoints([]Point{codingPt(20, 20), codingPt(20, 25), codingPt(25, 25)}))
++	index.Add(LaxPolygonFromPoints([][]Point{
++		{codingPt(30, 30), codingPt(30, 35), codingPt(35, 35), codingPt(35, 30)},
++		{codingPt(31, 31), codingPt(31, 32), codingPt(32, 32)},
++	}))
++	index.Add(LaxPolygonFromPoints([][]Point{{}}))
++
++	// A Shape type that has no dedicated encoding.
++	edges := &edgeVectorShape{}
++	edges.Add(codingPt(1, 1), codingPt(2, 2))
++	edges.Add(codingPt(3, 3), codingPt(4, 4))
++	index.Add(edges)
++
++	got := codingRoundTripIndex(t, index)
++	codingCompareIndexes(t, index, got)
++
++	if !got.IsFresh() {
++		t.Errorf("the decoded index should be fresh")
++	}
++
++	// Queries work on the decoded index without a rebuild.
++	for it, wantIt := got.Iterator(), index.Iterator(); !wantIt.Done(); it.Next() {
++		if wantIt.Done() {
++			t.Fatalf("the decoded index has more cells than the original")
++		}
++		if it.CellID() != wantIt.CellID() {
++			t.Fatalf("decoded cell %d, want %d", uint64(it.CellID()), uint64(wantIt.CellID()))
++		}
++		wantIt.Next()
++	}
++
++	// The bounds of the index are the same.
++	if wantBound, gotBound := index.Region().RectBound(), got.Region().RectBound(); wantBound != gotBound {
++		t.Errorf("Region().RectBound() = %v, want %v", gotBound, wantBound)
++	}
++
++	// Containment queries give the same answers.
++	want := NewContainsPointQuery(index, VertexModelSemiOpen)
++	gotQuery := NewContainsPointQuery(got, VertexModelSemiOpen)
++	for _, p := range []Point{codingPt(2, 2), codingPt(25, 25), codingPt(-45, 45)} {
++		if gotQuery.Contains(p) != want.Contains(p) {
++			t.Errorf("Contains(%v) = %t, want %t",
++				p, gotQuery.Contains(p), want.Contains(p))
++		}
++	}
++}
++
++func TestShapeIndexCodingEmptyIndex(t *testing.T) {
++	index := NewShapeIndex()
++
++	var buf bytes.Buffer
++	if err := index.Encode(&buf); err != nil {
++		t.Fatalf("Encode failed: %v", err)
++	}
++	if buf.Len() == 0 {
++		t.Fatalf("encoding an empty index produced no bytes")
++	}
++
++	got := codingRoundTripIndex(t, index)
++	codingCompareIndexes(t, index, got)
++	if got.Len() != 0 {
++		t.Errorf("the decoded index has %d cells, want 0", got.Len())
++	}
++	if !got.IsFresh() {
++		t.Errorf("the decoded index should be fresh")
++	}
++}
++
++func TestShapeIndexCodingShapeIDsPreserved(t *testing.T) {
++	index := NewShapeIndex()
++	for i := range 4 {
++		index.Add(LaxPolylineFromPoints([]Point{codingPt(float64(i), 0), codingPt(float64(i), 10)}))
++	}
++	// Remove the second shape so there is a gap in the ID space.
++	index.Remove(index.Shape(1))
++
++	if index.nextID != 4 {
++		t.Fatalf("nextID = %d, want 4", index.nextID)
++	}
++
++	got := codingRoundTripIndex(t, index)
++	codingCompareIndexes(t, index, got)
++	if got.Shape(1) != nil {
++		t.Errorf("the removed shape 1 should still be absent")
++	}
++	if got.Shape(0) == nil || got.Shape(3) == nil {
++		t.Errorf("shapes 0 and 3 should be present")
++	}
++
++}
++
++func TestShapeIndexCodingZeroEdgeShapes(t *testing.T) {
++	index := NewShapeIndex()
++	index.Add(&PointVector{})
++	index.Add(&Polyline{})
++	index.Add(PolygonFromLoops([]*Loop{EmptyLoop()}))
++	index.Add(LaxPolylineFromPoints(nil))
++	index.Add(LaxLoopFromPoints(nil))
++	index.Add(LaxPolygonFromPoints([][]Point{{}}))
++	index.Add(&edgeVectorShape{})
++
++	got := codingRoundTripIndex(t, index)
++	codingCompareIndexes(t, index, got)
++	if got.NumEdges() != 0 {
++		t.Errorf("NumEdges = %d, want 0", got.NumEdges())
++	}
++}
++
++func TestShapeIndexCodingMixedChainCounts(t *testing.T) {
++	index := NewShapeIndex()
++	index.Add(PolygonFromLoops([]*Loop{
++		codingLoop(0, 0),
++		LoopFromPoints([]Point{codingPt(1, 1), codingPt(1, 2), codingPt(2, 2), codingPt(2, 1)}),
++		LoopFromPoints([]Point{codingPt(3, 3), codingPt(3, 4), codingPt(4, 4)}),
++	}))
++	index.Add(LaxPolygonFromPoints([][]Point{
++		{codingPt(10, 10), codingPt(10, 11), codingPt(11, 11), codingPt(11, 10)},
++		{},
++		{codingPt(20, 20)},
++	}))
++	index.Add(LaxPolygonFromPoints([][]Point{
++		{codingPt(-5, -5), codingPt(-5, -4), codingPt(-4, -4)},
++		{codingPt(-6, -6), codingPt(-6, -5), codingPt(-5, -5), codingPt(-5, -6)},
++		{codingPt(-7, -7)},
++		{codingPt(-8, -8), codingPt(-8, -7)},
++	}))
++
++	got := codingRoundTripIndex(t, index)
++	codingCompareIndexes(t, index, got)
++}
++
++func TestShapeIndexCodingNoBuildNeeded(t *testing.T) {
++	index := NewShapeIndex()
++	index.Add(PolygonFromLoops([]*Loop{
++		LoopFromPoints([]Point{codingPt(0, 0), codingPt(0, 5), codingPt(5, 5)}),
++	}))
++
++	if index.IsFresh() {
++		t.Fatalf("the index should not be fresh before it is built")
++	}
++
++	got := codingRoundTripIndex(t, index)
++	if !got.IsFresh() {
++		t.Errorf("the decoded index should be fresh")
++	}
++
++	want := NewShapeIndex()
++	want.Add(PolygonFromLoops([]*Loop{
++		LoopFromPoints([]Point{codingPt(0, 0), codingPt(0, 5), codingPt(5, 5)}),
++	}))
++	want.Build()
++	codingCompareIndexes(t, want, got)
++}
++
++func TestShapeIndexCodingDeterministic(t *testing.T) {
++	index := codingRichIndex()
++
++	var buf1, buf2 bytes.Buffer
++	if err := index.Encode(&buf1); err != nil {
++		t.Fatalf("Encode failed: %v", err)
++	}
++
++	got := NewShapeIndex()
++	if err := got.Decode(bytes.NewReader(buf1.Bytes())); err != nil {
++		t.Fatalf("Decode failed: %v", err)
++	}
++	if err := got.Encode(&buf2); err != nil {
++		t.Fatalf("re-Encode failed: %v", err)
++	}
++
++	if !bytes.Equal(buf1.Bytes(), buf2.Bytes()) {
++		t.Errorf("re-encoding a decoded index changed the bytes")
++	}
++}
++
++// codingRichIndex returns an index containing one of every encoded Shape type.
++func codingRichIndex() *ShapeIndex {
++	index := NewShapeIndex()
++	index.Add(&PointVector{codingPt(1, 1), codingPt(2, 2)})
++
++	polyline := Polyline([]Point{codingPt(0, 0), codingPt(0, 5), codingPt(5, 5)})
++	index.Add(&polyline)
++
++	loop := codingLoop(0, 0)
++	index.Add(loop)
++	index.Add(PolygonFromLoops([]*Loop{loop, codingLoop(10, 10)}))
++
++	index.Add(LaxPolylineFromPoints([]Point{codingPt(-10, 0), codingPt(-10, 10)}))
++	index.Add(LaxLoopFromPoints([]Point{codingPt(20, 20), codingPt(20, 25), codingPt(25, 25)}))
++	index.Add(LaxPolygonFromPoints([][]Point{
++		{codingPt(30, 30), codingPt(30, 35), codingPt(35, 35), codingPt(35, 30)},
++		{codingPt(31, 31), codingPt(31, 32), codingPt(32, 32)},
++	}))
++
++	edges := &edgeVectorShape{}
++	edges.Add(codingPt(1, 3), codingPt(2, 3))
++	index.Add(edges)
++
++	return index
++}
++
++func TestShapeIndexCodingTruncatedData(t *testing.T) {
++	index := codingRichIndex()
++
++	var buf bytes.Buffer
++	if err := index.Encode(&buf); err != nil {
++		t.Fatalf("Encode failed: %v", err)
++	}
++	data := buf.Bytes()
++
++	for n := range len(data) {
++		got := NewShapeIndex()
++		if err := got.Decode(bytes.NewReader(data[:n])); err == nil {
++			t.Errorf("decoding the first %d bytes succeeded; want an error", n)
++		}
++	}
++}
++
++func TestShapeIndexCodingCorruptedData(t *testing.T) {
++	index := codingRichIndex()
++
++	var buf bytes.Buffer
++	if err := index.Encode(&buf); err != nil {
++		t.Fatalf("Encode failed: %v", err)
++	}
++	data := buf.Bytes()
++
++	rnd := rand.New(rand.NewSource(42))
++	panics, errors := 0, 0
++	for range 1000 {
++		corrupt := bytes.Clone(data)
++		for range 1 + rnd.Intn(3) {
++			corrupt[rnd.Intn(len(corrupt))] = byte(rnd.Intn(256))
++		}
++
++		got := NewShapeIndex()
++		func() {
++			defer func() {
++				if r := recover(); r != nil {
++					panics++
++				}
++			}()
++			if err := got.Decode(bytes.NewReader(corrupt)); err != nil {
++				errors++
++			}
++		}()
++	}
++
++	if panics != 0 {
++		t.Errorf("Decode panicked %d times on corrupted data", panics)
++	}
++	if errors == 0 {
++		t.Errorf("Decode accepted all corrupted data without an error")
++	}
++}
++
++func TestShapeIndexCodingOversizedCounts(t *testing.T) {
++	tests := []struct {
++		name string
++		data []byte
++	}{
++		{
++			name: "too many shape IDs",
++			data: codingUvarintIndex(uint64(math.MaxUint64)>>1, 0, 0),
++		},
++		{
++			name: "too many shapes",
++			data: codingUvarintIndex(1, uint64(math.MaxUint64)>>1, 0),
++		},
++		{
++			name: "too many cells",
++			data: codingUvarintIndex(0, 0, uint64(math.MaxUint64)>>1),
++		},
++		{
++			name: "too many vertices",
++			data: codingUvarintIndex(1, 1, 0),
++		},
++	}
++
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			got := NewShapeIndex()
++			if err := got.Decode(bytes.NewReader(test.data)); err == nil {
++				t.Errorf("Decode succeeded; want an error")
++			}
++		})
++	}
++}
++
++func TestShapeIndexCodingRandomData(t *testing.T) {
++	rnd := rand.New(rand.NewSource(7))
++	panics := 0
++	for range 1000 {
++		data := make([]byte, rnd.Intn(64))
++		rnd.Read(data)
++		func() {
++			defer func() {
++				if r := recover(); r != nil {
++					panics++
++				}
++			}()
++			got := NewShapeIndex()
++			_ = got.Decode(bytes.NewReader(data))
++		}()
++	}
++	if panics != 0 {
++		t.Errorf("Decode panicked %d times on random data", panics)
++	}
++}
++
++func TestShapeIndexCodingMultiFaceShapes(t *testing.T) {
++	index := NewShapeIndex()
++	// A polygon that covers most of the sphere.
++	index.Add(PolygonFromLoops([]*Loop{LoopFromPoints([]Point{
++		PointFromCoords(1, 0, 0),
++		PointFromCoords(0, 1, 0),
++		PointFromCoords(-1, 0, 0),
++	})}))
++	index.Add(LaxPolylineFromPoints([]Point{
++		PointFromCoords(1, 0, 0),
++		PointFromCoords(0, 0, 1),
++		PointFromCoords(0, 1, 0),
++	}))
++	index.Add(&PointVector{
++		PointFromCoords(-1, 0, 0),
++		PointFromCoords(0, -1, 0),
++	})
++
++	got := codingRoundTripIndex(t, index)
++	codingCompareIndexes(t, index, got)
++
++	if len(index.cells) < 2 {
++		t.Errorf("the index has %d cells; want cells on multiple faces", len(index.cells))
++	}
++}
++
++func TestShapeIndexCodingFullShape(t *testing.T) {
++	index := NewShapeIndex()
++	index.Add(LaxPolygonFromPoints([][]Point{{}}))
++
++	got := codingRoundTripIndex(t, index)
++	codingCompareIndexes(t, index, got)
++
++	shape, ok := got.Shape(0).(*LaxPolygon)
++	if !ok {
++		t.Fatalf("shape 0 is a %T, want a *LaxPolygon", got.Shape(0))
++	}
++	if !shape.IsFull() {
++		t.Errorf("the decoded full shape is not full")
++	}
++}
++
++func TestShapeIndexCodingDecodeResetsIndex(t *testing.T) {
++	index := NewShapeIndex()
++	index.Add(&PointVector{codingPt(1, 1)})
++
++	var buf bytes.Buffer
++	if err := index.Encode(&buf); err != nil {
++		t.Fatalf("Encode failed: %v", err)
++	}
++
++	// Decoding into an index that already has contents discards the old data.
++	got := NewShapeIndex()
++	got.Add(&PointVector{codingPt(2, 2), codingPt(3, 3), codingPt(4, 4)})
++	got.Add(codingLoop(0, 0))
++	if err := got.Decode(bytes.NewReader(buf.Bytes())); err != nil {
++		t.Fatalf("Decode failed: %v", err)
++	}
++	codingCompareIndexes(t, index, got)
++}
++
++func TestShapeIndexCodingConcatenatedIndexes(t *testing.T) {
++	first := NewShapeIndex()
++	first.Add(&PointVector{codingPt(1, 1)})
++	second := NewShapeIndex()
++	second.Add(codingLoop(0, 0))
++
++	var buf bytes.Buffer
++	for _, index := range []*ShapeIndex{first, second} {
++		if err := index.Encode(&buf); err != nil {
++			t.Fatalf("Encode failed: %v", err)
++		}
++	}
++
++	r := bytes.NewReader(buf.Bytes())
++	gotFirst, gotSecond := NewShapeIndex(), NewShapeIndex()
++	if err := gotFirst.Decode(r); err != nil {
++		t.Fatalf("decoding the first index failed: %v", err)
++	}
++	if err := gotSecond.Decode(r); err != nil {
++		t.Fatalf("decoding the second index failed: %v", err)
++	}
++	codingCompareIndexes(t, first, gotFirst)
++	codingCompareIndexes(t, second, gotSecond)
++}
++
++func TestShapeIndexCodingRandomShapes(t *testing.T) {
++	rnd := rand.New(rand.NewSource(1))
++
++	for range 25 {
++		index := NewShapeIndex()
++		for range rnd.Intn(6) {
++			numPoints := 1 + rnd.Intn(6)
++			pts := make([]Point, numPoints)
++			for i := range pts {
++				pts[i] = PointFromLatLng(LatLng{
++					Lat: s1.Angle(rnd.Float64()*180-90) * s1.Degree,
++					Lng: s1.Angle(rnd.Float64()*360-180) * s1.Degree,
++				})
++			}
++
++			switch rnd.Intn(5) {
++			case 0:
++				pv := PointVector(pts)
++				index.Add(&pv)
++			case 1:
++				p := Polyline(pts)
++				index.Add(&p)
++			case 2:
++				// Loops need at least three vertices to be initialized.
++				for len(pts) < 3 {
++					pts = append(pts, codingPt(rnd.Float64()*20, rnd.Float64()*20))
++				}
++				index.Add(LoopFromPoints(append(pts, pts[0])))
++			case 3:
++				index.Add(LaxPolylineFromPoints(pts))
++			case 4:
++				index.Add(LaxLoopFromPoints(pts))
++			}
++		}
++
++		codingCompareIndexes(t, index, codingRoundTripIndex(t, index))
++	}
++}
++
++func TestShapeIndexCodingSlowReader(t *testing.T) {
++	index := NewShapeIndex()
++	index.Add(PolygonFromLoops([]*Loop{codingLoop(0, 0)}))
++	index.Add(&PointVector{codingPt(1, 1), codingPt(2, 2)})
++
++	var buf bytes.Buffer
++	if err := index.Encode(&buf); err != nil {
++		t.Fatalf("Encode failed: %v", err)
++	}
++
++	got := NewShapeIndex()
++	r := iotest.OneByteReader(bytes.NewReader(buf.Bytes()))
++	if err := got.Decode(r); err != nil {
++		t.Fatalf("Decode failed with a slow reader: %v", err)
++	}
++	codingCompareIndexes(t, index, got)
++}
++
++func TestShapeIndexCodingWriteError(t *testing.T) {
++	index := codingRichIndex()
++	if err := index.Encode(errWriter{}); err == nil {
++		t.Errorf("Encode succeeded with a failing writer; want an error")
++	}
++}
++
++// errWriter is an io.Writer that always fails.
++type errWriter struct{}
++
++func (errWriter) Write(p []byte) (int, error) { return 0, io.ErrShortWrite }
++
++// codingUvarintIndex builds an encoded ShapeIndex header with the given values
++// for the number of shapes, and the remaining counts.
++func codingUvarintIndex(nextID, numShapes, numCells uint64) []byte {
++	var buf bytes.Buffer
++	writeUvarint := func(x uint64) {
++		for x >= 0x80 {
++			buf.WriteByte(byte(x) | 0x80)
++			x >>= 7
++		}
++		buf.WriteByte(byte(x))
++	}
++
++	buf.WriteByte(byte(shapeIndexEncodingVersion))
++	buf.Write([]byte{10, 0, 0, 0}) // maxEdgesPerCell
++	writeUvarint(nextID)
++	writeUvarint(numShapes)
++	writeUvarint(numCells)
++	return buf.Bytes()
++}

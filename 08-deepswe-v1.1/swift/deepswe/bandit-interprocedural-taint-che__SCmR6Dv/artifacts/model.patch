@@ -1,0 +1,1628 @@
+diff --git a/bandit/core/issue.py b/bandit/core/issue.py
+index b2d9015..5387f4a 100644
+--- a/bandit/core/issue.py
++++ b/bandit/core/issue.py
+@@ -32,6 +32,7 @@ class Cwe:
+     IMPROPER_CHECK_OF_EXCEPT_COND = 703
+     INCORRECT_PERMISSION_ASSIGNMENT = 732
+     INAPPROPRIATE_ENCODING_FOR_OUTPUT_CONTEXT = 838
++    SSRF = 918
+ 
+     MITRE_URL_PATTERN = "https://cwe.mitre.org/data/definitions/%s.html"
+ 
+diff --git a/bandit/core/taint.py b/bandit/core/taint.py
+new file mode 100644
+index 0000000..64e9c23
+--- /dev/null
++++ b/bandit/core/taint.py
+@@ -0,0 +1,587 @@
++#
++# SPDX-License-Identifier: Apache-2.0
++"""Lightweight taint tracking helpers used by the taint related plugins.
++
++This module implements a very small, fast and intentionally conservative
++intra-module taint analysis.  It answers a single question: "does the value
++represented by this AST expression originate from user controlled input?".
++
++The analysis is *flow insensitive* and works on a least fixpoint: every
++assignment that produces a tainted value marks the assigned name(s) as
++tainted and the whole module is re-analyzed until nothing changes anymore.
++Because taint is a monotonic property (a name is either tainted or not) the
++fixpoint always terminates.
++
++Only the pieces required by the taint plugins are modeled:
++
++* sources: ``request.args``/``request.form``/``request.cookies`` (and friends),
++  ``sys.argv``, ``input()`` and ``os.environ``
++* propagation: concatenation, f-strings, ``%`` formatting, ``str.format``,
++  ``+=``, walrus assignments, calls (with tainted arguments), multi hop
++  assignments and nested functions (closures)
++* sanitizers: ``int()``, ``shlex.quote()``, ``os.path.basename()``,
++  ``flask.escape()`` and ``markupsafe.escape()``
++"""
++import ast
++
++# Attribute accesses on the request object that hold user controlled data.
++REQUEST_ATTRIBUTES = frozenset(
++    [
++        "args",
++        "form",
++        "cookies",
++        "headers",
++        "values",
++        "data",
++        "json",
++        "files",
++        "query_string",
++        "get_json",
++    ]
++)
++
++# Fully qualified names of objects that are considered user controlled.
++TAINTED_OBJECTS = frozenset(
++    [
++        "sys.argv",
++        "os.environ",
++        "os.environb",
++        "environ",
++        "os.getenv",
++    ]
++)
++
++# Callables that return user controlled data.
++TAINTED_CALLS = frozenset(["input", "raw_input"])
++
++# Callables/methods that neutralize user controlled data.
++SANITIZERS = frozenset(
++    [
++        "int",
++        "shlex.quote",
++        "os.path.basename",
++        "flask.escape",
++        "markupsafe.escape",
++    ]
++)
++
++MAX_FIXPOINT_ROUNDS = 50
++
++# Node types that open a new lexical scope.
++NESTED_SCOPES = (
++    ast.FunctionDef,
++    ast.AsyncFunctionDef,
++    ast.Lambda,
++    ast.ClassDef,
++)
++
++
++def dotted_name(node):
++    """Return the dotted name referenced by a Name/Attribute chain.
++
++    Returns ``None`` for anything else.
++    """
++    if isinstance(node, ast.Name):
++        return node.id
++    if isinstance(node, ast.Attribute):
++        base = dotted_name(node.value)
++        if base is None:
++            return None
++        return f"{base}.{node.attr}"
++    return None
++
++
++def _is_source(name):
++    """Is the (resolved) dotted name a source of user controlled data?"""
++    if not name:
++        return False
++    if name in TAINTED_OBJECTS:
++        return True
++    parts = name.split(".")
++    if len(parts) >= 2 and parts[-2] == "request":
++        return parts[-1] in REQUEST_ATTRIBUTES
++    return False
++
++
++def _subscript_key(analysis, node):
++    """Build a canonical key for ``name['constant']`` style bindings."""
++    if not isinstance(node, ast.Subscript):
++        return None
++    base = analysis.resolve(node.value)
++    if base is None:
++        return None
++    index = node.slice
++    if getattr(ast, "Index", None) and isinstance(index, ast.Index):
++        index = index.value  # pragma: no cover - python < 3.9
++    if not isinstance(index, ast.Constant):
++        return None
++    try:
++        return f"{base}[{index.value!r}]"
++    except TypeError:  # pragma: no cover - unhashable constants
++        return None
++
++
++class _Scope:
++    """A lexical scope, either the module or a function/class body."""
++
++    def __init__(self, node, parent, is_function=False):
++        self.node = node
++        self.parent = parent
++        self.is_function = is_function
++        self.name = getattr(node, "name", None)
++        self.bound = set()
++        self.tainted = set()
++        self.globals = set()
++        self.nonlocals = set()
++        self.returns = []
++        self.defaults = []
++
++    def __repr__(self):  # pragma: no cover - debugging helper
++        name = getattr(self.node, "name", "<module>")
++        return f"<Scope {name} tainted={sorted(self.tainted)}>"
++
++
++class TaintAnalysis:
++    """Taint state for a single module."""
++
++    def __init__(self, node):
++        self.root = node
++        self.aliases = {}
++        self.tainted_attributes = set()
++        self.tainted_subscripts = set()
++        self._scopes = {}
++        self._functions = {}
++        self._assignments = []
++        self._calls = []
++        self.tainted_functions = set()
++        self.module_scope = _Scope(node, None)
++        self._collect_imports(node)
++        self._walk(node, self.module_scope)
++        self._collect_lambda_names()
++        self._solve()
++
++    # ------------------------------------------------------------------
++    # building the analysis
++    # ------------------------------------------------------------------
++    def _collect_imports(self, node):
++        for child in ast.walk(node):
++            if isinstance(child, ast.Import):
++                for name in child.names:
++                    if name.asname:
++                        self.aliases[name.asname] = name.name
++            elif isinstance(child, ast.ImportFrom):
++                if child.module is None:
++                    continue
++                for name in child.names:
++                    qualified = f"{child.module}.{name.name}"
++                    self.aliases[name.asname or name.name] = qualified
++
++    def _walk(self, node, scope):
++        """Create scopes, record assignments and map nodes to their scope."""
++        for child in ast.iter_child_nodes(node):
++            self._scopes[id(child)] = scope
++            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
++                inner = _Scope(child, scope, is_function=True)
++                self._bind_parameters(child, inner)
++                self._functions.setdefault(child.name, []).append(inner)
++                for stmt in list(child.decorator_list) + list(
++                    child.args.defaults
++                ) + [
++                    d
++                    for d in child.args.kw_defaults
++                    if d is not None
++                ]:
++                    self._record(stmt, scope)
++                    self._walk(stmt, scope)
++                self._collect_declarations(child, inner)
++                self._scopes[id(child)] = inner
++                self._walk(child, inner)
++            elif isinstance(child, ast.Lambda):
++                inner = _Scope(child, scope, is_function=True)
++                self._bind_parameters(child, inner)
++                self._scopes[id(child)] = inner
++                self._scopes[id(child.body)] = inner
++                self._walk(child.args, inner)
++                self._walk(child.body, inner)
++            elif isinstance(child, ast.ClassDef):
++                inner = _Scope(child, scope)
++                self._scopes[id(child)] = inner
++                self._walk(child, inner)
++            else:
++                self._record(child, scope)
++                self._walk(child, scope)
++
++    def _collect_lambda_names(self):
++        """Remember lambdas that are bound to a name, they can be called."""
++        for child in ast.walk(self.root):
++            if not isinstance(child, ast.Assign):
++                continue
++            if not isinstance(child.value, ast.Lambda):
++                continue
++            scope = self._scopes.get(id(child.value))
++            if scope is None:
++                continue
++            for target in child.targets:
++                if isinstance(target, ast.Name):
++                    self._functions.setdefault(target.id, []).append(scope)
++
++    def _bind_parameters(self, node, scope):
++        args = node.args
++        positional = list(args.posonlyargs) + list(args.args)
++        names = [a.arg for a in positional]
++        if args.vararg:
++            names.append(args.vararg.arg)
++        names += [a.arg for a in args.kwonlyargs]
++        if args.kwarg:
++            names.append(args.kwarg.arg)
++        scope.bound.update(names)
++        # defaults may themselves depend on user controlled input
++        missing = len(positional) - len(args.defaults)
++        for index, default in enumerate(args.defaults):
++            scope.defaults.append((names[missing + index], default))
++        for arg, default in zip(args.kwonlyargs, args.kw_defaults):
++            if default is not None:
++                scope.defaults.append((arg.arg, default))
++
++    def _collect_declarations(self, node, scope):
++        """Collect ``global``/``nonlocal`` declarations of a function body."""
++        stack = list(ast.iter_child_nodes(node))
++        while stack:
++            child = stack.pop()
++            if isinstance(child, NESTED_SCOPES):
++                continue
++            if isinstance(child, ast.Global):
++                scope.globals.update(child.names)
++            elif isinstance(child, ast.Nonlocal):
++                scope.nonlocals.update(child.names)
++            stack.extend(ast.iter_child_nodes(child))
++
++    def _record(self, node, scope):
++        """Record a single taint relevant statement of ``node``.
++
++        The caller is responsible for walking the rest of the tree, nested
++        scopes are never recorded with the scope of their parent.
++        """
++        if isinstance(node, ast.Assign):
++            self._assignments.append((scope, list(node.targets), node.value))
++        elif isinstance(node, ast.AnnAssign):
++            if node.value is not None:
++                self._assignments.append((scope, [node.target], node.value))
++        elif isinstance(node, ast.AugAssign):
++            self._assignments.append((scope, [node.target], node.value))
++        elif isinstance(node, ast.NamedExpr):
++            self._assignments.append((scope, [node.target], node.value))
++        elif isinstance(node, (ast.For, ast.AsyncFor)):
++            self._assignments.append((scope, [node.target], node.iter))
++        elif isinstance(node, ast.comprehension):
++            self._assignments.append((scope, [node.target], node.iter))
++        elif isinstance(node, (ast.Import, ast.ImportFrom)):
++            return
++        if isinstance(node, ast.Return):
++            if node.value is not None:
++                scope.returns.append(node)
++        if isinstance(node, ast.Call):
++            self._calls.append(node)
++
++    def _solve(self):
++        rounds = min(
++            len(self._assignments) + len(self._calls) + 5, MAX_FIXPOINT_ROUNDS
++        )
++        for _ in range(rounds):
++            changed = False
++            for scope, targets, value in self._assignments:
++                if value is None:
++                    continue
++                if self.is_tainted(scope, value):
++                    for target in targets:
++                        changed |= self._mark(scope, target)
++            for call in self._calls:
++                changed |= self._propagate_through_call(call)
++            changed |= self._solve_defaults()
++            changed |= self._solve_returns()
++            if not changed:
++                break
++
++    def _solve_defaults(self):
++        """Taint parameters that are bound to a tainted default."""
++        changed = False
++        for scope in self._scopes.values():
++            for name, default in scope.defaults:
++                if name in scope.tainted:
++                    continue
++                if self.is_tainted(scope, default):
++                    scope.tainted.add(name)
++                    changed = True
++        return changed
++
++    def _solve_returns(self):
++        """Track functions that return tainted values."""
++        changed = False
++        for scope in self._scopes.values():
++            if not scope.is_function or not scope.returns:
++                continue
++            if scope.name in self.tainted_functions:
++                continue
++            for ret in scope.returns:
++                if self.is_tainted(scope, ret.value):
++                    self.tainted_functions.add(scope.name)
++                    changed = True
++                    break
++        return changed
++
++    # ------------------------------------------------------------------
++    # marking tainted values
++    # ------------------------------------------------------------------
++    def _mark(self, scope, node):
++        changed = False
++        if isinstance(node, ast.Name):
++            if node.id in scope.globals:
++                scope = self.module_scope
++            if node.id not in scope.tainted:
++                scope.tainted.add(node.id)
++                changed = True
++        elif isinstance(node, ast.Attribute):
++            name = self.resolve(node)
++            if name and name not in self.tainted_attributes:
++                self.tainted_attributes.add(name)
++                changed = True
++        elif isinstance(node, ast.Subscript):
++            key = _subscript_key(self, node)
++            if key and key not in self.tainted_subscripts:
++                self.tainted_subscripts.add(key)
++                changed = True
++        elif isinstance(node, (ast.Tuple, ast.List, ast.Set)):
++            for element in node.elts:
++                changed |= self._mark(scope, element)
++        elif isinstance(node, ast.Starred):
++            changed |= self._mark(scope, node.value)
++        return changed
++
++    def _propagate_through_call(self, call):
++        """Taint the parameters of local functions called with tainted args."""
++        func = call.func
++        if not isinstance(func, ast.Name):
++            return False
++        candidates = self._functions.get(func.id)
++        if not candidates:
++            return False
++        scope = self.scope_of(call)
++        args = list(call.args)
++        keywords = {kw.arg: kw.value for kw in call.keywords if kw.arg}
++        changed = False
++        for target in candidates:
++            positional = list(target.node.args.posonlyargs) + list(
++                target.node.args.args
++            )
++            for index, param in enumerate(positional):
++                if index >= len(args):
++                    break
++                if self.is_tainted(scope, args[index]):
++                    changed |= self._taint_parameter(target, param.arg)
++            for name, value in keywords.items():
++                all_params = positional + list(target.node.args.kwonlyargs)
++                for param in all_params:
++                    if param.arg == name and self.is_tainted(scope, value):
++                        changed |= self._taint_parameter(target, name)
++        return changed
++
++    def _taint_parameter(self, scope, name):
++        if name not in scope.tainted:
++            scope.tainted.add(name)
++            return True
++        return False
++
++    # ------------------------------------------------------------------
++    # queries
++    # ------------------------------------------------------------------
++    def resolve(self, node):
++        """Resolve aliases in a dotted name.
++
++        ``sp.run`` becomes ``subprocess.run`` for example.
++        """
++        dotted = dotted_name(node)
++        if dotted is None:
++            return None
++        parts = dotted.split(".")
++        for index in range(1, len(parts) + 1):
++            prefix = ".".join(parts[:index])
++            if prefix in self.aliases:
++                suffix = parts[index:]
++                alias = self.aliases[prefix].split(".")
++                return ".".join(alias + suffix)
++        return dotted
++
++    def scope_of(self, node):
++        scope = self._scopes.get(id(node))
++        return self.module_scope if scope is None else scope
++
++    def _lookup(self, scope, name):
++        current = scope
++        while current is not None:
++            if name in current.globals:
++                return name in self.module_scope.tainted
++            if name in current.nonlocals:
++                parent = current.parent
++                while parent is not None:
++                    if name in parent.tainted:
++                        return True
++                    if name in parent.bound:
++                        return False
++                    parent = parent.parent
++                return False
++            if name in current.tainted:
++                return True
++            if name in current.bound:
++                return False
++            current = current.parent
++        return False
++
++    def is_tainted(self, scope, node):
++        """Does ``node`` evaluate to user controlled data?"""
++        if node is None:
++            return False
++        if isinstance(node, ast.Constant):
++            return False
++        if isinstance(node, ast.Name):
++            return self._lookup(scope, node.id)
++        if isinstance(node, ast.Attribute):
++            name = self.resolve(node)
++            if _is_source(name):
++                return True
++            if name in self.tainted_attributes:
++                return True
++            if name and name.split(".")[0] in self.tainted_attributes:
++                return True
++            return self.is_tainted(scope, node.value)
++        if isinstance(node, ast.Subscript):
++            value = node.value
++            if isinstance(value, ast.Attribute):
++                name = self.resolve(value)
++                if _is_source(name):
++                    return True
++            if _subscript_key(self, node) in self.tainted_subscripts:
++                return True
++            return self.is_tainted(scope, value)
++        if isinstance(node, ast.Call):
++            return self._call_is_tainted(scope, node)
++        if isinstance(node, ast.JoinedStr):
++            return any(
++                self.is_tainted(scope, value)
++                for value in node.values
++                if isinstance(value, ast.FormattedValue)
++            )
++        if isinstance(node, ast.FormattedValue):
++            return self.is_tainted(scope, node.value)
++        if isinstance(node, ast.BinOp):
++            return self.is_tainted(scope, node.left) or self.is_tainted(
++                scope, node.right
++            )
++        if isinstance(node, ast.BoolOp):
++            return any(self.is_tainted(scope, value) for value in node.values)
++        if isinstance(node, ast.IfExp):
++            return self.is_tainted(scope, node.body) or self.is_tainted(
++                scope, node.orelse
++            )
++        if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
++            return any(self.is_tainted(scope, elt) for elt in node.elts)
++        if isinstance(node, ast.Dict):
++            return any(
++                self.is_tainted(scope, key) or self.is_tainted(scope, value)
++                for key, value in zip(node.keys, node.values)
++            )
++        if isinstance(node, ast.Starred):
++            return self.is_tainted(scope, node.value)
++        if isinstance(node, ast.UnaryOp):
++            return self.is_tainted(scope, node.operand)
++        if isinstance(node, ast.Await):
++            return self.is_tainted(scope, node.value)
++        if isinstance(node, (ast.Yield, ast.YieldFrom)):
++            return self.is_tainted(scope, node.value)
++        if isinstance(node, ast.NamedExpr):
++            return self.is_tainted(scope, node.value)
++        return False
++
++    def _call_is_tainted(self, scope, node):
++        name = self.resolve(node.func)
++        if name and name in SANITIZERS:
++            return False
++        if name and name in TAINTED_CALLS:
++            return True
++        if name:
++            prefix = name.rsplit(".", 1)[0] if "." in name else ""
++            if prefix and _is_source(prefix):
++                return True
++            if name in TAINTED_OBJECTS:
++                return True
++            if name.rsplit(".", 1)[-1] in self.tainted_functions:
++                return True
++        if isinstance(node.func, ast.Attribute):
++            if self.is_tainted(scope, node.func.value):
++                return True
++        for arg in node.args:
++            if self.is_tainted(scope, arg):
++                return True
++        for keyword in node.keywords:
++            if self.is_tainted(scope, keyword.value):
++                return True
++        return False
++
++
++_CACHE_ATTR = "_bandit_taint_analysis"
++
++
++def has_true_keyword(node, name):
++    """Is ``name`` passed to the call as a keyword with a true constant?"""
++    for keyword in node.keywords:
++        if keyword.arg == name:
++            return (
++                isinstance(keyword.value, ast.Constant)
++                and bool(keyword.value.value)
++            )
++    return False
++
++
++def sink_context(context):
++    """Collect everything needed to evaluate a potential sink call.
++
++    Returns a ``(analysis, scope, name)`` tuple, or ``None`` when the node is
++    not a call or the taint state could not be determined.
++    """
++    node = context.node
++    if not isinstance(node, ast.Call):
++        return None
++    analysis = get_analysis(node)
++    if analysis is None:
++        return None
++    name = analysis.resolve(node.func)
++    if not name:
++        name = context.call_function_name_qual or ""
++    return analysis, analysis.scope_of(node), name
++
++
++def get_root(node):
++    """Return the outermost node the given node belongs to."""
++    root = node
++    while hasattr(root, "_bandit_parent"):
++        root = root._bandit_parent
++    return root
++
++
++def get_analysis(node):
++    """Return the (cached) taint analysis for the module ``node`` belongs to.
++
++    ``None`` is returned when the taint state cannot be determined.
++    """
++    if node is None:
++        return None
++    root = get_root(node)
++    if not isinstance(root, ast.AST):  # pragma: no cover - defensive
++        return None
++    analysis = getattr(root, _CACHE_ATTR, None)
++    if analysis is None:
++        try:
++            analysis = TaintAnalysis(root)
++        except RecursionError:  # pragma: no cover - defensive
++            return None
++        setattr(root, _CACHE_ATTR, analysis)
++    return analysis
+diff --git a/bandit/plugins/taint_path.py b/bandit/plugins/taint_path.py
+new file mode 100644
+index 0000000..b638952
+--- /dev/null
++++ b/bandit/plugins/taint_path.py
+@@ -0,0 +1,88 @@
++#
++# SPDX-License-Identifier: Apache-2.0
++r"""
++====================================================
++B622: Potential path traversal from untrusted input
++====================================================
++
++Untrusted data used as the filename of a builtin ``open()`` call is reported.
++Bandit follows the data through variables, string concatenation, f-strings,
++``%`` formatting, ``str.format``, ``+=``, assignment expressions, helper calls,
++nested functions and functions invoked with tainted arguments.
++
++Only the unqualified builtin ``open()`` is considered a sink, calls such as
++``tarfile.open()`` are handled by their own plugins.  Values sanitized with
++``int()``, ``shlex.quote()``, ``os.path.basename()``, ``flask.escape()`` or
++``markupsafe.escape()`` are considered safe.
++
++Sink: ``open``.
++
++:Example:
++
++.. code-block:: none
++
++    >> Issue: [B622:taint_path_traversal] Possible path traversal: untrusted
++       input reaches open().
++       Severity: High   Confidence: Medium
++       CWE: CWE-22 (https://cwe.mitre.org/data/definitions/22.html)
++       Location: ./examples/taint_path_traversal.py:7:11
++
++.. seealso::
++
++ - https://cwe.mitre.org/data/definitions/22.html
++
++.. versionadded:: 1.9.5
++
++"""
++import ast
++
++import bandit
++from bandit.core import issue
++from bandit.core import taint
++from bandit.core import test_properties as test
++
++FILENAME_KEYWORDS = frozenset(["file", "name", "filename", "path"])
++
++
++@test.checks("Call")
++@test.test_id("B622")
++def taint_path_traversal(context):
++    """**B622: Potential path traversal through untrusted input**
++
++    Untrusted input used as the path of a builtin ``open()`` call is reported.
++
++    .. versionadded:: 1.9.5
++
++    """
++    node = context.node
++    if not isinstance(node.func, ast.Name) or node.func.id != "open":
++        return None
++
++    sink = taint.sink_context(context)
++    if sink is None:
++        return None
++    analysis, scope, name = sink
++    # the sink must not be shadowed by an import, e.g. ``from x import open``
++    if name != "open":
++        return None
++
++    tainted = bool(node.args) and analysis.is_tainted(scope, node.args[0])
++    if not tainted:
++        tainted = any(
++            keyword.arg in FILENAME_KEYWORDS
++            and analysis.is_tainted(scope, keyword.value)
++            for keyword in node.keywords
++        )
++
++    if not tainted:
++        return None
++
++    return bandit.Issue(
++        severity=bandit.HIGH,
++        confidence=bandit.MEDIUM,
++        cwe=issue.Cwe.PATH_TRAVERSAL,
++        text=(
++            "Possible path traversal: untrusted input reaches open() without "
++            "validation."
++        ),
++    )
+diff --git a/bandit/plugins/taint_shell.py b/bandit/plugins/taint_shell.py
+new file mode 100644
+index 0000000..6c55cf6
+--- /dev/null
++++ b/bandit/plugins/taint_shell.py
+@@ -0,0 +1,99 @@
++#
++# SPDX-License-Identifier: Apache-2.0
++r"""
++================================================
++B621: Potential shell injection from untrusted input
++================================================
++
++Untrusted data that reaches a command execution sink is reported.  Bandit
++follows the data through variables, string concatenation, f-strings, ``%``
++formatting, ``str.format``, ``+=``, assignment expressions, helper calls,
++nested functions and functions invoked with tainted arguments.  Sinks are
++resolved through import aliases, e.g. ``import subprocess as sp`` followed by
++``sp.run(...)``.
++
++``os.system`` and ``os.popen`` are always reported, the ``subprocess`` entry
++points are only reported when the command is passed to a shell
++(``shell=True``).  Values sanitized with ``int()``, ``shlex.quote()``,
++``os.path.basename()``, ``flask.escape()`` or ``markupsafe.escape()`` are
++considered safe.
++
++Sinks: ``os.system``, ``os.popen``, ``subprocess.call``, ``subprocess.run``
++and ``subprocess.Popen`` with ``shell=True``.
++
++:Example:
++
++.. code-block:: none
++
++    >> Issue: [B621:taint_shell_injection] Possible shell injection: untrusted
++       input reaches a shell command.
++       Severity: High   Confidence: Medium
++       CWE: CWE-78 (https://cwe.mitre.org/data/definitions/78.html)
++       Location: ./examples/taint_shell_injection.py:8:0
++
++.. seealso::
++
++ - https://cwe.mitre.org/data/definitions/78.html
++
++.. versionadded:: 1.9.5
++
++"""
++import bandit
++from bandit.core import issue
++from bandit.core import taint
++from bandit.core import test_properties as test
++
++# Sinks that always interpret their argument with a shell.
++SHELL_SINKS = frozenset(["os.system", "os.popen"])
++
++# Sinks that only interpret their argument with a shell when shell=True.
++SHELL_TRUE_SINKS = frozenset(
++    ["subprocess.call", "subprocess.run", "subprocess.Popen"]
++)
++
++
++@test.checks("Call")
++@test.test_id("B621")
++def taint_shell_injection(context):
++    """**B621: Potential shell injection through untrusted input**
++
++    Untrusted input that ends up in ``os.system``, ``os.popen`` or in a
++    ``subprocess`` call executed with ``shell=True`` is reported.
++
++    .. versionadded:: 1.9.5
++
++    """
++    sink = taint.sink_context(context)
++    if sink is None:
++        return None
++    analysis, scope, name = sink
++
++    if name in SHELL_SINKS:
++        pass
++    elif name in SHELL_TRUE_SINKS:
++        if not taint.has_true_keyword(context.node, "shell"):
++            return None
++    else:
++        return None
++
++    node = context.node
++    tainted = any(analysis.is_tainted(scope, arg) for arg in node.args)
++    if not tainted:
++        tainted = any(
++            analysis.is_tainted(scope, keyword.value)
++            for keyword in node.keywords
++            if keyword.arg != "shell"
++        )
++
++    if not tainted:
++        return None
++
++    return bandit.Issue(
++        severity=bandit.HIGH,
++        confidence=bandit.MEDIUM,
++        cwe=issue.Cwe.OS_COMMAND_INJECTION,
++        text=(
++            "Possible shell injection: untrusted input reaches a shell "
++            "command."
++        ),
++    )
+diff --git a/bandit/plugins/taint_sql.py b/bandit/plugins/taint_sql.py
+new file mode 100644
+index 0000000..27c96c0
+--- /dev/null
++++ b/bandit/plugins/taint_sql.py
+@@ -0,0 +1,91 @@
++#
++# SPDX-License-Identifier: Apache-2.0
++r"""
++===========================================
++B620: Potential SQL injection from untrusted input
++===========================================
++
++User controlled data that reaches a database cursor sink through variables,
++string concatenation, f-strings, ``%`` formatting, ``str.format`` or any other
++helper call is reported.  Bandit follows the data through assignments (also
++across multiple hops), nested functions and local functions that are invoked
++with tainted arguments.
++
++Queries are only reported when the tainted value ends up in the *query*
++argument.  Parameterized queries, where the untrusted value is only passed as
++a bound parameter, are not reported.  Values sanitized with ``int()``,
++``shlex.quote()``, ``os.path.basename()``, ``flask.escape()`` or
++``markupsafe.escape()`` are considered safe.
++
++Sinks: ``execute``, ``executemany``.
++
++:Example:
++
++.. code-block:: none
++
++    >> Issue: [B620:taint_sql_injection] Possible SQL injection: untrusted
++       input reaches a SQL query.
++       Severity: High   Confidence: Medium
++       CWE: CWE-89 (https://cwe.mitre.org/data/definitions/89.html)
++       Location: ./examples/taint_sql_injection.py:9:4
++
++.. seealso::
++
++ - https://cwe.mitre.org/data/definitions/89.html
++
++.. versionadded:: 1.9.5
++
++"""
++import bandit
++from bandit.core import issue
++from bandit.core import taint
++from bandit.core import test_properties as test
++
++SINKS = frozenset(["execute", "executemany"])
++
++# Keywords that hold the statement instead of the parameters.
++QUERY_KEYWORDS = frozenset(["query", "sql", "statement", "operation"])
++
++
++@test.checks("Call")
++@test.test_id("B620")
++def taint_sql_injection(context):
++    """**B620: Potential SQL injection through untrusted input**
++
++    Untrusted input (``request.args``, ``request.form``, ``request.cookies``,
++    ``sys.argv``, ``input()`` and ``os.environ``) that flows into the query
++    argument of ``execute()``/``executemany()`` is reported.
++
++    .. versionadded:: 1.9.5
++
++    """
++    sink = taint.sink_context(context)
++    if sink is None:
++        return None
++    analysis, scope, name = sink
++    if name.rsplit(".", 1)[-1] not in SINKS:
++        return None
++
++    node = context.node
++    if node.args:
++        # only the query itself is dangerous, bound parameters are safe
++        tainted = analysis.is_tainted(scope, node.args[0])
++    else:
++        tainted = any(
++            keyword.arg in QUERY_KEYWORDS
++            and analysis.is_tainted(scope, keyword.value)
++            for keyword in node.keywords
++        )
++
++    if not tainted:
++        return None
++
++    return bandit.Issue(
++        severity=bandit.HIGH,
++        confidence=bandit.MEDIUM,
++        cwe=issue.Cwe.SQL_INJECTION,
++        text=(
++            "Possible SQL injection: untrusted input reaches a SQL query "
++            "without parameterization."
++        ),
++    )
+diff --git a/bandit/plugins/taint_ssrf.py b/bandit/plugins/taint_ssrf.py
+new file mode 100644
+index 0000000..b66373b
+--- /dev/null
++++ b/bandit/plugins/taint_ssrf.py
+@@ -0,0 +1,78 @@
++#
++# SPDX-License-Identifier: Apache-2.0
++r"""
++================================================
++B623: Potential SSRF from untrusted input
++================================================
++
++Untrusted data used as the URL of an outgoing request is reported.  Bandit
++follows the data through variables, string concatenation, f-strings, ``%``
++formatting, ``str.format``, ``+=``, assignment expressions, helper calls,
++nested functions and functions invoked with tainted arguments.  Sinks are
++resolved through import aliases.
++
++Values sanitized with ``int()``, ``shlex.quote()``, ``os.path.basename()``,
++``flask.escape()`` or ``markupsafe.escape()`` are considered safe.
++
++Sinks: ``requests.get``, ``requests.post`` and ``urllib.request.urlopen``.
++
++:Example:
++
++.. code-block:: none
++
++    >> Issue: [B623:taint_ssrf] Possible SSRF: untrusted input reaches an
++       outgoing request.
++       Severity: High   Confidence: Medium
++       CWE: CWE-918 (https://cwe.mitre.org/data/definitions/918.html)
++       Location: ./examples/taint_ssrf.py:8:11
++
++.. seealso::
++
++ - https://cwe.mitre.org/data/definitions/918.html
++
++.. versionadded:: 1.9.5
++
++"""
++import bandit
++from bandit.core import issue
++from bandit.core import taint
++from bandit.core import test_properties as test
++
++SINKS = frozenset(["requests.get", "requests.post", "urllib.request.urlopen"])
++
++
++@test.checks("Call")
++@test.test_id("B623")
++def taint_ssrf(context):
++    """**B623: Potential SSRF through untrusted input**
++
++    Untrusted input used as the URL of an outgoing request is reported.
++
++    .. versionadded:: 1.9.5
++
++    """
++    sink = taint.sink_context(context)
++    if sink is None:
++        return None
++    analysis, scope, name = sink
++    if name not in SINKS:
++        return None
++
++    node = context.node
++    # only the URL itself is dangerous, other arguments are irrelevant
++    tainted = bool(node.args) and analysis.is_tainted(scope, node.args[0])
++    if not tainted:
++        tainted = any(
++            keyword.arg == "url" and analysis.is_tainted(scope, keyword.value)
++            for keyword in node.keywords
++        )
++
++    if not tainted:
++        return None
++
++    return bandit.Issue(
++        severity=bandit.HIGH,
++        confidence=bandit.MEDIUM,
++        cwe=issue.Cwe.SSRF,
++        text="Possible SSRF: untrusted input reaches an outgoing request.",
++    )
+diff --git a/bandit/plugins/taint_xss.py b/bandit/plugins/taint_xss.py
+new file mode 100644
+index 0000000..fe263e9
+--- /dev/null
++++ b/bandit/plugins/taint_xss.py
+@@ -0,0 +1,83 @@
++#
++# SPDX-License-Identifier: Apache-2.0
++r"""
++=================================================
++B624: Potential XSS from untrusted input
++=================================================
++
++Untrusted data rendered by Flask without escaping is reported.  Bandit follows
++the data through variables, string concatenation, f-strings, ``%`` formatting,
++``str.format``, ``+=``, assignment expressions, helper calls, nested functions
++and functions invoked with tainted arguments.  Sinks are resolved through
++import aliases.
++
++Values sanitized with ``int()``, ``shlex.quote()``, ``os.path.basename()``,
++``flask.escape()`` or ``markupsafe.escape()`` are considered safe.
++
++Sinks: ``render_template_string``, ``markupsafe.Markup`` and
++``make_response``.
++
++:Example:
++
++.. code-block:: none
++
++    >> Issue: [B624:taint_xss] Possible XSS: untrusted input reaches a
++       template.
++       Severity: High   Confidence: Medium
++       CWE: CWE-79 (https://cwe.mitre.org/data/definitions/79.html)
++       Location: ./examples/taint_xss.py:8:11
++
++.. seealso::
++
++ - https://cwe.mitre.org/data/definitions/79.html
++
++.. versionadded:: 1.9.5
++
++"""
++import bandit
++from bandit.core import issue
++from bandit.core import taint
++from bandit.core import test_properties as test
++
++# Sinks matched on their (unqualified) name.
++XSS_SINKS = frozenset(["render_template_string", "make_response"])
++
++# markupsafe.Markup is matched on its exact, alias resolved name.
++MARKUP_SINK = "markupsafe.Markup"
++
++
++@test.checks("Call")
++@test.test_id("B624")
++def taint_xss(context):
++    """**B624: Potential XSS through untrusted input**
++
++    Untrusted input rendered by ``render_template_string``,
++    ``markupsafe.Markup`` or ``make_response`` is reported.
++
++    .. versionadded:: 1.9.5
++
++    """
++    sink = taint.sink_context(context)
++    if sink is None:
++        return None
++    analysis, scope, name = sink
++    if name.rsplit(".", 1)[-1] not in XSS_SINKS and name != MARKUP_SINK:
++        return None
++
++    node = context.node
++    tainted = any(analysis.is_tainted(scope, arg) for arg in node.args)
++    if not tainted:
++        tainted = any(
++            analysis.is_tainted(scope, keyword.value)
++            for keyword in node.keywords
++        )
++
++    if not tainted:
++        return None
++
++    return bandit.Issue(
++        severity=bandit.HIGH,
++        confidence=bandit.MEDIUM,
++        cwe=issue.Cwe.XSS,
++        text="Possible XSS: untrusted input reaches an HTML template.",
++    )
+diff --git a/doc/source/plugins/b620_taint_sql_injection.rst b/doc/source/plugins/b620_taint_sql_injection.rst
+new file mode 100644
+index 0000000..2f386c8
+--- /dev/null
++++ b/doc/source/plugins/b620_taint_sql_injection.rst
+@@ -0,0 +1,6 @@
++-----------------------------
++B620: taint_sql_injection
++-----------------------------
++
++.. automodule:: bandit.plugins.taint_sql
++   :no-index:
+diff --git a/doc/source/plugins/b621_taint_shell_injection.rst b/doc/source/plugins/b621_taint_shell_injection.rst
+new file mode 100644
+index 0000000..d2937e1
+--- /dev/null
++++ b/doc/source/plugins/b621_taint_shell_injection.rst
+@@ -0,0 +1,6 @@
++-----------------------------
++B621: taint_shell_injection
++-----------------------------
++
++.. automodule:: bandit.plugins.taint_shell
++   :no-index:
+diff --git a/doc/source/plugins/b622_taint_path_traversal.rst b/doc/source/plugins/b622_taint_path_traversal.rst
+new file mode 100644
+index 0000000..36a9a24
+--- /dev/null
++++ b/doc/source/plugins/b622_taint_path_traversal.rst
+@@ -0,0 +1,6 @@
++-----------------------------
++B622: taint_path_traversal
++-----------------------------
++
++.. automodule:: bandit.plugins.taint_path
++   :no-index:
+diff --git a/doc/source/plugins/b623_taint_ssrf.rst b/doc/source/plugins/b623_taint_ssrf.rst
+new file mode 100644
+index 0000000..eb774d1
+--- /dev/null
++++ b/doc/source/plugins/b623_taint_ssrf.rst
+@@ -0,0 +1,6 @@
++-----------------------------
++B623: taint_ssrf
++-----------------------------
++
++.. automodule:: bandit.plugins.taint_ssrf
++   :no-index:
+diff --git a/doc/source/plugins/b624_taint_xss.rst b/doc/source/plugins/b624_taint_xss.rst
+new file mode 100644
+index 0000000..2947bb2
+--- /dev/null
++++ b/doc/source/plugins/b624_taint_xss.rst
+@@ -0,0 +1,6 @@
++-----------------------------
++B624: taint_xss
++-----------------------------
++
++.. automodule:: bandit.plugins.taint_xss
++   :no-index:
+diff --git a/examples/taint_path_traversal.py b/examples/taint_path_traversal.py
+new file mode 100644
+index 0000000..9ee2922
+--- /dev/null
++++ b/examples/taint_path_traversal.py
+@@ -0,0 +1,37 @@
++"""Example file for B622: tainted input reaching the builtin open()."""
++import os
++import shlex
++from flask import request
++
++# Vulnerable.
++name = request.args["name"]
++open("/var/data/" + name)
++open(f"/var/data/{name}")
++open("/var/data/%s" % name)
++open("/var/data/{}".format(name))
++
++with open(request.form["name"]) as handle:
++    handle.read()
++
++prefix = request.args["prefix"]
++prefix = "/var/data/"
++path = prefix + name
++open(path)
++
++# Vulnerable: taint travels into a nested function.
++value = request.args["value"]
++
++
++def read():
++    open(value)
++
++
++read()
++
++# Safe.
++open("/var/data/static.txt")
++open(os.path.basename(request.args["name"]))
++open("/var/data/" + os.path.basename(request.args["name"]))
++open(int(request.args["id"]))
++open(os.path.join("/var/data", shlex.quote(request.args["name"])))
++os.open("/var/data/static.txt", os.O_RDONLY)
+diff --git a/examples/taint_shell_injection.py b/examples/taint_shell_injection.py
+new file mode 100644
+index 0000000..f62e68d
+--- /dev/null
++++ b/examples/taint_shell_injection.py
+@@ -0,0 +1,54 @@
++"""Example file for B621: tainted input reaching a shell command."""
++import os
++import shlex
++import subprocess as sp
++from subprocess import Popen
++
++import markupsafe
++from flask import escape, request
++from os import system
++
++# Vulnerable: user input reaches the command line.
++host = request.args["host"]
++os.system("ping -c 1 " + host)
++os.popen(f"ping -c 1 {host}")
++sp.run("ping -c 1 " + host, shell=True)
++sp.Popen("ping -c 1 %s" % host, shell=True)
++Popen(["sh", "-c", host], shell=True)
++system(host)
++
++# Vulnerable: taint travels through variables and method calls.
++command = request.form["command"]
++command = "echo " + command
++command = command.strip()
++os.system(command)
++
++# Vulnerable: taint travels into a nested function.
++target = request.args["target"]
++
++
++def run():
++    os.system("ping -c 1 " + target)
++
++
++run()
++
++# Vulnerable: taint is passed into a function defined elsewhere.
++def launch(cmd):
++    os.system(cmd)
++
++
++launch(request.args["cmd"])
++launch("ls")
++
++# Safe: the command is not run through a shell.
++sp.run(["ls", request.args["target"]])
++sp.Popen(["ls", request.args["target"]], shell=False)
++
++# Safe: the value is sanitized.
++os.system("ping -c 1 " + shlex.quote(host))
++os.system("ping -c 1 " + str(int(request.args["count"])))
++os.system("ls " + os.path.basename(request.args["path"]))
++os.system("echo " + escape(request.args["value"]))
++os.system("echo " + markupsafe.escape(request.args["value"]))
++os.system("ls")
+diff --git a/examples/taint_sql_injection.py b/examples/taint_sql_injection.py
+new file mode 100644
+index 0000000..5dbcb33
+--- /dev/null
++++ b/examples/taint_sql_injection.py
+@@ -0,0 +1,95 @@
++"""Example file for B620: tainted input reaching a SQL query."""
++import os
++import shlex
++import sys
++
++import markupsafe
++from flask import escape, request
++
++cursor = None
++
++
++def sql_from_request_args():
++    name = request.args.get("name")
++    cursor.execute("SELECT * FROM users WHERE name = '%s'" % name)
++    cursor.execute("SELECT * FROM users WHERE name = '" + name + "'")
++    cursor.execute(f"SELECT * FROM users WHERE name = '{name}'")
++    cursor.execute("SELECT * FROM users WHERE name = '{}'".format(name))
++    return None
++
++
++def sql_from_request_form():
++    name = request.form["name"]
++    name += "' OR 1=1 --"
++    cursor.execute(name)
++    return None
++
++
++def sql_from_request_cookies():
++    name = request.cookies.get("name", "")
++    cursor.execute("SELECT * FROM users WHERE name = '%s'" % name)
++    return None
++
++
++def sql_from_argv_and_environ():
++    cursor.execute("SELECT * FROM users WHERE name = '%s'" % sys.argv[1])
++    cursor.execute("SELECT * FROM users WHERE name = '%s'" % os.environ["NAME"])
++    cursor.execute("SELECT * FROM users WHERE name = '%s'" % os.environ.get("NAME"))
++    cursor.execute("SELECT * FROM users WHERE name = '%s'" % input("name: "))
++    return None
++
++
++def sql_multi_hop():
++    name = request.args.get("name")
++    value = name
++    value = value.strip()
++    query = "SELECT * FROM users WHERE name = '%s'" % value
++    cursor.execute(query)
++    return None
++
++
++def sql_walrus():
++    if (name := request.args.get("name")):
++        cursor.executemany(f"INSERT INTO users VALUES ('{name}')", ())
++    return None
++
++
++def sql_nested_function():
++    name = request.args.get("name")
++
++    def query():
++        cursor.execute("SELECT * FROM users WHERE name = '%s'" % name)
++
++    query()
++    return None
++
++
++def sql_via_helper(statement):
++    cursor.execute(statement)
++
++
++def sql_helper_is_called_with_user_input():
++    sql_via_helper("SELECT " + request.args.get("name"))
++    sql_via_helper("SELECT 1")
++    return None
++
++
++def sql_safe_parameterized():
++    cursor.execute("SELECT * FROM users WHERE name = ?", (request.args["name"],))
++    cursor.executemany("INSERT INTO users VALUES (?)", request.form.items())
++    return None
++
++
++def sql_safe_sanitized():
++    cursor.execute("SELECT * FROM users WHERE id = %d" % int(request.args["id"]))
++    cursor.execute(
++        "SELECT * FROM users WHERE name = '%s'" % shlex.quote(request.args["name"])
++    )
++    cursor.execute(
++        "SELECT * FROM users WHERE name = '%s'" % escape(request.args["name"])
++    )
++    cursor.execute(
++        "SELECT * FROM users WHERE name = '%s'" % markupsafe.escape(request.args["name"])
++    )
++    cursor.execute("SELECT * FROM users")
++    return None
+diff --git a/examples/taint_ssrf.py b/examples/taint_ssrf.py
+new file mode 100644
+index 0000000..3958352
+--- /dev/null
++++ b/examples/taint_ssrf.py
+@@ -0,0 +1,21 @@
++"""Example file for B623: tainted input reaching an outgoing request."""
++import urllib.request
++
++import requests
++from flask import request
++
++# Vulnerable.
++url = request.args["url"]
++requests.get("https://" + url)
++requests.post(url)
++requests.get(url=url)
++urllib.request.urlopen(f"https://{url}")
++
++target = request.form["target"]
++target = "https://" + target
++urllib.request.urlopen(target)
++
++# Safe.
++requests.get("https://example.com")
++requests.get("https://example.com", params={"q": request.args["q"]})
++urllib.request.urlopen("https://example.com")
+diff --git a/examples/taint_xss.py b/examples/taint_xss.py
+new file mode 100644
+index 0000000..8362cdb
+--- /dev/null
++++ b/examples/taint_xss.py
+@@ -0,0 +1,22 @@
++"""Example file for B624: tainted input reaching an HTML template."""
++import markupsafe
++from flask import make_response, render_template_string, request
++from markupsafe import escape
++
++# Vulnerable.
++name = request.args["name"]
++render_template_string("<h1>Hello " + name + "</h1>")
++render_template_string(f"<h1>Hello {name}</h1>")
++markupsafe.Markup("<h1>%s</h1>" % name)
++make_response("<h1>" + name + "</h1>")
++
++value = request.args["value"]
++value = f"<b>{value}</b>"
++make_response(value)
++
++# Safe.
++render_template_string("<h1>Hello {{ name }}</h1>")
++markupsafe.Markup("<h1>Hello</h1>")
++make_response("<h1>Hello</h1>")
++make_response(markupsafe.escape(request.args["name"]))
++make_response(escape(request.args["name"]))
+diff --git a/setup.cfg b/setup.cfg
+index fe4c747..c2949f2 100644
+--- a/setup.cfg
++++ b/setup.cfg
+@@ -166,6 +166,21 @@ bandit.plugins =
+     # bandit/plugins/huggingface_unsafe_download.py
+     huggingface_unsafe_download = bandit.plugins.huggingface_unsafe_download:huggingface_unsafe_download
+ 
++    # bandit/plugins/taint_sql.py
++    taint_sql_injection = bandit.plugins.taint_sql:taint_sql_injection
++
++    # bandit/plugins/taint_shell.py
++    taint_shell_injection = bandit.plugins.taint_shell:taint_shell_injection
++
++    # bandit/plugins/taint_path.py
++    taint_path_traversal = bandit.plugins.taint_path:taint_path_traversal
++
++    # bandit/plugins/taint_ssrf.py
++    taint_ssrf = bandit.plugins.taint_ssrf:taint_ssrf
++
++    # bandit/plugins/taint_xss.py
++    taint_xss = bandit.plugins.taint_xss:taint_xss
++
+ [build_sphinx]
+ all_files = 1
+ build-dir = doc/build
+diff --git a/tests/functional/test_functional.py b/tests/functional/test_functional.py
+index 08b1c5c..7454617 100644
+--- a/tests/functional/test_functional.py
++++ b/tests/functional/test_functional.py
+@@ -933,3 +933,41 @@ class FunctionalTests(testtools.TestCase):
+             "CONFIDENCE": {"UNDEFINED": 0, "LOW": 0, "MEDIUM": 0, "HIGH": 15},
+         }
+         self.check_example("huggingface_unsafe_download.py", expect)
++
++    def check_taint_example(self, example_script, test_id, count):
++        """Run only one of the taint plugins against an example."""
++        expect = {
++            "SEVERITY": {
++                "UNDEFINED": 0,
++                "LOW": 0,
++                "MEDIUM": 0,
++                "HIGH": count,
++            },
++            "CONFIDENCE": {
++                "UNDEFINED": 0,
++                "LOW": 0,
++                "MEDIUM": count,
++                "HIGH": 0,
++            },
++        }
++        b_conf = b_config.BanditConfig()
++        profile = {"include": [test_id]}
++        with self.with_test_set(
++            b_test_set.BanditTestSet(config=b_conf, profile=profile)
++        ):
++            self.check_example(example_script, expect)
++
++    def test_taint_sql_injection(self):
++        self.check_taint_example("taint_sql_injection.py", "B620", 14)
++
++    def test_taint_shell_injection(self):
++        self.check_taint_example("taint_shell_injection.py", "B621", 9)
++
++    def test_taint_path_traversal(self):
++        self.check_taint_example("taint_path_traversal.py", "B622", 7)
++
++    def test_taint_ssrf(self):
++        self.check_taint_example("taint_ssrf.py", "B623", 5)
++
++    def test_taint_xss(self):
++        self.check_taint_example("taint_xss.py", "B624", 5)
+diff --git a/tests/unit/core/test_taint.py b/tests/unit/core/test_taint.py
+new file mode 100644
+index 0000000..bbcfdb3
+--- /dev/null
++++ b/tests/unit/core/test_taint.py
+@@ -0,0 +1,157 @@
++#
++# SPDX-License-Identifier: Apache-2.0
++import ast
++import textwrap
++
++import testtools
++
++from bandit.core import taint
++
++
++def analyze(source):
++    """Parse ``source`` and return its taint analysis."""
++    return taint.TaintAnalysis(parse(source))
++
++
++def parse(source):
++    """Parse ``source``, de-denting it first."""
++    return ast.parse(textwrap.dedent(source))
++
++
++def first_call(node):
++    """Return the first call expression of the given tree."""
++    return next(n for n in ast.walk(node) if isinstance(n, ast.Call))
++
++
++class TaintAnalysisTests(testtools.TestCase):
++    """Unit tests for the taint analysis engine."""
++
++    def test_string_literals_are_not_tainted(self):
++        tree = parse("os.system('ls -l')\n")
++        analysis = taint.TaintAnalysis(tree)
++        call = first_call(tree)
++        self.assertFalse(
++            analysis.is_tainted(analysis.module_scope, call.args[0])
++        )
++
++    def test_request_sources(self):
++        for source in [
++            "x = request.args.get('a')\n",
++            "x = request.form['a']\n",
++            "x = request.cookies.get('a')\n",
++            "x = request.args['a']\n",
++            "x = input('a: ')\n",
++            "x = os.environ['A']\n",
++            "x = os.environ.get('A')\n",
++            "x = sys.argv[1]\n",
++        ]:
++            analysis = analyze(source)
++            self.assertTrue(
++                analysis.module_scope.tainted,
++                f"expected {source!r} to taint a variable",
++            )
++
++    def test_sanitizers(self):
++        prefix = "import os\nimport shlex\nimport flask\nimport markupsafe\n"
++        for call in [
++            "int(x)",
++            "shlex.quote(x)",
++            "os.path.basename(x)",
++            "flask.escape(x)",
++            "markupsafe.escape(x)",
++        ]:
++            tree = parse(prefix + "x = request.args['a']\n" + call + "\n")
++            analysis = taint.TaintAnalysis(tree)
++            node = first_call(tree.body[-1])
++            self.assertFalse(
++                analysis.is_tainted(analysis.scope_of(node), node),
++                f"{call} should be considered safe",
++            )
++
++    def test_propagation(self):
++        analysis = analyze(
++            """
++            x = request.args['a']
++            y = x
++            z = y + 'suffix'
++            w = f'{z}'
++            v = '%s' % w
++            u = '{}'.format(v)
++            t = 'prefix'
++            t += u
++            """
++        )
++        call = first_call(ast.parse("os.system(t)"))
++        self.assertTrue(
++            analysis.is_tainted(analysis.module_scope, call.args[0])
++        )
++
++    def test_walrus(self):
++        analysis = analyze("if (x := request.args['a']):\n    pass\n")
++        self.assertIn("x", analysis.module_scope.tainted)
++
++    def test_shadowing(self):
++        source = """
++        def bad():
++            x = request.args['a']
++            os.system(x)
++
++
++        def good():
++            x = 'ls'
++            os.system(x)
++        """
++        tree = parse(source)
++        analysis = taint.TaintAnalysis(tree)
++        bad, good = tree.body
++        self.assertTrue(
++            analysis.is_tainted(
++                analysis.scope_of(bad.body[1]), bad.body[1].value.args[0]
++            )
++        )
++        self.assertFalse(
++            analysis.is_tainted(
++                analysis.scope_of(good.body[1]), good.body[1].value.args[0]
++            )
++        )
++
++    def test_nested_function(self):
++        source = """
++        def outer():
++            x = request.args['a']
++
++            def inner():
++                os.system(x)
++
++            inner()
++        """
++        tree = parse(source)
++        analysis = taint.TaintAnalysis(tree)
++        inner = tree.body[0].body[1]
++        call = first_call(inner)
++        self.assertTrue(
++            analysis.is_tainted(analysis.scope_of(call), call.args[0])
++        )
++
++    def test_alias_resolution(self):
++        tree = parse("import subprocess as sp\nsp.run('ls')\n")
++        analysis = taint.TaintAnalysis(tree)
++        call = first_call(tree)
++        self.assertEqual(analysis.resolve(call.func), "subprocess.run")
++
++    def test_globals(self):
++        analysis = analyze(
++            """
++            cmd = ''
++
++            def load():
++                global cmd
++                cmd = request.args['a']
++
++            def run():
++                os.system(cmd)
++            """
++        )
++        self.assertIn("cmd", analysis.module_scope.tainted)
++
++

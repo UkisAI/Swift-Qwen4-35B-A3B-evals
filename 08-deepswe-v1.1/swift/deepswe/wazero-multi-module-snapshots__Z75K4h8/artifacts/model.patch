@@ -1,0 +1,1839 @@
+diff --git a/experimental/snapshot/chain.go b/experimental/snapshot/chain.go
+new file mode 100644
+index 00000000..e423c429
+--- /dev/null
++++ b/experimental/snapshot/chain.go
+@@ -0,0 +1,49 @@
++package snapshot
++
++import "sync"
++
++// Chain is an ordered history of snapshots, e.g. one per debug checkpoint.
++//
++// All methods are safe for concurrent use.
++type Chain struct {
++	mu        sync.RWMutex
++	snapshots []Snapshot
++}
++
++// NewChain returns an empty Chain.
++func NewChain() *Chain {
++	return &Chain{}
++}
++
++// Push appends the given snapshot to the end of this chain.
++func (c *Chain) Push(snap Snapshot) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	c.snapshots = append(c.snapshots, snap)
++}
++
++// Head returns the most recently pushed snapshot, or nil if this chain is empty.
++func (c *Chain) Head() Snapshot {
++	c.mu.RLock()
++	defer c.mu.RUnlock()
++	if len(c.snapshots) == 0 {
++		return nil
++	}
++	return c.snapshots[len(c.snapshots)-1]
++}
++
++// Len returns the count of snapshots in this chain.
++func (c *Chain) Len() int {
++	c.mu.RLock()
++	defer c.mu.RUnlock()
++	return len(c.snapshots)
++}
++
++// Snapshots returns a copy of the snapshots in this chain, oldest first.
++func (c *Chain) Snapshots() []Snapshot {
++	c.mu.RLock()
++	defer c.mu.RUnlock()
++	out := make([]Snapshot, len(c.snapshots))
++	copy(out, c.snapshots)
++	return out
++}
+diff --git a/experimental/snapshot/codec.go b/experimental/snapshot/codec.go
+new file mode 100644
+index 00000000..6b74bdc9
+--- /dev/null
++++ b/experimental/snapshot/codec.go
+@@ -0,0 +1,191 @@
++package snapshot
++
++import (
++	"encoding/binary"
++	"errors"
++	"fmt"
++)
++
++const (
++	// snapshotMagic marks the start of a marshaled snapshot, so corrupt data can
++	// be detected before decoding.
++	snapshotMagic = "WZSNP"
++	// snapshotFormat is the encoding version of a marshaled snapshot.
++	snapshotFormat = 1
++)
++
++// MarshalSnapshot encodes the fully reconstructed memory, version and tags of
++// the given snapshot.
++//
++// The encoding is portable: it uses little-endian, fixed width integers, so any
++// implementation of Snapshot can be decoded by any other.
++//
++// Note: An incremental snapshot marshals as a full snapshot, as its delta is
++// only relative to a baseline which isn't encoded.
++func MarshalSnapshot(snap Snapshot) ([]byte, error) {
++	if isNilSnapshot(snap) {
++		return nil, errNilSnapshot
++	}
++	data := snap.Data()
++	tags := snap.Tags()
++
++	out := make([]byte, 0, 64)
++	out = append(out, snapshotMagic...)
++	out = append(out, snapshotFormat)
++	out = binary.LittleEndian.AppendUint32(out, uint32(len(data)))
++	for _, memory := range data {
++		out = binary.LittleEndian.AppendUint64(out, uint64(len(memory)))
++		out = append(out, memory...)
++	}
++	out = binary.LittleEndian.AppendUint64(out, snap.Version())
++	out = binary.LittleEndian.AppendUint32(out, uint32(len(tags)))
++	for _, key := range sortKeys(tags) {
++		out = appendString(out, key)
++		out = appendString(out, tags[key])
++	}
++	return out, nil
++}
++
++// UnmarshalSnapshot decodes data encoded with MarshalSnapshot.
++//
++// The result is a full snapshot: its memory is reconstructed as-is and it has
++// no baseline. Its version and tags are preserved, while the modules it was
++// captured from aren't, so restoring it requires positional matching.
++func UnmarshalSnapshot(data []byte) (Snapshot, error) {
++	d := snapshotDecoder{buf: data}
++	magic, ok := d.bytes(len(snapshotMagic))
++	if !ok || string(magic) != snapshotMagic {
++		return nil, errInvalidSnapshot
++	}
++	format, ok := d.byte()
++	if !ok || format != snapshotFormat {
++		return nil, errInvalidSnapshot
++	}
++	count, ok := d.uint32()
++	if !ok {
++		return nil, errInvalidSnapshot
++	}
++	// Each memory needs at least a length prefix, so fail before allocating on
++	// corrupt input.
++	if uint64(count)*8 > uint64(len(d.buf)) {
++		return nil, errInvalidSnapshot
++	}
++	modules := make([][]byte, count)
++	for i := range modules {
++		memory, ok := d.memory()
++		if !ok {
++			return nil, errInvalidSnapshot
++		}
++		modules[i] = memory
++	}
++	version, ok := d.uint64()
++	if !ok {
++		return nil, errInvalidSnapshot
++	}
++	tagCount, ok := d.uint32()
++	if !ok {
++		return nil, errInvalidSnapshot
++	}
++	// Each tag needs at least two length prefixes, so fail before allocating on
++	// corrupt input.
++	if uint64(tagCount)*8 > uint64(len(d.buf)) {
++		return nil, errInvalidSnapshot
++	}
++	tags := map[string]string{}
++	for i := uint32(0); i < tagCount; i++ {
++		key, err := d.text()
++		if err != nil {
++			return nil, err
++		}
++		value, err := d.text()
++		if err != nil {
++			return nil, err
++		}
++		tags[key] = value
++	}
++	if len(d.buf) != 0 {
++		return nil, fmt.Errorf("%w: %d trailing bytes", errInvalidSnapshot, len(d.buf))
++	}
++	snap := newFullSnapshot(modules, nil, version)
++	snap.tags = tags
++	return snap, nil
++}
++
++// appendString appends key and value, each prefixed with its length.
++func appendString(out []byte, value string) []byte {
++	out = binary.LittleEndian.AppendUint32(out, uint32(len(value)))
++	return append(out, value...)
++}
++
++// snapshotDecoder reads the portable encoding of a marshaled snapshot.
++type snapshotDecoder struct {
++	buf []byte
++}
++
++// byte reads a single byte.
++func (d *snapshotDecoder) byte() (byte, bool) {
++	if len(d.buf) < 1 {
++		return 0, false
++	}
++	b := d.buf[0]
++	d.buf = d.buf[1:]
++	return b, true
++}
++
++// bytes reads the next n bytes.
++func (d *snapshotDecoder) bytes(n int) ([]byte, bool) {
++	if n < 0 || len(d.buf) < n {
++		return nil, false
++	}
++	b := d.buf[:n]
++	d.buf = d.buf[n:]
++	return b, true
++}
++
++// uint32 reads a little-endian uint32.
++func (d *snapshotDecoder) uint32() (uint32, bool) {
++	b, ok := d.bytes(4)
++	if !ok {
++		return 0, false
++	}
++	return binary.LittleEndian.Uint32(b), true
++}
++
++// uint64 reads a little-endian uint64.
++func (d *snapshotDecoder) uint64() (uint64, bool) {
++	b, ok := d.bytes(8)
++	if !ok {
++		return 0, false
++	}
++	return binary.LittleEndian.Uint64(b), true
++}
++
++// memory reads a length prefixed memory.
++func (d *snapshotDecoder) memory() ([]byte, bool) {
++	size, ok := d.uint64()
++	if !ok {
++		return nil, false
++	}
++	if uint64(len(d.buf)) < size {
++		return nil, false
++	}
++	memory := make([]byte, size)
++	copy(memory, d.buf[:size])
++	d.buf = d.buf[size:]
++	return memory, true
++}
++
++// text reads a length prefixed string.
++func (d *snapshotDecoder) text() (string, error) {
++	size, ok := d.uint32()
++	if !ok {
++		return "", errInvalidSnapshot
++	}
++	b, ok := d.bytes(int(size))
++	if !ok {
++		return "", errInvalidSnapshot
++	}
++	return string(b), nil
++}
++
++var _ = errors.New
+diff --git a/experimental/snapshot/coordinator.go b/experimental/snapshot/coordinator.go
+new file mode 100644
+index 00000000..28b95b86
+--- /dev/null
++++ b/experimental/snapshot/coordinator.go
+@@ -0,0 +1,288 @@
++package snapshot
++
++import (
++	"context"
++	"reflect"
++	"sync"
++
++	"github.com/tetratelabs/wazero/api"
++)
++
++// Coordinator captures and restores the memory state of multiple api.Module.
++//
++// All methods are safe for concurrent use: each call serializes access to the
++// memory of the modules it is given, so e.g. a capture never observes a
++// partially applied restore. Versions start at one and increase without gaps
++// for each snapshot captured, whether full or incremental.
++type Coordinator struct {
++	mu      sync.Mutex
++	version uint64
++}
++
++// NewCoordinator returns a Coordinator ready to capture snapshots.
++func NewCoordinator() *Coordinator {
++	return &Coordinator{}
++}
++
++// CaptureSnapshot returns a full snapshot of the memory of the given modules,
++// in the order given.
++//
++// The returned error is ErrNoModules when no module is given, and contains
++// "module closed" if any module is nil or closed.
++func (c *Coordinator) CaptureSnapshot(mods ...api.Module) (Snapshot, error) {
++	if len(mods) == 0 {
++		return nil, ErrNoModules
++	}
++	if err := validateModules(mods); err != nil {
++		return nil, err
++	}
++
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	data := readMemories(mods)
++	c.version++
++	return newFullSnapshot(data, cloneModules(mods), c.version), nil
++}
++
++// CaptureIncremental returns a snapshot which only stores the memory of the
++// given modules which changed since baseline.
++//
++// The baseline may itself be an incremental snapshot, in which case this is a
++// delta of a delta. Snapshot.Data still returns the fully reconstructed memory.
++//
++// The returned error is ErrNilBaseline when baseline is nil, and contains
++// "module count mismatch" if the count of given modules differs from the count
++// captured in baseline.
++func (c *Coordinator) CaptureIncremental(baseline Snapshot, mods ...api.Module) (Snapshot, error) {
++	if isNilSnapshot(baseline) {
++		return nil, ErrNilBaseline
++	}
++	if len(mods) != moduleCount(baseline) {
++		return nil, moduleCountMismatch(len(mods), moduleCount(baseline))
++	}
++	if len(mods) == 0 {
++		return nil, ErrNoModules
++	}
++	if err := validateModules(mods); err != nil {
++		return nil, err
++	}
++
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	current := readMemories(mods)
++	baselineData := baseline.Data()
++	runs := make([][]deltaRun, len(current))
++	var modified uint64
++	for i := range current {
++		var base []byte
++		if i < len(baselineData) {
++			base = baselineData[i]
++		}
++		moduleRuns, count := diffRuns(base, current[i])
++		runs[i] = moduleRuns
++		modified += count
++	}
++	c.version++
++	// The memory is already read, so this is the reconstruction: only the
++	// compression is relative to the baseline.
++	return newIncremental(cloneModules(mods), current, runs, modified, c.version), nil
++}
++
++// RestoreSnapshot writes the memory of the given snapshot into the given
++// modules.
++//
++// Modules are matched with the ones captured: first by reference identity and,
++// when the count of given modules equals the captured count, by position. Any
++// module which cannot be matched is skipped, so this returns nil even if none
++// matched.
++//
++// The returned error contains "incompatible module" if more modules are given
++// than were captured, and has the code CodeInsufficientMemory if a module memory
++// is too small.
++func (c *Coordinator) RestoreSnapshot(snap Snapshot, mods ...api.Module) error {
++	if isNilSnapshot(snap) {
++		return errNilSnapshot
++	}
++	data := snap.Data()
++	if len(mods) > len(data) {
++		return incompatibleModule(len(mods), len(data))
++	}
++
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	for _, m := range matchedModules(snap, data, mods) {
++		value := data[m.index]
++		if len(value) == 0 {
++			continue
++		}
++		if err := writeMemory(m.module, value, m.index); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++// restoreTarget is a module to restore, mapped to the index of its captured memory.
++type restoreTarget struct {
++	module api.Module
++	index  int
++}
++
++// matchedModules maps each given module to the memory to restore, matching on
++// reference identity first and positionally when the count of modules equals the
++// count captured. Unmatched modules are omitted.
++func matchedModules(snap Snapshot, data [][]byte, mods []api.Module) []restoreTarget {
++	positional := len(mods) == len(data)
++	captured := modulesOf(snap)
++	used := make([]bool, len(data))
++	targets := make([]restoreTarget, 0, len(mods))
++	for i, m := range mods {
++		if m == nil {
++			continue // nothing to restore into
++		}
++		index := -1
++		for j, capturedModule := range captured {
++			if !used[j] && sameModule(capturedModule, m) {
++				index = j
++				break
++			}
++		}
++		if index < 0 && positional && !used[i] {
++			index = i // fall back to capture order
++		}
++		if index < 0 {
++			continue
++		}
++		used[index] = true
++		targets = append(targets, restoreTarget{module: m, index: index})
++	}
++	return targets
++}
++
++// modulesOf returns the modules captured in the given snapshot, which is empty
++// if the snapshot was decoded with UnmarshalSnapshot.
++func modulesOf(snap Snapshot) []api.Module {
++	if s, ok := snap.(*snapshotImpl); ok {
++		return s.modules
++	}
++	return nil
++}
++
++// moduleCount returns the count of modules captured in the given snapshot.
++func moduleCount(snap Snapshot) int {
++	if s, ok := snap.(*snapshotImpl); ok && len(s.modules) > 0 {
++		return len(s.modules)
++	}
++	return len(snap.Data())
++}
++
++// validateModules returns an error if any module is nil or closed.
++func validateModules(mods []api.Module) error {
++	for i, m := range mods {
++		if m == nil || m.IsClosed() {
++			return moduleClosed(i)
++		}
++	}
++	return nil
++}
++
++// readMemories returns a copy of the memory of each given module. Modules
++// without memory contribute an empty memory.
++func readMemories(mods []api.Module) [][]byte {
++	data := make([][]byte, len(mods))
++	for i, m := range mods {
++		var memory []byte
++		if mem := m.Memory(); mem != nil {
++			memory = make([]byte, mem.Size())
++			if view, ok := mem.Read(0, mem.Size()); ok {
++				copy(memory, view)
++			}
++		}
++		data[i] = memory
++	}
++	return data
++}
++
++// writeMemory overwrites the memory of the given module, returning a coded error
++// if it is too small. The index is only used for the error message.
++func writeMemory(m api.Module, value []byte, index int) error {
++	mem := m.Memory()
++	if mem == nil || mem.Size() < uint32(len(value)) || !mem.Write(0, value) {
++		size := uint32(0)
++		if mem != nil {
++			size = mem.Size()
++		}
++		return insufficientMemory(index, int(size), len(value))
++	}
++	return nil
++}
++
++// cloneModules copies the given modules, so later mutation of the variadic
++// argument cannot affect a snapshot.
++func cloneModules(mods []api.Module) []api.Module {
++	out := make([]api.Module, len(mods))
++	copy(out, mods)
++	return out
++}
++
++// sameModule returns true if the two modules are the same instance.
++func sameModule(a, b api.Module) bool {
++	if a == nil || b == nil {
++		return false
++	}
++	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
++	if ta != tb || !ta.Comparable() {
++		return false
++	}
++	return a == b
++}
++
++// registry is the global, named Coordinator registry.
++var registry = struct {
++	mu           sync.RWMutex
++	coordinators map[string]*Coordinator
++}{coordinators: map[string]*Coordinator{}}
++
++// Register associates c with name in the global registry, replacing any
++// Coordinator previously registered with the same name.
++func Register(name string, c *Coordinator) {
++	registry.mu.Lock()
++	defer registry.mu.Unlock()
++	registry.coordinators[name] = c
++}
++
++// Get returns the Coordinator registered with the given name and whether it was
++// registered.
++func Get(name string) (*Coordinator, bool) {
++	registry.mu.RLock()
++	defer registry.mu.RUnlock()
++	c, ok := registry.coordinators[name]
++	return c, ok
++}
++
++// Unregister removes the Coordinator registered with the given name. This is a
++// no-op if none is registered.
++func Unregister(name string) {
++	registry.mu.Lock()
++	defer registry.mu.Unlock()
++	delete(registry.coordinators, name)
++}
++
++// coordinatorKey is the context key of a Coordinator.
++type coordinatorKey struct{}
++
++// WithCoordinator returns a context which carries the given Coordinator, e.g. so
++// a host function can capture the state of its caller.
++func WithCoordinator(ctx context.Context, c *Coordinator) context.Context {
++	return context.WithValue(ctx, coordinatorKey{}, c)
++}
++
++// GetCoordinator returns the Coordinator in the given context, or nil if there
++// is none.
++func GetCoordinator(ctx context.Context) *Coordinator {
++	if ctx == nil {
++		return nil
++	}
++	c, _ := ctx.Value(coordinatorKey{}).(*Coordinator)
++	return c
++}
+diff --git a/experimental/snapshot/delta.go b/experimental/snapshot/delta.go
+new file mode 100644
+index 00000000..bb95459e
+--- /dev/null
++++ b/experimental/snapshot/delta.go
+@@ -0,0 +1,104 @@
++package snapshot
++
++import "encoding/binary"
++
++// diffRuns returns the runs of bytes which differ between baseline and current
++// and the count of bytes which differ.
++//
++// Bytes past the end of either memory are treated as zero, so a longer current
++// memory results in a run covering the appended bytes.
++func diffRuns(baseline, current []byte) (runs []deltaRun, modified uint64) {
++	size := len(baseline)
++	if len(current) > size {
++		size = len(current)
++	}
++	start := -1
++	for offset := 0; offset < size; offset++ {
++		// byteAt returns zero past the end of either memory, e.g. when a module
++		// grew its memory since the baseline was captured.
++		if byteAt(baseline, offset) == byteAt(current, offset) {
++			if start >= 0 {
++				runs = append(runs, deltaRun{
++					offset: uint32(start),
++					value:  sliceAt(current, start, offset),
++				})
++				start = -1
++			}
++			continue
++		}
++		if start < 0 {
++			start = offset
++		}
++		modified++
++	}
++	if start >= 0 {
++		runs = append(runs, deltaRun{
++			offset: uint32(start),
++			value:  sliceAt(current, start, size),
++		})
++	}
++	return runs, modified
++}
++
++// sliceAt returns current[from:to] where positions past the end are zero.
++func sliceAt(current []byte, from, to int) []byte {
++	out := make([]byte, to-from)
++	copy(out, current[from:])
++	return out
++}
++
++// encodeDeltaPayload returns a compact encoding of runs, one entry per module.
++//
++// The format is:
++//
++//	uvarint module count
++//	  per module: uvarint run count, then per run uvarint offset, uvarint
++//	  length and length value bytes.
++//
++// This is intentionally terse as incremental snapshots must compress smaller
++// than their baseline.
++func encodeDeltaPayload(runs [][]deltaRun) []byte {
++	out := binary.AppendUvarint(nil, uint64(len(runs)))
++	for _, moduleRuns := range runs {
++		out = binary.AppendUvarint(out, uint64(len(moduleRuns)))
++		for _, run := range moduleRuns {
++			out = binary.AppendUvarint(out, uint64(run.offset))
++			out = binary.AppendUvarint(out, uint64(len(run.value)))
++			out = append(out, run.value...)
++		}
++	}
++	return out
++}
++
++// decodeDeltaPayload is the inverse of encodeDeltaPayload.
++func decodeDeltaPayload(payload []byte) (runs [][]deltaRun, err error) {
++	moduleCount, n := binary.Uvarint(payload)
++	if n <= 0 {
++		return nil, errInvalidDelta
++	}
++	payload = payload[n:]
++	runs = make([][]deltaRun, moduleCount)
++	for i := range runs {
++		runCount, n := binary.Uvarint(payload)
++		if n <= 0 {
++			return nil, errInvalidDelta
++		}
++		payload = payload[n:]
++		for j := uint64(0); j < runCount; j++ {
++			offset, n := binary.Uvarint(payload)
++			if n <= 0 {
++				return nil, errInvalidDelta
++			}
++			payload = payload[n:]
++			length, n := binary.Uvarint(payload)
++			if n <= 0 || uint64(len(payload)-n) < length {
++				return nil, errInvalidDelta
++			}
++			value := make([]byte, length)
++			copy(value, payload[n:])
++			payload = payload[n+int(length):]
++			runs[i] = append(runs[i], deltaRun{offset: uint32(offset), value: value})
++		}
++	}
++	return runs, nil
++}
+diff --git a/experimental/snapshot/delta_internal_test.go b/experimental/snapshot/delta_internal_test.go
+new file mode 100644
+index 00000000..e77db217
+--- /dev/null
++++ b/experimental/snapshot/delta_internal_test.go
+@@ -0,0 +1,68 @@
++package snapshot
++
++import "testing"
++
++func TestDeltaPayloadRoundTrip(t *testing.T) {
++	runs := [][]deltaRun{
++		{{offset: 0, value: []byte{1, 2, 3}}},
++		{},
++		{
++			{offset: 128, value: []byte{0xff}},
++			{offset: 4096, value: []byte{}},
++		},
++	}
++
++	decoded, err := decodeDeltaPayload(encodeDeltaPayload(runs))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(decoded) != len(runs) {
++		t.Fatalf("expected %d modules, got %d", len(runs), len(decoded))
++	}
++	for i, want := range runs {
++		if len(decoded[i]) != len(want) {
++			t.Fatalf("module %d: expected %d runs, got %d", i, len(want), len(decoded[i]))
++		}
++		for j, wantRun := range want {
++			got := decoded[i][j]
++			if got.offset != wantRun.offset || string(got.value) != string(wantRun.value) {
++				t.Fatalf("module %d run %d: expected %+v, got %+v", i, j, wantRun, got)
++			}
++		}
++	}
++}
++
++func TestDecodeDeltaPayloadInvalid(t *testing.T) {
++	for _, payload := range [][]byte{
++		nil,
++		{0xff},
++		{1},                // module count, but no run count
++		{1, 1, 0, 5},       // run with no value bytes
++		{1, 1, 0xff, 0x01}, // truncated value length
++	} {
++		if _, err := decodeDeltaPayload(payload); err == nil {
++			t.Fatalf("expected an error for %v", payload)
++		}
++	}
++}
++
++func TestDiffRuns(t *testing.T) {
++	runs, modified := diffRuns([]byte{1, 2, 3}, []byte{1, 9, 3, 4})
++	if modified != 2 {
++		t.Fatalf("expected 2 modified bytes, got %d", modified)
++	}
++	if len(runs) != 2 {
++		t.Fatalf("expected 2 runs, got %d", len(runs))
++	}
++	if runs[0].offset != 1 || string(runs[0].value) != "\x09" {
++		t.Fatalf("unexpected run: %+v", runs[0])
++	}
++	if runs[1].offset != 3 || string(runs[1].value) != "\x04" {
++		t.Fatalf("unexpected run: %+v", runs[1])
++	}
++
++	// Identical memory has no runs.
++	if runs, modified = diffRuns([]byte{1}, []byte{1}); len(runs) != 0 || modified != 0 {
++		t.Fatalf("expected no diff, got %+v %d", runs, modified)
++	}
++}
+diff --git a/experimental/snapshot/error.go b/experimental/snapshot/error.go
+new file mode 100644
+index 00000000..6a138642
+--- /dev/null
++++ b/experimental/snapshot/error.go
+@@ -0,0 +1,90 @@
++package snapshot
++
++import (
++	"errors"
++	"fmt"
++)
++
++// Error codes returned by ErrorCode.
++const (
++	// CodeInsufficientMemory is the code of the error returned when a module
++	// memory is too small to hold the data of a Snapshot.
++	CodeInsufficientMemory = "insufficient_memory"
++)
++
++// codedError is an error with a machine readable code, retrievable with
++// ErrorCode.
++type codedError struct {
++	code string
++	err  error
++}
++
++// Error implements the error interface.
++func (e *codedError) Error() string {
++	return e.err.Error()
++}
++
++// Unwrap returns the underlying error, so errors.Is and errors.As work.
++func (e *codedError) Unwrap() error {
++	return e.err
++}
++
++// ErrNoModules is returned when a capture is attempted without modules.
++var ErrNoModules = errors.New("snapshot: no modules provided")
++
++// ErrNilBaseline is returned when capturing an incremental snapshot without a
++// baseline.
++var ErrNilBaseline = errors.New("snapshot: baseline snapshot is nil")
++
++// moduleClosed returns an error indicating the module at the given index cannot
++// be used for capture.
++func moduleClosed(index int) error {
++	return fmt.Errorf("snapshot: module closed: module at index %d is nil or closed", index)
++}
++
++// moduleCountMismatch returns an error indicating the count of modules given to
++// CaptureIncremental differs from its baseline.
++func moduleCountMismatch(given, baseline int) error {
++	return fmt.Errorf("snapshot: module count mismatch: %d modules given, baseline captured %d", given, baseline)
++}
++
++// incompatibleModule returns an error indicating a module cannot be restored
++// with the given snapshot.
++func incompatibleModule(given, captured int) error {
++	return fmt.Errorf("snapshot: incompatible module: %d modules given, snapshot captured %d", given, captured)
++}
++
++// insufficientMemory returns an error indicating the memory at the given index
++// is too small to restore the captured data.
++func insufficientMemory(index, size, needed int) error {
++	return &codedError{
++		code: CodeInsufficientMemory,
++		err: fmt.Errorf("snapshot: insufficient memory for module at index %d: has %d bytes, needs %d",
++			index, size, needed),
++	}
++}
++
++// errInvalidSnapshot is returned when a snapshot cannot be decoded.
++var errInvalidSnapshot = errors.New("snapshot: invalid snapshot data")
++
++// errInvalidDelta is returned when a delta payload cannot be decoded.
++var errInvalidDelta = errors.New("snapshot: invalid delta payload")
++
++// ErrorCode returns the code of the given error, or an empty string if err is
++// nil or has no code.
++//
++// e.g. Restoring a snapshot into a module with a smaller memory returns an error
++// with the code CodeInsufficientMemory.
++func ErrorCode(err error) string {
++	if err == nil {
++		return ""
++	}
++	var coded *codedError
++	if errors.As(err, &coded) {
++		return coded.code
++	}
++	return ""
++}
++
++// errNilSnapshot is returned when a snapshot is required, but nil.
++var errNilSnapshot = errors.New("snapshot: snapshot is nil")
+diff --git a/experimental/snapshot/snapshot.go b/experimental/snapshot/snapshot.go
+new file mode 100644
+index 00000000..6433b696
+--- /dev/null
++++ b/experimental/snapshot/snapshot.go
+@@ -0,0 +1,348 @@
++// Package snapshot provides an experimental API to capture consistent memory
++// state of multiple instantiated Wasm modules at once.
++//
++// Debugging multi-module applications is error prone, because reading the
++// memory of each module individually is not atomic: state can change between
++// reads. A Coordinator captures all module memories under a single lock, tags
++// the result with a monotonically increasing version and can later restore it.
++//
++// Snapshots come in two flavors:
++//
++//   - A full snapshot, captured with Coordinator.CaptureSnapshot, holds the
++//     complete memory of every captured module.
++//   - An incremental snapshot, captured with Coordinator.CaptureIncremental,
++//     only holds the bytes which changed since a baseline snapshot. It still
++//     reconstructs the complete memory via Snapshot.Data, but compresses to a
++//     fraction of its baseline.
++//
++// Note: All of this is experimental and may be changed or deleted at any time.
++package snapshot
++
++import (
++	"bytes"
++	"compress/gzip"
++	"reflect"
++	"sort"
++	"sync"
++
++	"github.com/tetratelabs/wazero/api"
++)
++
++// DiffEntry is a single byte-level difference between two snapshots.
++//
++// OldValue is the byte in the receiver of Snapshot.Compare, while NewValue is
++// the byte in the Snapshot passed to it.
++type DiffEntry struct {
++	// Offset is the position in the module memory where OldValue differs from NewValue.
++	Offset uint32
++	// OldValue is the byte value of the receiver snapshot.
++	OldValue byte
++	// NewValue is the byte value of the compared snapshot.
++	NewValue byte
++}
++
++// Snapshot is an immutable view of the memory of one or more api.Module.
++//
++// The number of entries returned by Data corresponds to the number of modules
++// passed to the Coordinator method which captured this Snapshot, in capture
++// order.
++//
++// # Notes
++//   - This is an interface for decoupling, not third party implementations.
++//     Implementations are created by Coordinator.CaptureSnapshot and
++//     Coordinator.CaptureIncremental, as well as UnmarshalSnapshot.
++type Snapshot interface {
++	// Data returns the fully reconstructed memory of each module, in capture
++	// order.
++	//
++	// For an incremental snapshot, this is the baseline memory with all
++	// captured changes applied.
++	//
++	// The result is a deep copy: mutating it never affects the snapshot.
++	Data() [][]byte
++
++	// CompressedData returns the gzip compressed representation of this
++	// snapshot.
++	//
++	// For a full snapshot, this is the gzip of the concatenation of Data in
++	// capture order. For an incremental snapshot, only the changes relative to
++	// its baseline are compressed, which is strictly smaller than
++	// baseline.CompressedData.
++	CompressedData() []byte
++
++	// Version returns the version assigned by the Coordinator which captured
++	// this snapshot. Versions start at one and increase without gaps.
++	//
++	// Note: A snapshot decoded with UnmarshalSnapshot retains its version.
++	Version() uint64
++
++	// Tags returns a deep copy of the tags associated with this snapshot.
++	//
++	// The returned map is never nil, but may be empty.
++	Tags() map[string]string
++
++	// SetTag associates value with key on this snapshot.
++	//
++	// While the memory of a Snapshot never changes, tags are metadata which can
++	// be labeled after capture. This is concurrency-safe.
++	SetTag(key, value string)
++
++	// Compare returns the byte-level differences of the fully reconstructed
++	// memory of this snapshot to other.
++	//
++	// Entries are grouped by module in capture order and sorted by ascending
++	// Offset within each module. DiffEntry.OldValue is this snapshot while
++	// DiffEntry.NewValue is other.
++	Compare(other Snapshot) []DiffEntry
++}
++
++// snapshotImpl is the only implementation of Snapshot. It backs full and
++// incremental snapshots alike.
++type snapshotImpl struct {
++	// mu guards tags only, as memory data is immutable after capture.
++	mu sync.RWMutex
++
++	// modules are the modules captured, in capture order. This may contain nil
++	// entries when decoded from a marshaled snapshot.
++	modules []api.Module
++
++	// data is the fully reconstructed memory per module. Immutable after
++	// capture, so Data returns deep copies of this.
++	data [][]byte
++
++	// version is the Coordinator assigned version, starting at one.
++	version uint64
++
++	// tags is mutable via SetTag.
++	tags map[string]string
++
++	// modified is the count of bytes which differ from the baseline of an
++	// incremental snapshot. This is zero for a full snapshot.
++	modified uint64
++
++	// compressed is the memoized CompressedData.
++	compressed []byte
++}
++
++// deltaRun is the value bytes of a module memory in [offset, offset+len(value)).
++type deltaRun struct {
++	offset uint32
++	value  []byte
++}
++
++// newFullSnapshot returns a Snapshot of the given already-copied data.
++func newFullSnapshot(data [][]byte, modules []api.Module, version uint64) *snapshotImpl {
++	return &snapshotImpl{
++		modules:    modules,
++		data:       data,
++		version:    version,
++		tags:       map[string]string{},
++		compressed: gzipBytes(concatMemories(data)),
++	}
++}
++
++// newIncremental returns a Snapshot which only stores changes relative to the
++// given baseline.
++func newIncremental(modules []api.Module, data [][]byte, runs [][]deltaRun,
++	modified uint64, version uint64,
++) *snapshotImpl {
++	return &snapshotImpl{
++		modules:    modules,
++		data:       data,
++		version:    version,
++		tags:       map[string]string{},
++		modified:   modified,
++		compressed: gzipBytesBest(encodeDeltaPayload(runs)),
++	}
++}
++
++// Data implements the same method as documented on Snapshot.
++func (s *snapshotImpl) Data() [][]byte {
++	if s == nil {
++		return nil
++	}
++	return deepCopyBytes(s.data)
++}
++
++// CompressedData implements the same method as documented on Snapshot.
++func (s *snapshotImpl) CompressedData() []byte {
++	if s == nil {
++		return nil
++	}
++	return copyBytes(s.compressed)
++}
++
++// Version implements the same method as documented on Snapshot.
++func (s *snapshotImpl) Version() uint64 {
++	if s == nil {
++		return 0
++	}
++	return s.version
++}
++
++// Tags implements the same method as documented on Snapshot.
++func (s *snapshotImpl) Tags() map[string]string {
++	tags := map[string]string{}
++	if s == nil {
++		return tags
++	}
++	s.mu.RLock()
++	defer s.mu.RUnlock()
++	for k, v := range s.tags {
++		tags[k] = v
++	}
++	return tags
++}
++
++// SetTag implements the same method as documented on Snapshot.
++func (s *snapshotImpl) SetTag(key, value string) {
++	if s == nil {
++		return
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.tags == nil {
++		s.tags = map[string]string{}
++	}
++	s.tags[key] = value
++}
++
++// Compare implements the same method as documented on Snapshot.
++func (s *snapshotImpl) Compare(other Snapshot) []DiffEntry {
++	if isNilSnapshot(other) {
++		return nil
++	}
++	ours, theirs := s.data, other.Data()
++	count := len(ours)
++	if len(theirs) > count {
++		count = len(theirs)
++	}
++	var diffs []DiffEntry
++	for i := 0; i < count; i++ {
++		var a, b []byte
++		if i < len(ours) {
++			a = ours[i]
++		}
++		if i < len(theirs) {
++			b = theirs[i]
++		}
++		size := len(a)
++		if len(b) > size {
++			size = len(b)
++		}
++		for offset := 0; offset < size; offset++ {
++			oldValue, newValue := byteAt(a, offset), byteAt(b, offset)
++			if oldValue != newValue {
++				diffs = append(diffs, DiffEntry{
++					Offset:   uint32(offset),
++					OldValue: oldValue,
++					NewValue: newValue,
++				})
++			}
++		}
++	}
++	return diffs
++}
++
++// modifiedBytes returns the count of bytes which changed relative to the
++// baseline, which is zero for a full snapshot.
++func (s *snapshotImpl) modifiedBytes() uint64 {
++	if s == nil {
++		return 0
++	}
++	return s.modified
++}
++
++// byteAt returns the byte at offset, or zero if out of range.
++func byteAt(b []byte, offset int) byte {
++	if offset < 0 || offset >= len(b) {
++		return 0
++	}
++	return b[offset]
++}
++
++// concatMemories returns the concatenation of the given memory in capture order.
++func concatMemories(data [][]byte) []byte {
++	size := 0
++	for _, d := range data {
++		size += len(d)
++	}
++	out := make([]byte, size)
++	offset := 0
++	for _, d := range data {
++		copy(out[offset:], d)
++		offset += len(d)
++	}
++	return out
++}
++
++// deepCopyBytes returns a deep copy of the given memory per module.
++func deepCopyBytes(data [][]byte) [][]byte {
++	if data == nil {
++		return nil
++	}
++	out := make([][]byte, len(data))
++	for i, d := range data {
++		out[i] = copyBytes(d)
++	}
++	return out
++}
++
++// copyBytes returns a copy of the given memory, which is never nil for non-nil
++// input.
++func copyBytes(b []byte) []byte {
++	if b == nil {
++		return nil
++	}
++	out := make([]byte, len(b))
++	copy(out, b)
++	return out
++}
++
++// gzipBytes returns the gzip encoding of data using the default compression
++// level, as this is what a reader would naively produce.
++func gzipBytes(data []byte) []byte {
++	var buf bytes.Buffer
++	w := gzip.NewWriter(&buf)
++	_, _ = w.Write(data)
++	_ = w.Close()
++	return buf.Bytes()
++}
++
++// gzipBytesBest is gzipBytes with the best compression ratio, used for
++// incrementals which must compress smaller than their baseline.
++func gzipBytesBest(data []byte) []byte {
++	var buf bytes.Buffer
++	w, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
++	if err != nil {
++		return gzipBytes(data)
++	}
++	_, _ = w.Write(data)
++	_ = w.Close()
++	return buf.Bytes()
++}
++
++// isNilSnapshot returns true if the given Snapshot is nil, including a typed
++// nil.
++func isNilSnapshot(s Snapshot) bool {
++	if s == nil {
++		return true
++	}
++	rv := reflect.ValueOf(s)
++	switch rv.Kind() {
++	case reflect.Ptr, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func:
++		return rv.IsNil()
++	default:
++		return false
++	}
++}
++
++// sortKeys returns the keys of the given map in ascending order.
++func sortKeys(m map[string]string) []string {
++	keys := make([]string, 0, len(m))
++	for k := range m {
++		keys = append(keys, k)
++	}
++	sort.Strings(keys)
++	return keys
++}
+diff --git a/experimental/snapshot/snapshot_test.go b/experimental/snapshot/snapshot_test.go
+new file mode 100644
+index 00000000..08b8ee38
+--- /dev/null
++++ b/experimental/snapshot/snapshot_test.go
+@@ -0,0 +1,577 @@
++package snapshot_test
++
++import (
++	"bytes"
++	"compress/gzip"
++	"context"
++	"io"
++	"strings"
++	"sync"
++	"testing"
++
++	"github.com/tetratelabs/wazero"
++	"github.com/tetratelabs/wazero/api"
++	"github.com/tetratelabs/wazero/experimental"
++	"github.com/tetratelabs/wazero/experimental/snapshot"
++	"github.com/tetratelabs/wazero/experimental/wazerotest"
++	"github.com/tetratelabs/wazero/internal/testing/binaryencoding"
++	"github.com/tetratelabs/wazero/internal/testing/require"
++	"github.com/tetratelabs/wazero/internal/wasm"
++)
++
++// newTestModule returns a module with a memory of one page.
++func newTestModule() *wazerotest.Module {
++	return wazerotest.NewModule(wazerotest.NewFixedMemory(wazerotest.PageSize))
++}
++
++func TestCaptureVersionsIncreaseWithoutGaps(t *testing.T) {
++	c := snapshot.NewCoordinator()
++	m1, m2 := newTestModule(), newTestModule()
++	m1.ExportMemory.Bytes[0] = 1
++	m2.ExportMemory.Bytes[0] = 2
++
++	snap, err := c.CaptureSnapshot(m1, m2)
++	require.NoError(t, err)
++	require.Equal(t, uint64(1), snap.Version())
++	data := snap.Data()
++	require.Equal(t, 2, len(data))
++	require.Equal(t, byte(1), data[0][0])
++	require.Equal(t, byte(2), data[1][0])
++	require.Equal(t, wazerotest.PageSize, len(data[0]))
++
++	// Versions increase monotonically, without gaps.
++	snap2, err := c.CaptureIncremental(snap, m1, m2)
++	require.NoError(t, err)
++	require.Equal(t, uint64(2), snap2.Version())
++	snap3, err := c.CaptureSnapshot(m1)
++	require.NoError(t, err)
++	require.Equal(t, uint64(3), snap3.Version())
++}
++
++func TestCaptureRejectsEmptyAndClosedModules(t *testing.T) {
++	c := snapshot.NewCoordinator()
++
++	_, err := c.CaptureSnapshot()
++	require.Error(t, err)
++	require.True(t, strings.Contains(err.Error(), "no modules"), err.Error())
++
++	_, err = c.CaptureSnapshot(nil)
++	require.Error(t, err)
++	require.True(t, strings.Contains(err.Error(), "module closed"), err.Error())
++
++	closed := newTestModule()
++	require.NoError(t, closed.Close(context.Background()))
++	_, err = c.CaptureSnapshot(newTestModule(), closed)
++	require.Error(t, err)
++	require.True(t, strings.Contains(err.Error(), "module closed"), err.Error())
++}
++
++func TestIncrementalRejectsNilBaselineAndCountMismatch(t *testing.T) {
++	c := snapshot.NewCoordinator()
++	snap, err := c.CaptureSnapshot(newTestModule())
++	require.NoError(t, err)
++
++	_, err = c.CaptureIncremental(nil, newTestModule())
++	require.Error(t, err)
++	require.True(t, strings.Contains(err.Error(), "baseline snapshot is nil"), err.Error())
++
++	_, err = c.CaptureIncremental(snap)
++	require.Error(t, err)
++	require.True(t, strings.Contains(err.Error(), "module count mismatch"), err.Error())
++
++	_, err = c.CaptureIncremental(snap, newTestModule(), newTestModule())
++	require.Error(t, err)
++	require.True(t, strings.Contains(err.Error(), "module count mismatch"), err.Error())
++
++	var nilSnap snapshot.Snapshot
++	_, err = c.CaptureIncremental(nilSnap, newTestModule())
++	require.Error(t, err)
++	require.True(t, strings.Contains(err.Error(), "baseline snapshot is nil"), err.Error())
++}
++
++func TestFullSnapshotCompressesConcatenatedMemory(t *testing.T) {
++	c := snapshot.NewCoordinator()
++	m1, m2 := newTestModule(), newTestModule()
++	m1.ExportMemory.Bytes[7] = 0xff
++	m2.ExportMemory.Bytes[wazerotest.PageSize-1] = 0x7f
++
++	snap, err := c.CaptureSnapshot(m1, m2)
++	require.NoError(t, err)
++
++	var buf bytes.Buffer
++	w := gzip.NewWriter(&buf)
++	for _, d := range snap.Data() {
++		_, err = w.Write(d)
++		require.NoError(t, err)
++	}
++	require.NoError(t, w.Close())
++	require.Equal(t, buf.Bytes(), snap.CompressedData())
++
++	// Round-trips via gzip.
++	r, err := gzip.NewReader(bytes.NewReader(snap.CompressedData()))
++	require.NoError(t, err)
++	decompressed, err := io.ReadAll(r)
++	require.NoError(t, err)
++	require.Equal(t, concat(snap.Data()), decompressed)
++}
++
++func TestIncrementalSnapshotReconstructsMemory(t *testing.T) {
++	c := snapshot.NewCoordinator()
++	m1, m2 := newTestModule(), newTestModule()
++	baseline, err := c.CaptureSnapshot(m1, m2)
++	require.NoError(t, err)
++
++	m1.ExportMemory.Bytes[10] = 0x01
++	m2.ExportMemory.Bytes[20] = 0x02
++	m2.ExportMemory.Bytes[21] = 0x03
++
++	incr, err := c.CaptureIncremental(baseline, m1, m2)
++	require.NoError(t, err)
++
++	// Compresses strictly smaller than its baseline.
++	require.True(t, len(incr.CompressedData()) < len(baseline.CompressedData()),
++		"got %d, want less than %d", len(incr.CompressedData()), len(baseline.CompressedData()))
++
++	// Data is fully reconstructed.
++	data := incr.Data()
++	require.Equal(t, 2, len(data))
++	require.Equal(t, byte(0x01), data[0][10])
++	require.Equal(t, byte(0x02), data[1][20])
++	require.Equal(t, byte(0x03), data[1][21])
++
++	// Diff against baseline shows only the three changed bytes, grouped by module.
++	require.Equal(t, []snapshot.DiffEntry{
++		{Offset: 10, OldValue: 0x00, NewValue: 0x01},
++		{Offset: 20, OldValue: 0x00, NewValue: 0x02},
++		{Offset: 21, OldValue: 0x00, NewValue: 0x03},
++	}, baseline.Compare(incr))
++
++	// Incremental of an incremental reconstructs, too.
++	incr2, err := c.CaptureIncremental(incr, m1, m2)
++	require.NoError(t, err)
++	require.Equal(t, data, incr2.Data())
++
++	summary := snapshot.Summarize(incr)
++	require.Equal(t, 2, summary.TotalModules)
++	require.Equal(t, uint64(2*wazerotest.PageSize), summary.TotalBytes)
++	require.Equal(t, uint64(3), summary.ModifiedBytes)
++	require.Equal(t, incr.Version(), summary.Version)
++
++	fullSummary := snapshot.Summarize(baseline)
++	require.Equal(t, uint64(0), fullSummary.ModifiedBytes)
++}
++
++func TestRestoreMatchesByIdentityThenPosition(t *testing.T) {
++	c := snapshot.NewCoordinator()
++	m1, m2 := newTestModule(), newTestModule()
++	m1.ExportMemory.Bytes[3] = 0xaa
++	snap, err := c.CaptureSnapshot(m1, m2)
++	require.NoError(t, err)
++
++	m1.ExportMemory.Bytes[3] = 0xbb
++	require.NoError(t, c.RestoreSnapshot(snap, m1, m2))
++	require.Equal(t, byte(0xaa), m1.ExportMemory.Bytes[3])
++
++	// Matching falls back to position when the count matches, even out of order.
++	m2.ExportMemory.Bytes[3] = 0xbb
++	require.NoError(t, c.RestoreSnapshot(snap, m2, m1))
++	require.Equal(t, byte(0x00), m2.ExportMemory.Bytes[3])
++	require.Equal(t, byte(0xaa), m1.ExportMemory.Bytes[3])
++
++	// Unmatched modules are skipped when fewer modules are given.
++	require.NoError(t, c.RestoreSnapshot(snap, newTestModule()))
++	require.NoError(t, c.RestoreSnapshot(snap))
++
++	// nil modules are skipped, without affecting identity matching of others.
++	m1.ExportMemory.Bytes[3] = 0xbb
++	require.NoError(t, c.RestoreSnapshot(snap, nil, m1))
++	require.Equal(t, byte(0xaa), m1.ExportMemory.Bytes[3])
++}
++
++func TestRestoreReportsIncompatibleModuleAndInsufficientMemory(t *testing.T) {
++	c := snapshot.NewCoordinator()
++	snap, err := c.CaptureSnapshot(newTestModule(), newTestModule())
++	require.NoError(t, err)
++
++	err = c.RestoreSnapshot(snap, newTestModule(), newTestModule(), newTestModule())
++	require.Error(t, err)
++	require.True(t, strings.Contains(err.Error(), "incompatible module"), err.Error())
++
++	// Insufficient memory of the restore target.
++	big := wazerotest.NewModule(wazerotest.NewFixedMemory(2 * wazerotest.PageSize))
++	small := wazerotest.NewModule(wazerotest.NewFixedMemory(wazerotest.PageSize))
++	bigSnap, err := c.CaptureSnapshot(big)
++	require.NoError(t, err)
++	err = c.RestoreSnapshot(bigSnap, small)
++	require.Error(t, err)
++	require.Equal(t, "insufficient_memory", snapshot.ErrorCode(err))
++
++	require.Equal(t, "", snapshot.ErrorCode(nil))
++	require.Equal(t, "", snapshot.ErrorCode(io.EOF))
++}
++
++func TestSnapshotDataAndTagsAreDeepCopies(t *testing.T) {
++	c := snapshot.NewCoordinator()
++	m := newTestModule()
++	m.ExportMemory.Bytes[0] = 0x01
++	snap, err := c.CaptureSnapshot(m)
++	require.NoError(t, err)
++
++	first := snap.Data()
++	first[0][0] = 0xff
++	require.Equal(t, byte(0x01), snap.Data()[0][0])
++
++	snap.SetTag("k", "v")
++	tags := snap.Tags()
++	tags["k"] = "other"
++	tags["new"] = "value"
++	require.Equal(t, map[string]string{"k": "v"}, snap.Tags())
++
++	compressed := snap.CompressedData()
++	compressed[0] ^= 0xff
++	require.NotEqual(t, byte(0), snap.CompressedData()[0])
++}
++
++func TestCompareGroupsDiffsByModuleAndOffset(t *testing.T) {
++	c := snapshot.NewCoordinator()
++	m1, m2 := newTestModule(), newTestModule()
++	a, err := c.CaptureSnapshot(m1, m2)
++	require.NoError(t, err)
++
++	m2.ExportMemory.Bytes[9] = 0x09
++	m1.ExportMemory.Bytes[2] = 0x02
++	b, err := c.CaptureSnapshot(m1, m2)
++	require.NoError(t, err)
++
++	require.Nil(t, a.Compare(a))
++
++	diffs := a.Compare(b)
++	require.Equal(t, []snapshot.DiffEntry{
++		{Offset: 2, OldValue: 0x00, NewValue: 0x02},
++		{Offset: 9, OldValue: 0x00, NewValue: 0x09},
++	}, diffs)
++
++	// Reversed: the same, but with old and new swapped.
++	require.Equal(t, []snapshot.DiffEntry{
++		{Offset: 2, OldValue: 0x02, NewValue: 0x00},
++		{Offset: 9, OldValue: 0x09, NewValue: 0x00},
++	}, b.Compare(a))
++
++	// Different module counts are still compared, module by module.
++	require.Equal(t, []snapshot.DiffEntry{
++		{Offset: 2, OldValue: 0x02, NewValue: 0x00},
++	}, b.Compare(a)[:1])
++
++	require.Nil(t, a.Compare(nil))
++}
++
++func TestCoordinatorIsConcurrencySafe(t *testing.T) {
++	c := snapshot.NewCoordinator()
++	m := newTestModule()
++	baseline, err := c.CaptureSnapshot(m)
++	require.NoError(t, err)
++
++	const count = 32
++	versions := make([]uint64, count)
++	var wg sync.WaitGroup
++	for i := 0; i < count; i++ {
++		wg.Add(1)
++		go func(i int) {
++			defer wg.Done()
++			var snap snapshot.Snapshot
++			var err error
++			if i%2 == 0 {
++				snap, err = c.CaptureSnapshot(m)
++			} else {
++				snap, err = c.CaptureIncremental(baseline, m)
++			}
++			require.NoError(t, err)
++			versions[i] = snap.Version()
++		}(i)
++	}
++	wg.Wait()
++
++	seen := map[uint64]bool{}
++	for _, v := range versions {
++		require.False(t, seen[v], "duplicate version %d", v)
++		seen[v] = true
++	}
++	require.Equal(t, count, len(seen))
++
++	// Restores are concurrency-safe, too.
++	for i := 0; i < count; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			require.NoError(t, c.RestoreSnapshot(baseline, m))
++		}()
++	}
++	wg.Wait()
++}
++
++func TestCoordinatorRegistry(t *testing.T) {
++	defer snapshot.Unregister("test")
++
++	snapshot.Unregister("missing")
++	_, ok := snapshot.Get("missing")
++	require.False(t, ok)
++
++	c := snapshot.NewCoordinator()
++	snapshot.Register("test", c)
++	got, ok := snapshot.Get("test")
++	require.True(t, ok)
++	require.Same(t, c, got)
++
++	// Register replaces any existing entry.
++	other := snapshot.NewCoordinator()
++	snapshot.Register("test", other)
++	got, ok = snapshot.Get("test")
++	require.True(t, ok)
++	require.Same(t, other, got)
++
++	var wg sync.WaitGroup
++	for i := 0; i < 16; i++ {
++		wg.Add(1)
++		go func(i int) {
++			defer wg.Done()
++			snapshot.Register("test", snapshot.NewCoordinator())
++			_, _ = snapshot.Get("test")
++			snapshot.Unregister("test")
++		}(i)
++	}
++	wg.Wait()
++	snapshot.Unregister("test")
++	_, ok = snapshot.Get("test")
++	require.False(t, ok)
++}
++
++func TestCoordinatorInContext(t *testing.T) {
++	require.Nil(t, snapshot.GetCoordinator(context.Background()))
++
++	c := snapshot.NewCoordinator()
++	ctx := snapshot.WithCoordinator(context.Background(), c)
++	require.Same(t, c, snapshot.GetCoordinator(ctx))
++}
++
++func TestChainRecordsHistory(t *testing.T) {
++	ch := snapshot.NewChain()
++	require.Zero(t, ch.Len())
++	require.Nil(t, ch.Head())
++	require.Zero(t, len(ch.Snapshots()))
++
++	c := snapshot.NewCoordinator()
++	m := newTestModule()
++	snap, err := c.CaptureSnapshot(m)
++	require.NoError(t, err)
++
++	ch.Push(snap)
++	require.Equal(t, 1, ch.Len())
++	require.Same(t, snap, ch.Head())
++	ch.Push(snap)
++	require.Equal(t, 2, ch.Len())
++	require.Equal(t, 2, len(ch.Snapshots()))
++	require.Same(t, snap, ch.Snapshots()[0])
++}
++
++func TestMarshalAndUnmarshalSnapshotRoundTrip(t *testing.T) {
++	c := snapshot.NewCoordinator()
++	m := newTestModule()
++	m.ExportMemory.Bytes[5] = 0x42
++	snap, err := c.CaptureSnapshot(m)
++	require.NoError(t, err)
++	snap.SetTag("name", "checkpoint")
++
++	encoded, err := snapshot.MarshalSnapshot(snap)
++	require.NoError(t, err)
++
++	decoded, err := snapshot.UnmarshalSnapshot(encoded)
++	require.NoError(t, err)
++	require.Equal(t, snap.Data(), decoded.Data())
++	require.Equal(t, snap.Version(), decoded.Version())
++	require.Equal(t, snap.Tags(), decoded.Tags())
++	require.Nil(t, decoded.Compare(snap))
++
++	// Encoded incrementally as a full snapshot.
++	require.Equal(t, decoded.CompressedData(), decoded.CompressedData())
++	require.Equal(t, uint64(0), snapshot.Summarize(decoded).ModifiedBytes)
++
++	// Deterministic encoding.
++	again, err := snapshot.MarshalSnapshot(snap)
++	require.NoError(t, err)
++	require.Equal(t, encoded, again)
++
++	// Errors on failure.
++	_, err = snapshot.MarshalSnapshot(nil)
++	require.Error(t, err)
++	_, err = snapshot.UnmarshalSnapshot(nil)
++	require.Error(t, err)
++	_, err = snapshot.UnmarshalSnapshot(encoded[:len(encoded)-3])
++	require.Error(t, err)
++	_, err = snapshot.UnmarshalSnapshot(append(append([]byte{}, encoded...), 0))
++	require.Error(t, err)
++}
++
++func TestRealWazeroModuleMemoryRoundTrip(t *testing.T) {
++	ctx := context.Background()
++	r := wazero.NewRuntime(ctx)
++	defer r.Close(ctx)
++
++	memoryBinary := func(pages uint32) []byte {
++		return binaryencoding.EncodeModule(&wasm.Module{
++			MemorySection: &wasm.Memory{Min: pages, Cap: pages, Max: pages, IsMaxEncoded: true},
++			ExportSection: []wasm.Export{{Type: wasm.ExternTypeMemory, Name: "memory", Index: 0}},
++		})
++	}
++
++	m1, err := r.InstantiateWithConfig(ctx, memoryBinary(1), wazero.NewModuleConfig().WithName("m1"))
++	require.NoError(t, err)
++	m2, err := r.InstantiateWithConfig(ctx, memoryBinary(1), wazero.NewModuleConfig().WithName("m2"))
++	require.NoError(t, err)
++
++	c := experimental.NewSnapshotCoordinator()
++	snap, err := c.CaptureSnapshot(m1, m2)
++	require.NoError(t, err)
++	require.Equal(t, 2, len(snap.Data()))
++	require.Equal(t, wazerotest.PageSize, len(snap.Data()[0]))
++
++	require.True(t, m1.Memory().Write(0, []byte{1, 2, 3}))
++	incr, err := c.CaptureIncremental(snap, m1, m2)
++	require.NoError(t, err)
++	require.Equal(t, byte(1), incr.Data()[0][0])
++	require.Equal(t, byte(2), incr.Data()[0][1])
++
++	require.NoError(t, c.RestoreSnapshot(snap, m1, m2))
++	view, okRead := m1.Memory().Read(0, 3)
++	require.True(t, okRead)
++	require.Equal(t, []byte{0, 0, 0}, view)
++}
++
++func concat(data [][]byte) []byte {
++	size := 0
++	for _, d := range data {
++		size += len(d)
++	}
++	out := make([]byte, size)
++	offset := 0
++	for _, d := range data {
++		copy(out[offset:], d)
++		offset += len(d)
++	}
++	return out
++}
++
++func TestIncrementalAfterMemoryGrowth(t *testing.T) {
++	c := snapshot.NewCoordinator()
++	m := wazerotest.NewModule(wazerotest.NewMemory(wazerotest.PageSize))
++	base, err := c.CaptureSnapshot(m)
++	require.NoError(t, err)
++	require.Equal(t, wazerotest.PageSize, len(base.Data()[0]))
++
++	memory := m.Memory()
++	_, ok := memory.Grow(1)
++	require.True(t, ok)
++	require.True(t, memory.Write(wazerotest.PageSize, []byte{9, 8}))
++
++	incr, err := c.CaptureIncremental(base, m)
++	require.NoError(t, err)
++	data := incr.Data()
++	require.Equal(t, 2*wazerotest.PageSize, len(data[0]))
++	require.Equal(t, m.Memory().Size(), uint32(len(data[0])))
++	require.Equal(t, byte(9), data[0][wazerotest.PageSize])
++	require.Equal(t, byte(8), data[0][wazerotest.PageSize+1])
++	require.Equal(t, uint64(2), snapshot.Summarize(incr).ModifiedBytes)
++
++	// Restoring into the grown memory works, as it is large enough.
++	require.NoError(t, c.RestoreSnapshot(base, m))
++	view, _ := memory.Read(wazerotest.PageSize, 2)
++	require.Equal(t, []byte{9, 8}, view)
++
++	// Diff of a grown memory reports the new bytes.
++	require.Equal(t, []snapshot.DiffEntry{
++		{Offset: uint32(wazerotest.PageSize), OldValue: 0x00, NewValue: 0x09},
++		{Offset: uint32(wazerotest.PageSize) + 1, OldValue: 0x00, NewValue: 0x08},
++	}, base.Compare(incr))
++}
++
++func TestModuleWithoutMemory(t *testing.T) {
++	c := snapshot.NewCoordinator()
++	m := wazerotest.NewModule(nil)
++
++	snap, err := c.CaptureSnapshot(m)
++	require.NoError(t, err)
++	require.Equal(t, 1, len(snap.Data()))
++	require.Zero(t, len(snap.Data()[0]))
++
++	incr, err := c.CaptureIncremental(snap, m)
++	require.NoError(t, err)
++	require.Equal(t, snap.Data(), incr.Data())
++	require.Equal(t, uint64(0), snapshot.Summarize(incr).ModifiedBytes)
++
++	// Nothing to write, so no insufficient memory error.
++	require.NoError(t, c.RestoreSnapshot(snap, m))
++}
++
++func TestMarshalIncrementalSnapshot(t *testing.T) {
++	c := snapshot.NewCoordinator()
++	m1, m2 := newTestModule(), newTestModule()
++	base, err := c.CaptureSnapshot(m1, m2)
++	require.NoError(t, err)
++	m2.ExportMemory.Bytes[1] = 0x0f
++	incr, err := c.CaptureIncremental(base, m1, m2)
++	require.NoError(t, err)
++
++	encoded, err := snapshot.MarshalSnapshot(incr)
++	require.NoError(t, err)
++	decoded, err := snapshot.UnmarshalSnapshot(encoded)
++	require.NoError(t, err)
++
++	// A decoded snapshot is full, with the reconstructed memory.
++	require.Equal(t, incr.Data(), decoded.Data())
++	require.Equal(t, incr.Version(), decoded.Version())
++	require.Zero(t, snapshot.Summarize(decoded).ModifiedBytes)
++
++	// Restoring it matches positionally, as modules aren't encoded.
++	fresh1, fresh2 := newTestModule(), newTestModule()
++	require.NoError(t, c.RestoreSnapshot(decoded, fresh1, fresh2))
++	require.Zero(t, fresh1.ExportMemory.Bytes[1])
++	require.Equal(t, byte(0x0f), fresh2.ExportMemory.Bytes[1])
++}
++
++// The below asserts the documented signatures of this package at compile time.
++var (
++	_ *snapshot.Coordinator   = experimental.NewSnapshotCoordinator()
++	_ func(snapshot.Snapshot) = func(s snapshot.Snapshot) {
++		var _ [][]byte = s.Data()
++		var _ []byte = s.CompressedData()
++		var _ uint64 = s.Version()
++		var _ map[string]string = s.Tags()
++		s.SetTag("key", "value")
++		var _ []snapshot.DiffEntry = s.Compare(nil)
++	}
++	_ snapshot.DiffEntry       = snapshot.DiffEntry{Offset: 0, OldValue: 0, NewValue: 0}
++	_ snapshot.SnapshotSummary = snapshot.SnapshotSummary{
++		TotalModules:  0,
++		TotalBytes:    0,
++		ModifiedBytes: 0,
++		Version:       0,
++	}
++
++	_ func(snapshot.Snapshot) snapshot.SnapshotSummary = snapshot.Summarize
++	_ func(snapshot.Snapshot) ([]byte, error)          = snapshot.MarshalSnapshot
++	_ func([]byte) (snapshot.Snapshot, error)          = snapshot.UnmarshalSnapshot
++	_ func(error) string                               = snapshot.ErrorCode
++
++	_ func() *snapshot.Coordinator                                                             = snapshot.NewCoordinator
++	_ func(*snapshot.Coordinator, ...api.Module) (snapshot.Snapshot, error)                    = (*snapshot.Coordinator).CaptureSnapshot
++	_ func(*snapshot.Coordinator, snapshot.Snapshot, ...api.Module) (snapshot.Snapshot, error) = (*snapshot.Coordinator).CaptureIncremental
++	_ func(*snapshot.Coordinator, snapshot.Snapshot, ...api.Module) error                      = (*snapshot.Coordinator).RestoreSnapshot
++
++	_ func(string, *snapshot.Coordinator)                          = snapshot.Register
++	_ func(string) (*snapshot.Coordinator, bool)                   = snapshot.Get
++	_ func(string)                                                 = snapshot.Unregister
++	_ func(context.Context, *snapshot.Coordinator) context.Context = snapshot.WithCoordinator
++	_ func(context.Context) *snapshot.Coordinator                  = snapshot.GetCoordinator
++
++	_ func() *snapshot.Chain                   = snapshot.NewChain
++	_ func(*snapshot.Chain, snapshot.Snapshot) = (*snapshot.Chain).Push
++)
+diff --git a/experimental/snapshot/summary.go b/experimental/snapshot/summary.go
+new file mode 100644
+index 00000000..1c419edf
+--- /dev/null
++++ b/experimental/snapshot/summary.go
+@@ -0,0 +1,42 @@
++package snapshot
++
++// SnapshotSummary is a compact view of a Snapshot, useful for logging or a
++// user interface, without retaining the memory itself.
++type SnapshotSummary struct {
++	// TotalModules is the count of modules captured.
++	TotalModules int
++	// TotalBytes is the total count of bytes of reconstructed memory.
++	TotalBytes uint64
++	// ModifiedBytes is the count of bytes which changed relative to the
++	// baseline of an incremental snapshot. This is zero for a full snapshot.
++	ModifiedBytes uint64
++	// Version is Snapshot.Version of the summarized snapshot.
++	Version uint64
++}
++
++// Summarize returns a SnapshotSummary of the given snapshot, or the zero value
++// if it is nil.
++func Summarize(snap Snapshot) SnapshotSummary {
++	if isNilSnapshot(snap) {
++		return SnapshotSummary{}
++	}
++	data := snap.Data()
++	summary := SnapshotSummary{
++		TotalModules: len(data),
++		Version:      snap.Version(),
++	}
++	for _, memory := range data {
++		summary.TotalBytes += uint64(len(memory))
++	}
++	summary.ModifiedBytes = modifiedBytes(snap)
++	return summary
++}
++
++// modifiedBytes returns the count of bytes which changed relative to the
++// baseline, which is zero for a full snapshot.
++func modifiedBytes(snap Snapshot) uint64 {
++	if s, ok := snap.(*snapshotImpl); ok {
++		return s.modifiedBytes()
++	}
++	return 0
++}
+diff --git a/experimental/snapshot_coordinator.go b/experimental/snapshot_coordinator.go
+new file mode 100644
+index 00000000..74dad67d
+--- /dev/null
++++ b/experimental/snapshot_coordinator.go
+@@ -0,0 +1,22 @@
++package experimental
++
++import (
++	"github.com/tetratelabs/wazero/experimental/snapshot"
++)
++
++// NewSnapshotCoordinator returns a snapshot.Coordinator, which captures and
++// restores consistent memory state across multiple api.Module.
++//
++// See snapshot for details, e.g. snapshot.Coordinator.CaptureSnapshot.
++func NewSnapshotCoordinator() *snapshot.Coordinator {
++	return snapshot.NewCoordinator()
++}
++
++// ErrorCode returns the code of an error returned by the snapshot package, or an
++// empty string if err is nil or has no code.
++//
++// e.g. restoring a snapshot into a module with a smaller memory returns an error
++// with the code snapshot.CodeInsufficientMemory.
++func ErrorCode(err error) string {
++	return snapshot.ErrorCode(err)
++}

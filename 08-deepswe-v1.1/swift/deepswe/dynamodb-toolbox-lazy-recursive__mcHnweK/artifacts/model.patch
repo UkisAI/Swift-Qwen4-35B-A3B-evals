@@ -1,0 +1,2831 @@
+diff --git a/docs/docs/4-schemas/16b-lazy/index.md b/docs/docs/4-schemas/16b-lazy/index.md
+new file mode 100644
+index 00000000..e0b707fc
+--- /dev/null
++++ b/docs/docs/4-schemas/16b-lazy/index.md
+@@ -0,0 +1,123 @@
++---
++title: lazy
++sidebar_custom_props:
++  code: true
++---
++
++import Tabs from '@theme/Tabs';
++import TabItem from '@theme/TabItem';
++
++# Lazy
++
++DynamoDB commonly stores **recursive** data (e.g. comments trees, org charts, folder trees, etc.). Modeling such structures used to require the [`any`](../5-any/index.md) type, which comes at the cost of type-safety, validation, conditions, updates, and exports.
++
++The `lazy` schema enables **self-referencing** definitions: It accepts a **thunk** returning a schema, and defers its resolution:
++
++```ts
++import { lazy, list, map, string } from 'dynamodb-toolbox'
++
++const commentSchema = map({
++  content: string(),
++  // 👇 Recursive reference
++  replies: list(lazy(() => commentSchema))
++})
++```
++
++:::info
++
++The thunk is only executed **once** (the first time the schema is [resolved](#resolution)), which enables self-referencing schemas:
++
++```ts
++const $lazySchema = lazy(() => commentSchema)
++
++$lazySchema.resolve() === $lazySchema.resolve() // => true
++```
++
++:::
++
++## Properties
++
++Lazy schemas support the same properties as other schema types (see [defaults and links](../2-defaults-and-links/index.md) for more details). Note that **attribute-level properties** (like defaults or custom validations) are always read from the lazy schema itself (not from the resolved schema):
++
++```ts
++const commentSchema = map({
++  content: string(),
++  replies: list(lazy(() => commentSchema)).hidden()
++})
++```
++
++:::warning
++
++Lazy schemas **must** resolve to a schema. If they don't, the [`check`](../17-actions/1-parse.md) step throws a `schema.lazy.invalidResolution` error:
++
++```ts
++lazy(() => undefined).check() // => Throws
++```
++
++:::
++
++## Actions
++
++All schema actions transparently delegate to the resolved schema (conditions, updates, formatting, etc.).
++
++### Serialization
++
++Recursive schemas cannot be (infinitely) serialized. Thus, [DTOs](../17-actions/3-dto.md) replace each lazy schema by a **reference** to a schema definition, and the root [`ItemSchemaDTO`](../17-actions/3-dto.md) carries a `$schemaDefs` map:
++
++```ts
++const dto = commentSchema.build(SchemaDTO).toJSON()
++// =>
++// {
++//   type: 'map',
++//   attributes: {
++//     content: { type: 'string' },
++//     replies: { type: 'list', elements: { $ref: 'lazy0' } }
++//   },
++//   $schemaDefs: {
++//     lazy0: {
++//       type: 'map',
++//       attributes: {
++//         content: { type: 'string' },
++//         replies: { type: 'list', elements: { $ref: 'lazy0' } }
++//       }
++//     }
++//   }
++// }
++```
++
++[`fromDTO`](../17-actions/4-finder.md) resolves those references (at any depth) against the root definitions. Unknown `$ref`s throw a `DynamoDBToolboxError`.
++
++### JSON Schemas
++
++[JSON schemas](../17-actions/3-dto.md) use `$ref`s and `$defs` (at the root) to describe recursive values:
++
++```ts
++const jsonSchema = commentSchema.build(JSONSchemer).formattedValueSchema()
++// =>
++// {
++//   type: 'object',
++//   properties: {
++//     content: { type: 'string' },
++//     replies: { type: 'array', items: { $ref: '#/$defs/lazy0' } }
++//   },
++//   required: ['content'],
++//   $defs: {
++//     lazy0: {
++//       type: 'object',
++//       properties: {
++//         content: { type: 'string' },
++//         replies: { type: 'array', items: { $ref: '#/$defs/lazy0' } }
++//       },
++//       required: ['content']
++//     }
++//   }
++// }
++```
++
++### Zod
++
++[Zod schemas](../17-actions/5-zod-schemer.md) use [`z.lazy`](https://zod.dev/api#lazy) to describe recursive values:
++
++```ts
++const zodSchema = commentSchema.build(ZodSchemer).parser()
++```
+diff --git a/src/entity/actions/dto/dto.ts b/src/entity/actions/dto/dto.ts
+index 6a716f47..3ae02511 100644
+--- a/src/entity/actions/dto/dto.ts
++++ b/src/entity/actions/dto/dto.ts
+@@ -39,7 +39,7 @@ export class EntityDTO<ENTITY extends Entity = Entity>
+ 
+     const { partitionKey, sortKey } = this.entity.table
+     const partitionKeyAttr = Object.entries(constructorShemaDTO.attributes).find(
+-      ([attrName, attr]) => (attr.savedAs ?? attrName) === partitionKey.name
++      ([attrName, attr]) => (getSavedAs(attr) ?? attrName) === partitionKey.name
+     )
+     if (partitionKeyAttr === undefined) {
+       constructorShemaDTO.attributes[partitionKey.name] = {
+@@ -52,7 +52,7 @@ export class EntityDTO<ENTITY extends Entity = Entity>
+ 
+     if (sortKey !== undefined) {
+       const sortKeyAttr = Object.entries(constructorShemaDTO.attributes).find(
+-        ([attrName, attr]) => (attr.savedAs ?? attrName) === sortKey.name
++        ([attrName, attr]) => (getSavedAs(attr) ?? attrName) === sortKey.name
+       )
+ 
+       if (sortKeyAttr === undefined) {
+@@ -82,3 +82,6 @@ export class EntityDTO<ENTITY extends Entity = Entity>
+     }
+   }
+ }
++
++const getSavedAs = (attr: ItemSchemaDTO['attributes'][string]): string | undefined =>
++  '$ref' in attr ? undefined : attr.savedAs
+diff --git a/src/entity/actions/update/updateItemParams/extension/attribute.ts b/src/entity/actions/update/updateItemParams/extension/attribute.ts
+index b8c863bf..11229766 100644
+--- a/src/entity/actions/update/updateItemParams/extension/attribute.ts
++++ b/src/entity/actions/update/updateItemParams/extension/attribute.ts
+@@ -58,6 +58,18 @@ export const parseUpdateExtension: ExtensionParser<UpdateItemInputExtension> = (
+   }
+ 
+   switch (schema.type) {
++    case 'lazy': {
++      // NOTE: Self-referencing schemas would otherwise loop forever
++      const resolvedSchema = schema.resolve()
++      if (resolvedSchema === schema) {
++        return {
++          isExtension: false,
++          unextendedInput: input as SchemaUnextendedValue<UpdateItemInputExtension> | undefined
++        }
++      }
++
++      return parseUpdateExtension(resolvedSchema, input, options)
++    }
+     case 'number':
+       return parseNumberExtension(schema, input, options)
+     case 'set':
+diff --git a/src/entity/actions/updateAttributes/updateAttributesParams/extension/attribute.ts b/src/entity/actions/updateAttributes/updateAttributesParams/extension/attribute.ts
+index cb73505a..e2ed2506 100644
+--- a/src/entity/actions/updateAttributes/updateAttributesParams/extension/attribute.ts
++++ b/src/entity/actions/updateAttributes/updateAttributesParams/extension/attribute.ts
+@@ -59,6 +59,20 @@ export const parseUpdateAttributesExtension: ExtensionParser<UpdateAttributesInp
+   }
+ 
+   switch (schema.type) {
++    case 'lazy': {
++      // NOTE: Self-referencing schemas would otherwise loop forever
++      const resolvedSchema = schema.resolve()
++      if (resolvedSchema === schema) {
++        return {
++          isExtension: false,
++          unextendedInput: input as
++            | SchemaUnextendedValue<UpdateAttributesInputExtension>
++            | undefined
++        }
++      }
++
++      return parseUpdateAttributesExtension(resolvedSchema, input, options)
++    }
+     case 'any':
+       return parseAnyExtension(schema, input, options)
+     case 'number':
+diff --git a/src/index.ts b/src/index.ts
+index a7847c61..c092aaad 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -45,6 +45,8 @@ export { anyOf, AnyOfSchema, AnyOfSchema_ } from './schema/anyOf/index.js'
+ export type { AnyOfSchemaProps, AnyOfElementSchema } from './schema/anyOf/index.js'
+ export { item, ItemSchema, ItemSchema_ } from './schema/item/index.js'
+ export type { ItemAttributes } from './schema/item/index.js'
++export { lazy, LazySchema, LazySchema_ } from './schema/lazy/index.js'
++export type { GetLazySchema, LazySchemaProps, ResolveLazySchema } from './schema/lazy/index.js'
+ export { Parser } from './schema/actions/parse/index.js'
+ export type { ParseValueOptions, InferWriteValueOptions } from './schema/actions/parse/index.js'
+ export { Formatter } from './schema/actions/format/index.js'
+diff --git a/src/schema/actions/dto/dto.ts b/src/schema/actions/dto/dto.ts
+index 1a4994ec..172bce55 100644
+--- a/src/schema/actions/dto/dto.ts
++++ b/src/schema/actions/dto/dto.ts
+@@ -1,6 +1,7 @@
+ import type { ItemSchema } from '~/schema/index.js'
+ import { SchemaAction } from '~/schema/index.js'
+ 
++import { createSchemaDefsContext } from './getSchemaDTO/defs.js'
+ import { getSchemaDTO } from './getSchemaDTO/index.js'
+ import type { ItemSchemaDTO } from './types.js'
+ 
+@@ -12,22 +13,31 @@ export class SchemaDTO<SCHEMA extends ItemSchema = ItemSchema>
+ 
+   type: ItemSchemaDTO['type']
+   attributes: ItemSchemaDTO['attributes']
++  $schemaDefs?: ItemSchemaDTO['$schemaDefs']
+ 
+   constructor(schema: SCHEMA) {
+     super(schema)
++
++    const ctx = createSchemaDefsContext()
++
+     this.type = 'item'
+     this.attributes = Object.fromEntries(
+       Object.entries(this.schema.attributes).map(([attributeName, attribute]) => [
+         attributeName,
+-        getSchemaDTO(attribute)
++        getSchemaDTO(attribute, ctx)
+       ])
+     ) as ItemSchemaDTO['attributes']
++
++    if (Object.keys(ctx.defs).length > 0) {
++      this.$schemaDefs = ctx.defs
++    }
+   }
+ 
+   toJSON(): ItemSchemaDTO {
+     return {
+       type: this.type,
+-      attributes: this.attributes
++      attributes: this.attributes,
++      ...(this.$schemaDefs !== undefined ? { $schemaDefs: this.$schemaDefs } : {})
+     }
+   }
+ }
+diff --git a/src/schema/actions/dto/getSchemaDTO/anyOf.ts b/src/schema/actions/dto/getSchemaDTO/anyOf.ts
+index 7c27428f..7340d86b 100644
+--- a/src/schema/actions/dto/getSchemaDTO/anyOf.ts
++++ b/src/schema/actions/dto/getSchemaDTO/anyOf.ts
+@@ -1,19 +1,22 @@
+ import type { AnyOfSchema } from '~/schema/anyOf/index.js'
+ 
+ import type { AnyOfSchemaDTO } from '../types.js'
++import type { SchemaDefsContext } from './defs.js'
+ import { getSchemaDTO } from './schema.js'
+ import { getDefaultsDTO } from './utils.js'
+ 
+ /**
+  * @debt feature "handle defaults, links & validators DTOs"
+  */
+-export const getAnyOfSchemaDTO = (schema: AnyOfSchema): AnyOfSchemaDTO => {
++export const getAnyOfSchemaDTO = (schema: AnyOfSchema, ctx: SchemaDefsContext): AnyOfSchemaDTO => {
+   const defaultsDTO = getDefaultsDTO(schema)
+   const { required, hidden, key, savedAs, discriminator } = schema.props
+ 
+   return {
+     type: 'anyOf',
+-    elements: schema.elements.map(getSchemaDTO) as AnyOfSchemaDTO['elements'],
++    elements: schema.elements.map(element =>
++      getSchemaDTO(element, ctx)
++    ) as AnyOfSchemaDTO['elements'],
+     ...(required !== undefined && required !== 'atLeastOnce' ? { required } : {}),
+     ...(hidden !== undefined && hidden ? { hidden } : {}),
+     ...(key !== undefined && key ? { key } : {}),
+diff --git a/src/schema/actions/dto/getSchemaDTO/defs.ts b/src/schema/actions/dto/getSchemaDTO/defs.ts
+new file mode 100644
+index 00000000..e2c8f5f8
+--- /dev/null
++++ b/src/schema/actions/dto/getSchemaDTO/defs.ts
+@@ -0,0 +1,41 @@
++import type { LazySchema, Schema } from '~/schema/index.js'
++
++import type { SchemaDefDTO, SchemaRefDTO } from '../types.js'
++import { getSchemaDTO } from './schema.js'
++
++export interface SchemaDefsContext {
++  /**
++   * Refs of (already) serialized lazy schemas
++   */
++  refs: WeakMap<LazySchema, string>
++  /**
++   * Serialized schemas referenced by their ref
++   */
++  defs: Record<string, SchemaDefDTO>
++  counter: number
++}
++
++export const createSchemaDefsContext = (): SchemaDefsContext => ({
++  refs: new WeakMap<LazySchema, string>(),
++  defs: {},
++  counter: 0
++})
++
++/**
++ * Serialize a lazy schema as a `$ref` to its (once serialized) definition
++ */
++export const getLazySchemaDTO = (schema: LazySchema, ctx: SchemaDefsContext): SchemaRefDTO => {
++  let $ref = ctx.refs.get(schema)
++
++  if ($ref === undefined) {
++    $ref = `lazy${ctx.counter}`
++    ctx.counter += 1
++    ctx.refs.set(schema, $ref)
++
++    const resolved: Schema = schema.resolve()
++    // NOTE: Resolutions are never lazy schemas (as they would be self-referencing)
++    ctx.defs[$ref] = getSchemaDTO(resolved, ctx) as SchemaDefDTO
++  }
++
++  return { $ref }
++}
+diff --git a/src/schema/actions/dto/getSchemaDTO/item.ts b/src/schema/actions/dto/getSchemaDTO/item.ts
+index 09657c64..566a2d9d 100644
+--- a/src/schema/actions/dto/getSchemaDTO/item.ts
++++ b/src/schema/actions/dto/getSchemaDTO/item.ts
+@@ -1,14 +1,15 @@
+ import type { ItemSchema } from '~/schema/item/index.js'
+ 
+ import type { ItemSchemaDTO } from '../types.js'
++import type { SchemaDefsContext } from './defs.js'
+ import { getSchemaDTO } from './schema.js'
+ 
+-export const getItemSchemaDTO = (schema: ItemSchema): ItemSchemaDTO => ({
++export const getItemSchemaDTO = (schema: ItemSchema, ctx: SchemaDefsContext): ItemSchemaDTO => ({
+   type: 'item',
+   attributes: Object.fromEntries(
+     Object.entries(schema.attributes).map(([attributeName, attribute]) => [
+       attributeName,
+-      getSchemaDTO(attribute)
++      getSchemaDTO(attribute, ctx)
+     ])
+   ) as ItemSchemaDTO['attributes']
+ })
+diff --git a/src/schema/actions/dto/getSchemaDTO/list.ts b/src/schema/actions/dto/getSchemaDTO/list.ts
+index 6302e664..31871e90 100644
+--- a/src/schema/actions/dto/getSchemaDTO/list.ts
++++ b/src/schema/actions/dto/getSchemaDTO/list.ts
+@@ -1,19 +1,20 @@
+ import type { ListSchema } from '~/schema/list/index.js'
+ 
+ import type { ListSchemaDTO } from '../types.js'
++import type { SchemaDefsContext } from './defs.js'
+ import { getSchemaDTO } from './schema.js'
+ import { getDefaultsDTO } from './utils.js'
+ 
+ /**
+  * @debt feature "handle defaults, links & validators DTOs"
+  */
+-export const getListSchemaDTO = (schema: ListSchema): ListSchemaDTO => {
++export const getListSchemaDTO = (schema: ListSchema, ctx: SchemaDefsContext): ListSchemaDTO => {
+   const defaultsDTO = getDefaultsDTO(schema)
+   const { required, hidden, key, savedAs } = schema.props
+ 
+   return {
+     type: 'list',
+-    elements: getSchemaDTO(schema.elements) as ListSchemaDTO['elements'],
++    elements: getSchemaDTO(schema.elements, ctx) as ListSchemaDTO['elements'],
+     ...(required !== undefined && required !== 'atLeastOnce' ? { required } : {}),
+     ...(hidden !== undefined && hidden ? { hidden } : {}),
+     ...(key !== undefined && key ? { key } : {}),
+diff --git a/src/schema/actions/dto/getSchemaDTO/map.ts b/src/schema/actions/dto/getSchemaDTO/map.ts
+index b902bb2d..52a3cbb6 100644
+--- a/src/schema/actions/dto/getSchemaDTO/map.ts
++++ b/src/schema/actions/dto/getSchemaDTO/map.ts
+@@ -1,13 +1,14 @@
+ import type { MapSchema } from '~/schema/map/index.js'
+ 
+ import type { MapSchemaDTO } from '../types.js'
++import type { SchemaDefsContext } from './defs.js'
+ import { getSchemaDTO } from './schema.js'
+ import { getDefaultsDTO } from './utils.js'
+ 
+ /**
+  * @debt feature "handle defaults, links & validators DTOs"
+  */
+-export const getMapSchemaDTO = (schema: MapSchema): MapSchemaDTO => {
++export const getMapSchemaDTO = (schema: MapSchema, ctx: SchemaDefsContext): MapSchemaDTO => {
+   const defaultsDTO = getDefaultsDTO(schema)
+   const { required, hidden, key, savedAs } = schema.props
+ 
+@@ -16,7 +17,7 @@ export const getMapSchemaDTO = (schema: MapSchema): MapSchemaDTO => {
+     attributes: Object.fromEntries(
+       Object.entries(schema.attributes).map(([attributeName, attribute]) => [
+         attributeName,
+-        getSchemaDTO(attribute)
++        getSchemaDTO(attribute, ctx)
+       ])
+     ),
+     ...(required !== undefined && required !== 'atLeastOnce' ? { required } : {}),
+diff --git a/src/schema/actions/dto/getSchemaDTO/record.ts b/src/schema/actions/dto/getSchemaDTO/record.ts
+index 23000588..13a13114 100644
+--- a/src/schema/actions/dto/getSchemaDTO/record.ts
++++ b/src/schema/actions/dto/getSchemaDTO/record.ts
+@@ -1,20 +1,24 @@
+ import type { RecordSchema } from '~/schema/record/index.js'
+ 
+ import type { RecordSchemaDTO } from '../types.js'
++import type { SchemaDefsContext } from './defs.js'
+ import { getSchemaDTO } from './schema.js'
+ import { getDefaultsDTO } from './utils.js'
+ 
+ /**
+  * @debt feature "handle defaults, links & validators DTOs"
+  */
+-export const getRecordSchemaDTO = (schema: RecordSchema): RecordSchemaDTO => {
++export const getRecordSchemaDTO = (
++  schema: RecordSchema,
++  ctx: SchemaDefsContext
++): RecordSchemaDTO => {
+   const defaultsDTO = getDefaultsDTO(schema)
+   const { required, hidden, key, savedAs } = schema.props
+ 
+   return {
+     type: 'record',
+-    keys: getSchemaDTO(schema.keys) as RecordSchemaDTO['keys'],
+-    elements: getSchemaDTO(schema.elements) as RecordSchemaDTO['elements'],
++    keys: getSchemaDTO(schema.keys, ctx) as RecordSchemaDTO['keys'],
++    elements: getSchemaDTO(schema.elements, ctx) as RecordSchemaDTO['elements'],
+     ...(required !== undefined && required !== 'atLeastOnce' ? { required } : {}),
+     ...(hidden !== undefined && hidden ? { hidden } : {}),
+     ...(key !== undefined && key ? { key } : {}),
+diff --git a/src/schema/actions/dto/getSchemaDTO/schema.ts b/src/schema/actions/dto/getSchemaDTO/schema.ts
+index 23d19b8a..2ed2c7e2 100644
+--- a/src/schema/actions/dto/getSchemaDTO/schema.ts
++++ b/src/schema/actions/dto/getSchemaDTO/schema.ts
+@@ -3,6 +3,9 @@ import type { Schema } from '~/schema/index.js'
+ import type { ISchemaDTO } from '../types.js'
+ import { getAnySchemaDTO } from './any.js'
+ import { getAnyOfSchemaDTO } from './anyOf.js'
++import { createSchemaDefsContext } from './defs.js'
++import type { SchemaDefsContext } from './defs.js'
++import { getLazySchemaDTO } from './defs.js'
+ import { getItemSchemaDTO } from './item.js'
+ import { getListSchemaDTO } from './list.js'
+ import { getMapSchemaDTO } from './map.js'
+@@ -10,7 +13,10 @@ import { getPrimitiveSchemaDTO } from './primitive.js'
+ import { getRecordSchemaDTO } from './record.js'
+ import { getSetSchemaDTO } from './set.js'
+ 
+-export const getSchemaDTO = (schema: Schema): ISchemaDTO => {
++export const getSchemaDTO = (
++  schema: Schema,
++  ctx: SchemaDefsContext = createSchemaDefsContext()
++): ISchemaDTO => {
+   /**
+    * @debt feature "handle defaults, links & validators"
+    */
+@@ -26,14 +32,16 @@ export const getSchemaDTO = (schema: Schema): ISchemaDTO => {
+     case 'set':
+       return getSetSchemaDTO(schema)
+     case 'list':
+-      return getListSchemaDTO(schema)
++      return getListSchemaDTO(schema, ctx)
+     case 'map':
+-      return getMapSchemaDTO(schema)
++      return getMapSchemaDTO(schema, ctx)
+     case 'record':
+-      return getRecordSchemaDTO(schema)
++      return getRecordSchemaDTO(schema, ctx)
+     case 'anyOf':
+-      return getAnyOfSchemaDTO(schema)
++      return getAnyOfSchemaDTO(schema, ctx)
++    case 'lazy':
++      return getLazySchemaDTO(schema, ctx)
+     case 'item':
+-      return getItemSchemaDTO(schema)
++      return getItemSchemaDTO(schema, ctx)
+   }
+ }
+diff --git a/src/schema/actions/dto/getSchemaDTO/utils.ts b/src/schema/actions/dto/getSchemaDTO/utils.ts
+index a220f957..43028c41 100644
+--- a/src/schema/actions/dto/getSchemaDTO/utils.ts
++++ b/src/schema/actions/dto/getSchemaDTO/utils.ts
+@@ -1,12 +1,12 @@
+ import type { Schema } from '~/schema/index.js'
+ import { isFunction } from '~/utils/validation/isFunction.js'
+ 
+-import type { ISchemaDTO } from '../types.js'
++import type { SchemaDefDTO } from '../types.js'
+ 
+ export const getDefaultsDTO = (
+   schema: Schema
+-): Pick<ISchemaDTO, 'keyDefault' | 'putDefault' | 'updateDefault'> => {
+-  const defaultsDTO: Pick<ISchemaDTO, 'keyDefault' | 'putDefault' | 'updateDefault'> = {}
++): Pick<SchemaDefDTO, 'keyDefault' | 'putDefault' | 'updateDefault'> => {
++  const defaultsDTO: Pick<SchemaDefDTO, 'keyDefault' | 'putDefault' | 'updateDefault'> = {}
+ 
+   for (const mode of ['keyDefault', 'putDefault', 'updateDefault'] as const) {
+     const modeDefault = schema.props[mode]
+diff --git a/src/schema/actions/dto/types.ts b/src/schema/actions/dto/types.ts
+index e8646495..435133e0 100644
+--- a/src/schema/actions/dto/types.ts
++++ b/src/schema/actions/dto/types.ts
+@@ -180,6 +180,13 @@ export interface AnyOfSchemaDTO extends SchemaPropsDTO {
+   discriminator?: string
+ }
+ 
++/**
++ * Reference to a schema definition (used to serialize recursive schemas)
++ */
++export interface SchemaRefDTO {
++  $ref: string
++}
++
+ export interface ItemSchemaDTO extends SchemaPropsDTO {
+   type: 'item'
+   attributes: {
+@@ -195,10 +202,15 @@ export interface ItemSchemaDTO extends SchemaPropsDTO {
+       | MapSchemaDTO
+       | RecordSchemaDTO
+       | AnyOfSchemaDTO
++      | SchemaRefDTO
+   }
++  /**
++   * Schema definitions referenced by `$ref`s (used to serialize recursive schemas)
++   */
++  $schemaDefs?: { [name: string]: SchemaDefDTO }
+ }
+ 
+-export type ISchemaDTO =
++export type SchemaDefDTO =
+   | AnySchemaDTO
+   | NullSchemaDTO
+   | BooleanSchemaDTO
+@@ -211,3 +223,8 @@ export type ISchemaDTO =
+   | RecordSchemaDTO
+   | AnyOfSchemaDTO
+   | ItemSchemaDTO
++
++/**
++ * Any schema DTO, including references to schema definitions (`$ref`s)
++ */
++export type ISchemaDTO = SchemaDefDTO | SchemaRefDTO
+diff --git a/src/schema/actions/errors.ts b/src/schema/actions/errors.ts
+index 25cd9607..5799b6ea 100644
+--- a/src/schema/actions/errors.ts
++++ b/src/schema/actions/errors.ts
+@@ -1,10 +1,12 @@
+ import type { FormatterErrorBlueprints } from './format/errors.js'
++import type { FromDTOErrorBlueprints } from './fromDTO/errors.js'
+ import type { ParserErrorBlueprints } from './parse/errors.js'
+ import type { ConditionParserErrorBlueprints } from './parseCondition/errors.js'
+ import type { SchemaActionUtilsErrorBlueprints } from './utils/errors.js'
+ 
+ export type ActionErrorBlueprints =
+   | FormatterErrorBlueprints
++  | FromDTOErrorBlueprints
+   | ParserErrorBlueprints
+   | ConditionParserErrorBlueprints
+   | SchemaActionUtilsErrorBlueprints
+diff --git a/src/schema/actions/finder/finder.ts b/src/schema/actions/finder/finder.ts
+index e2dfc61c..ed617d14 100644
+--- a/src/schema/actions/finder/finder.ts
++++ b/src/schema/actions/finder/finder.ts
+@@ -98,5 +98,14 @@ export const findSubSchemas = (schema: Schema, path: ArrayPath): SubSchema[] =>
+     case 'anyOf': {
+       return schema.elements.map(element => findSubSchemas(element, path)).flat()
+     }
++    case 'lazy': {
++      // NOTE: Self-referencing schemas would otherwise loop forever
++      const resolvedSchema = schema.resolve()
++      if (resolvedSchema === schema) {
++        return []
++      }
++
++      return findSubSchemas(resolvedSchema, path)
++    }
+   }
+ }
+diff --git a/src/schema/actions/format/schema.ts b/src/schema/actions/format/schema.ts
+index 0f2eac7e..743a17fb 100644
+--- a/src/schema/actions/format/schema.ts
++++ b/src/schema/actions/format/schema.ts
+@@ -76,5 +76,7 @@ export function* schemaFormatter<
+       return yield* recordSchemaFormatter(schema, rawValue, options)
+     case 'anyOf':
+       return yield* anyOfSchemaFormatter(schema, rawValue, options)
++    case 'lazy':
++      return yield* schemaFormatter(schema.resolve(), rawValue, options)
+   }
+ }
+diff --git a/src/schema/actions/fromDTO/errors.ts b/src/schema/actions/fromDTO/errors.ts
+new file mode 100644
+index 00000000..acd4925c
+--- /dev/null
++++ b/src/schema/actions/fromDTO/errors.ts
+@@ -0,0 +1,9 @@
++import type { ErrorBlueprint } from '~/errors/blueprint.js'
++
++type UnknownRefErrorBlueprint = ErrorBlueprint<{
++  code: 'schema.fromDTO.unknownRef'
++  hasPath: false
++  payload: { $ref: string }
++}>
++
++export type FromDTOErrorBlueprints = UnknownRefErrorBlueprint
+diff --git a/src/schema/actions/fromDTO/fromSchemaDTO.ts b/src/schema/actions/fromDTO/fromSchemaDTO.ts
+index a8060785..487b9bbf 100644
+--- a/src/schema/actions/fromDTO/fromSchemaDTO.ts
++++ b/src/schema/actions/fromDTO/fromSchemaDTO.ts
+@@ -2,14 +2,18 @@ import type { ItemSchemaDTO } from '~/schema/actions/dto/index.js'
+ import { item } from '~/schema/item/index.js'
+ import type { ItemSchema } from '~/schema/item/index.js'
+ 
++import { createFromSchemaDTOContext } from './fromSchemaDTO/defs.js'
+ import { fromSchemaDTO as _fromSchemaDTO } from './fromSchemaDTO/index.js'
+ 
+-export const fromSchemaDTO = (schemaDTO: ItemSchemaDTO): ItemSchema =>
+-  item(
++export const fromSchemaDTO = (schemaDTO: ItemSchemaDTO): ItemSchema => {
++  const ctx = createFromSchemaDTOContext(schemaDTO.$schemaDefs ?? {})
++
++  return item(
+     Object.fromEntries(
+       Object.entries(schemaDTO.attributes).map(([attributeName, attributeDTO]) => [
+         attributeName,
+-        _fromSchemaDTO(attributeDTO)
++        _fromSchemaDTO(attributeDTO, ctx)
+       ])
+     )
+   )
++}
+diff --git a/src/schema/actions/fromDTO/fromSchemaDTO/anyOf.ts b/src/schema/actions/fromDTO/fromSchemaDTO/anyOf.ts
+index e6fa4700..24d720b3 100644
+--- a/src/schema/actions/fromDTO/fromSchemaDTO/anyOf.ts
++++ b/src/schema/actions/fromDTO/fromSchemaDTO/anyOf.ts
+@@ -3,17 +3,23 @@ import type { AnyOfElementSchema, AnyOfSchema } from '~/schema/anyOf/index.js'
+ import { anyOf } from '~/schema/anyOf/index.js'
+ 
+ import { fromSchemaDTO } from './attribute.js'
++import type { FromSchemaDTOContext } from './defs.js'
+ 
+ type AnyOfSchemaDTO = Extract<ISchemaDTO, { type: 'anyOf' }>
+ 
+ /**
+  * @debt feature "handle defaults, links & validators"
+  */
+-export const fromAnyOfSchemaDTO = ({ elements, ...props }: AnyOfSchemaDTO): AnyOfSchema => {
++export const fromAnyOfSchemaDTO = (
++  { elements, ...props }: AnyOfSchemaDTO,
++  ctx: FromSchemaDTOContext
++): AnyOfSchema => {
+   /**
+    * @debt types "fix those casts"
+    */
+-  let $attr = anyOf(...(elements.map(fromSchemaDTO) as AnyOfElementSchema[]))
++  let $attr = anyOf(
++    ...(elements.map(element => fromSchemaDTO(element, ctx)) as AnyOfElementSchema[])
++  )
+ 
+   const {
+     required,
+diff --git a/src/schema/actions/fromDTO/fromSchemaDTO/attribute.ts b/src/schema/actions/fromDTO/fromSchemaDTO/attribute.ts
+index 822c907f..2c23a1c1 100644
+--- a/src/schema/actions/fromDTO/fromSchemaDTO/attribute.ts
++++ b/src/schema/actions/fromDTO/fromSchemaDTO/attribute.ts
+@@ -3,6 +3,9 @@ import type { Schema } from '~/schema/index.js'
+ 
+ import { fromAnySchemaDTO } from './any.js'
+ import { fromAnyOfSchemaDTO } from './anyOf.js'
++import { createFromSchemaDTOContext } from './defs.js'
++import type { FromSchemaDTOContext } from './defs.js'
++import { fromSchemaRefDTO } from './defs.js'
+ import { fromItemSchemaDTO } from './item.js'
+ import { fromListSchemaDTO } from './list.js'
+ import { fromMapSchemaDTO } from './map.js'
+@@ -10,7 +13,14 @@ import { fromPrimitiveSchemaDTO } from './primitive.js'
+ import { fromRecordSchemaDTO } from './record.js'
+ import { fromSetSchemaDTO } from './set.js'
+ 
+-export const fromSchemaDTO = (schemaDTO: ISchemaDTO): Schema => {
++export const fromSchemaDTO = (
++  schemaDTO: ISchemaDTO,
++  ctx: FromSchemaDTOContext = createFromSchemaDTOContext()
++): Schema => {
++  if ('$ref' in schemaDTO) {
++    return fromSchemaRefDTO(schemaDTO.$ref, ctx)
++  }
++
+   switch (schemaDTO.type) {
+     case 'any':
+       return fromAnySchemaDTO(schemaDTO)
+@@ -23,14 +33,14 @@ export const fromSchemaDTO = (schemaDTO: ISchemaDTO): Schema => {
+     case 'set':
+       return fromSetSchemaDTO(schemaDTO)
+     case 'list':
+-      return fromListSchemaDTO(schemaDTO)
++      return fromListSchemaDTO(schemaDTO, ctx)
+     case 'map':
+-      return fromMapSchemaDTO(schemaDTO)
++      return fromMapSchemaDTO(schemaDTO, ctx)
+     case 'record':
+-      return fromRecordSchemaDTO(schemaDTO)
++      return fromRecordSchemaDTO(schemaDTO, ctx)
+     case 'anyOf':
+-      return fromAnyOfSchemaDTO(schemaDTO)
++      return fromAnyOfSchemaDTO(schemaDTO, ctx)
+     case 'item':
+-      return fromItemSchemaDTO(schemaDTO)
++      return fromItemSchemaDTO(schemaDTO, ctx)
+   }
+ }
+diff --git a/src/schema/actions/fromDTO/fromSchemaDTO/defs.ts b/src/schema/actions/fromDTO/fromSchemaDTO/defs.ts
+new file mode 100644
+index 00000000..3c8f784d
+--- /dev/null
++++ b/src/schema/actions/fromDTO/fromSchemaDTO/defs.ts
+@@ -0,0 +1,47 @@
++import { DynamoDBToolboxError } from '~/errors/index.js'
++import type { ISchemaDTO } from '~/schema/actions/dto/index.js'
++import { lazy } from '~/schema/index.js'
++import type { LazySchema, Schema } from '~/schema/index.js'
++
++import { fromSchemaDTO } from './attribute.js'
++
++export interface FromSchemaDTOContext {
++  /**
++   * Schema definitions referenced by `$ref`s
++   */
++  defs: Record<string, ISchemaDTO>
++  /**
++   * (Once) deserialized schemas referenced by their ref
++   */
++  schemas: Map<string, LazySchema>
++}
++
++export const createFromSchemaDTOContext = (
++  defs: Record<string, ISchemaDTO> = {}
++): FromSchemaDTOContext => ({
++  defs,
++  schemas: new Map()
++})
++
++/**
++ * Deserialize a `$ref` (i.e. a reference to a root schema definition) as a lazy schema
++ */
++export const fromSchemaRefDTO = ($ref: string, ctx: FromSchemaDTOContext): LazySchema => {
++  let schema = ctx.schemas.get($ref)
++
++  if (schema === undefined) {
++    const schemaDTO = ctx.defs[$ref]
++
++    if (schemaDTO === undefined) {
++      throw new DynamoDBToolboxError('schema.fromDTO.unknownRef', {
++        message: `Unknown schema reference '${$ref}'.`,
++        payload: { $ref }
++      })
++    }
++
++    schema = lazy(() => fromSchemaDTO(schemaDTO, ctx) as Schema)
++    ctx.schemas.set($ref, schema)
++  }
++
++  return schema
++}
+diff --git a/src/schema/actions/fromDTO/fromSchemaDTO/item.ts b/src/schema/actions/fromDTO/fromSchemaDTO/item.ts
+index 2c312e34..69216e0c 100644
+--- a/src/schema/actions/fromDTO/fromSchemaDTO/item.ts
++++ b/src/schema/actions/fromDTO/fromSchemaDTO/item.ts
+@@ -3,21 +3,25 @@ import type { ItemSchema } from '~/schema/item/index.js'
+ import { item } from '~/schema/item/index.js'
+ 
+ import { fromSchemaDTO } from './attribute.js'
++import type { FromSchemaDTOContext } from './defs.js'
+ 
+ type ItemSchemaDTO = Extract<ISchemaDTO, { type: 'item' }>
+ 
+ /**
+  * @debt feature "handle defaults, links & validators"
+  */
+-export const fromItemSchemaDTO = ({
+-  keyDefault,
+-  putDefault,
+-  updateDefault,
+-  keyLink,
+-  putLink,
+-  updateLink,
+-  attributes
+-}: ItemSchemaDTO): ItemSchema => {
++export const fromItemSchemaDTO = (
++  {
++    keyDefault,
++    putDefault,
++    updateDefault,
++    keyLink,
++    putLink,
++    updateLink,
++    attributes
++  }: ItemSchemaDTO,
++  ctx: FromSchemaDTOContext
++): ItemSchema => {
+   keyDefault
+   putDefault
+   updateDefault
+@@ -29,7 +33,7 @@ export const fromItemSchemaDTO = ({
+     Object.fromEntries(
+       Object.entries(attributes).map(([attributeName, attribute]) => [
+         attributeName,
+-        fromSchemaDTO(attribute)
++        fromSchemaDTO(attribute, ctx)
+       ])
+     )
+   )
+diff --git a/src/schema/actions/fromDTO/fromSchemaDTO/list.ts b/src/schema/actions/fromDTO/fromSchemaDTO/list.ts
+index 06140301..e5cc509f 100644
+--- a/src/schema/actions/fromDTO/fromSchemaDTO/list.ts
++++ b/src/schema/actions/fromDTO/fromSchemaDTO/list.ts
+@@ -4,22 +4,26 @@ import { list } from '~/schema/list/index.js'
+ import type { ListElementSchema } from '~/schema/list/types.js'
+ 
+ import { fromSchemaDTO } from './attribute.js'
++import type { FromSchemaDTOContext } from './defs.js'
+ 
+ type ListSchemaDTO = Extract<ISchemaDTO, { type: 'list' }>
+ 
+ /**
+  * @debt feature "handle defaults, links & validators"
+  */
+-export const fromListSchemaDTO = ({
+-  keyDefault,
+-  putDefault,
+-  updateDefault,
+-  keyLink,
+-  putLink,
+-  updateLink,
+-  elements,
+-  ...props
+-}: ListSchemaDTO): ListSchema => {
++export const fromListSchemaDTO = (
++  {
++    keyDefault,
++    putDefault,
++    updateDefault,
++    keyLink,
++    putLink,
++    updateLink,
++    elements,
++    ...props
++  }: ListSchemaDTO,
++  ctx: FromSchemaDTOContext
++): ListSchema => {
+   keyDefault
+   putDefault
+   updateDefault
+@@ -27,5 +31,5 @@ export const fromListSchemaDTO = ({
+   putLink
+   updateLink
+ 
+-  return list(fromSchemaDTO(elements) as ListElementSchema, props)
++  return list(fromSchemaDTO(elements, ctx) as ListElementSchema, props)
+ }
+diff --git a/src/schema/actions/fromDTO/fromSchemaDTO/map.ts b/src/schema/actions/fromDTO/fromSchemaDTO/map.ts
+index 28c10508..cdb8e4d3 100644
+--- a/src/schema/actions/fromDTO/fromSchemaDTO/map.ts
++++ b/src/schema/actions/fromDTO/fromSchemaDTO/map.ts
+@@ -3,22 +3,26 @@ import type { MapSchema } from '~/schema/map/index.js'
+ import { map } from '~/schema/map/index.js'
+ 
+ import { fromSchemaDTO } from './attribute.js'
++import type { FromSchemaDTOContext } from './defs.js'
+ 
+ type MapSchemaDTO = Extract<ISchemaDTO, { type: 'map' }>
+ 
+ /**
+  * @debt feature "handle defaults, links & validators"
+  */
+-export const fromMapSchemaDTO = ({
+-  keyDefault,
+-  putDefault,
+-  updateDefault,
+-  keyLink,
+-  putLink,
+-  updateLink,
+-  attributes,
+-  ...props
+-}: MapSchemaDTO): MapSchema => {
++export const fromMapSchemaDTO = (
++  {
++    keyDefault,
++    putDefault,
++    updateDefault,
++    keyLink,
++    putLink,
++    updateLink,
++    attributes,
++    ...props
++  }: MapSchemaDTO,
++  ctx: FromSchemaDTOContext
++): MapSchema => {
+   keyDefault
+   putDefault
+   updateDefault
+@@ -30,7 +34,7 @@ export const fromMapSchemaDTO = ({
+     Object.fromEntries(
+       Object.entries(attributes).map(([attributeName, attribute]) => [
+         attributeName,
+-        fromSchemaDTO(attribute)
++        fromSchemaDTO(attribute, ctx)
+       ])
+     ),
+     props
+diff --git a/src/schema/actions/fromDTO/fromSchemaDTO/record.ts b/src/schema/actions/fromDTO/fromSchemaDTO/record.ts
+index d7719eb8..3bb72c04 100644
+--- a/src/schema/actions/fromDTO/fromSchemaDTO/record.ts
++++ b/src/schema/actions/fromDTO/fromSchemaDTO/record.ts
+@@ -4,23 +4,27 @@ import { record } from '~/schema/record/index.js'
+ import type { RecordElementSchema, RecordKeySchema } from '~/schema/record/types.js'
+ 
+ import { fromSchemaDTO } from './attribute.js'
++import type { FromSchemaDTOContext } from './defs.js'
+ 
+ type RecordSchemaDTO = Extract<ISchemaDTO, { type: 'record' }>
+ 
+ /**
+  * @debt feature "handle defaults, links & validators"
+  */
+-export const fromRecordSchemaDTO = ({
+-  keyDefault,
+-  putDefault,
+-  updateDefault,
+-  keyLink,
+-  putLink,
+-  updateLink,
+-  keys,
+-  elements,
+-  ...props
+-}: RecordSchemaDTO): RecordSchema => {
++export const fromRecordSchemaDTO = (
++  {
++    keyDefault,
++    putDefault,
++    updateDefault,
++    keyLink,
++    putLink,
++    updateLink,
++    keys,
++    elements,
++    ...props
++  }: RecordSchemaDTO,
++  ctx: FromSchemaDTOContext
++): RecordSchema => {
+   keyDefault
+   putDefault
+   updateDefault
+@@ -29,8 +33,8 @@ export const fromRecordSchemaDTO = ({
+   updateLink
+ 
+   return record(
+-    fromSchemaDTO(keys) as RecordKeySchema,
+-    fromSchemaDTO(elements) as RecordElementSchema,
++    fromSchemaDTO(keys, ctx) as RecordKeySchema,
++    fromSchemaDTO(elements, ctx) as RecordElementSchema,
+     props
+   )
+ }
+diff --git a/src/schema/actions/jsonSchemer/formattedValue/anyOf.ts b/src/schema/actions/jsonSchemer/formattedValue/anyOf.ts
+index d9ec7bef..00c626fa 100644
+--- a/src/schema/actions/jsonSchemer/formattedValue/anyOf.ts
++++ b/src/schema/actions/jsonSchemer/formattedValue/anyOf.ts
+@@ -1,6 +1,7 @@
+ import type { AnyOfSchema, Schema } from '~/schema/index.js'
+ import type { ComputeObject } from '~/types/computeObject.js'
+ 
++import type { JSONSchemaDefsContext } from './defs.js'
+ import type { FormattedValueJSONSchema } from './schema.js'
+ import { getFormattedValueJSONSchema } from './schema.js'
+ 
+@@ -25,9 +26,10 @@ type MapFormattedValueJSONSchema<
+     : RESULTS
+ 
+ export const getFormattedAnyOfJSONSchema = <SCHEMA extends AnyOfSchema>(
+-  schema: SCHEMA
++  schema: SCHEMA,
++  ctx: JSONSchemaDefsContext
+ ): FormattedAnyOfJSONSchema<SCHEMA> => ({
+   anyOf: schema.elements.map(element =>
+-    getFormattedValueJSONSchema(element)
++    getFormattedValueJSONSchema(element, ctx)
+   ) as MapFormattedValueJSONSchema<SCHEMA['elements']>
+ })
+diff --git a/src/schema/actions/jsonSchemer/formattedValue/defs.ts b/src/schema/actions/jsonSchemer/formattedValue/defs.ts
+new file mode 100644
+index 00000000..703a9425
+--- /dev/null
++++ b/src/schema/actions/jsonSchemer/formattedValue/defs.ts
+@@ -0,0 +1,19 @@
++import type { LazySchema } from '~/schema/index.js'
++
++export interface JSONSchemaDefsContext {
++  /**
++   * Refs of (already) exported lazy schemas
++   */
++  refs: WeakMap<LazySchema, string>
++  /**
++   * Exported JSON schemas referenced by their ref
++   */
++  defs: Record<string, unknown>
++  counter: number
++}
++
++export const createJSONSchemaDefsContext = (): JSONSchemaDefsContext => ({
++  refs: new WeakMap<LazySchema, string>(),
++  defs: {},
++  counter: 0
++})
+diff --git a/src/schema/actions/jsonSchemer/formattedValue/item.ts b/src/schema/actions/jsonSchemer/formattedValue/item.ts
+index e8a8fe48..d718eca7 100644
+--- a/src/schema/actions/jsonSchemer/formattedValue/item.ts
++++ b/src/schema/actions/jsonSchemer/formattedValue/item.ts
+@@ -2,6 +2,7 @@ import type { ItemSchema } from '~/schema/item/index.js'
+ import type { ComputeObject } from '~/types/computeObject.js'
+ import type { OmitKeys } from '~/types/omitKeys.js'
+ 
++import type { JSONSchemaDefsContext } from './defs.js'
+ import type { FormattedValueJSONSchema } from './schema.js'
+ import { getFormattedValueJSONSchema } from './schema.js'
+ import type { RequiredProperties } from './shared.js'
+@@ -22,7 +23,8 @@ export type FormattedItemJSONSchema<
+ >
+ 
+ export const getFormattedItemJSONSchema = <SCHEMA extends ItemSchema>(
+-  schema: SCHEMA
++  schema: SCHEMA,
++  ctx: JSONSchemaDefsContext
+ ): FormattedItemJSONSchema<SCHEMA> => {
+   const displayedAttrEntries = Object.entries(schema.attributes).filter(
+     ([, attr]) => !attr.props.hidden
+@@ -37,7 +39,7 @@ export const getFormattedItemJSONSchema = <SCHEMA extends ItemSchema>(
+     properties: Object.fromEntries(
+       displayedAttrEntries.map(([attributeName, attribute]) => [
+         attributeName,
+-        getFormattedValueJSONSchema(attribute)
++        getFormattedValueJSONSchema(attribute, ctx)
+       ])
+     ),
+     ...(requiredProperties.length > 0 ? { required: requiredProperties } : {})
+diff --git a/src/schema/actions/jsonSchemer/formattedValue/lazy.ts b/src/schema/actions/jsonSchemer/formattedValue/lazy.ts
+new file mode 100644
+index 00000000..faaf124a
+--- /dev/null
++++ b/src/schema/actions/jsonSchemer/formattedValue/lazy.ts
+@@ -0,0 +1,27 @@
++import type { LazySchema } from '~/schema/index.js'
++
++import type { JSONSchemaDefsContext } from './defs.js'
++import type { FormattedValueJSONSchema } from './schema.js'
++import { getFormattedValueJSONSchema } from './schema.js'
++
++/**
++ * Recursive references are exported as JSON schema `$ref`s
++ */
++export type FormattedLazyJSONSchema = { $ref: string }
++
++export const getFormattedLazyJSONSchema = (
++  schema: LazySchema,
++  ctx: JSONSchemaDefsContext
++): FormattedValueJSONSchema<LazySchema> => {
++  let $ref = ctx.refs.get(schema)
++
++  if ($ref === undefined) {
++    $ref = `lazy${ctx.counter}`
++    ctx.counter += 1
++    ctx.refs.set(schema, $ref)
++
++    ctx.defs[$ref] = getFormattedValueJSONSchema(schema.resolve(), ctx)
++  }
++
++  return { $ref: `#/$defs/${$ref}` } as FormattedValueJSONSchema<LazySchema>
++}
+diff --git a/src/schema/actions/jsonSchemer/formattedValue/list.ts b/src/schema/actions/jsonSchemer/formattedValue/list.ts
+index bbe1407b..3a131416 100644
+--- a/src/schema/actions/jsonSchemer/formattedValue/list.ts
++++ b/src/schema/actions/jsonSchemer/formattedValue/list.ts
+@@ -1,6 +1,7 @@
+ import type { ListSchema } from '~/schema/index.js'
+ import type { ComputeObject } from '~/types/computeObject.js'
+ 
++import type { JSONSchemaDefsContext } from './defs.js'
+ import { getFormattedValueJSONSchema } from './schema.js'
+ import type { FormattedValueJSONSchema } from './schema.js'
+ 
+@@ -10,8 +11,9 @@ export type FormattedListJSONSchema<SCHEMA extends ListSchema> = ComputeObject<{
+ }>
+ 
+ export const getFormattedListJSONSchema = <SCHEMA extends ListSchema>(
+-  schema: SCHEMA
++  schema: SCHEMA,
++  ctx: JSONSchemaDefsContext
+ ): FormattedListJSONSchema<SCHEMA> => ({
+   type: 'array',
+-  items: getFormattedValueJSONSchema<SCHEMA['elements']>(schema.elements)
++  items: getFormattedValueJSONSchema<SCHEMA['elements']>(schema.elements, ctx)
+ })
+diff --git a/src/schema/actions/jsonSchemer/formattedValue/map.ts b/src/schema/actions/jsonSchemer/formattedValue/map.ts
+index b401e0cb..41ae11d0 100644
+--- a/src/schema/actions/jsonSchemer/formattedValue/map.ts
++++ b/src/schema/actions/jsonSchemer/formattedValue/map.ts
+@@ -2,6 +2,7 @@ import type { MapSchema } from '~/schema/index.js'
+ import type { ComputeObject } from '~/types/computeObject.js'
+ import type { OmitKeys } from '~/types/omitKeys.js'
+ 
++import type { JSONSchemaDefsContext } from './defs.js'
+ import type { FormattedValueJSONSchema } from './schema.js'
+ import { getFormattedValueJSONSchema } from './schema.js'
+ import type { RequiredProperties } from './shared.js'
+@@ -22,7 +23,8 @@ export type FormattedMapJSONSchema<
+ >
+ 
+ export const getFormattedMapJSONSchema = <SCHEMA extends MapSchema>(
+-  schema: SCHEMA
++  schema: SCHEMA,
++  ctx: JSONSchemaDefsContext
+ ): FormattedMapJSONSchema<SCHEMA> => {
+   const displayedAttrEntries = Object.entries(schema.attributes).filter(
+     ([, attr]) => !attr.props.hidden
+@@ -37,7 +39,7 @@ export const getFormattedMapJSONSchema = <SCHEMA extends MapSchema>(
+     properties: Object.fromEntries(
+       displayedAttrEntries.map(([attributeName, attribute]) => [
+         attributeName,
+-        getFormattedValueJSONSchema(attribute)
++        getFormattedValueJSONSchema(attribute, ctx)
+       ])
+     ),
+     ...(requiredProperties.length > 0 ? { required: requiredProperties } : {})
+diff --git a/src/schema/actions/jsonSchemer/formattedValue/record.ts b/src/schema/actions/jsonSchemer/formattedValue/record.ts
+index 7590748a..84d56dc4 100644
+--- a/src/schema/actions/jsonSchemer/formattedValue/record.ts
++++ b/src/schema/actions/jsonSchemer/formattedValue/record.ts
+@@ -1,6 +1,7 @@
+ import type { RecordSchema } from '~/schema/index.js'
+ import type { ComputeObject } from '~/types/computeObject.js'
+ 
++import type { JSONSchemaDefsContext } from './defs.js'
+ import type { FormattedValueJSONSchema } from './schema.js'
+ import { getFormattedValueJSONSchema } from './schema.js'
+ 
+@@ -11,9 +12,10 @@ export type FormattedRecordJSONSchema<SCHEMA extends RecordSchema> = ComputeObje
+ }>
+ 
+ export const getFormattedRecordJSONSchema = <SCHEMA extends RecordSchema>(
+-  schema: SCHEMA
++  schema: SCHEMA,
++  ctx: JSONSchemaDefsContext
+ ): FormattedRecordJSONSchema<SCHEMA> => ({
+   type: 'object',
+-  propertyNames: getFormattedValueJSONSchema<SCHEMA['keys']>(schema.keys),
+-  additionalProperties: getFormattedValueJSONSchema<SCHEMA['elements']>(schema.elements)
++  propertyNames: getFormattedValueJSONSchema<SCHEMA['keys']>(schema.keys, ctx),
++  additionalProperties: getFormattedValueJSONSchema<SCHEMA['elements']>(schema.elements, ctx)
+ })
+diff --git a/src/schema/actions/jsonSchemer/formattedValue/schema.ts b/src/schema/actions/jsonSchemer/formattedValue/schema.ts
+index 19352b70..b702467d 100644
+--- a/src/schema/actions/jsonSchemer/formattedValue/schema.ts
++++ b/src/schema/actions/jsonSchemer/formattedValue/schema.ts
+@@ -2,6 +2,7 @@ import type {
+   AnyOfSchema,
+   AnySchema,
+   ItemSchema,
++  LazySchema,
+   ListSchema,
+   MapSchema,
+   PrimitiveSchema,
+@@ -12,8 +13,12 @@ import type {
+ 
+ import type { FormattedAnyOfJSONSchema } from './anyOf.js'
+ import { getFormattedAnyOfJSONSchema } from './anyOf.js'
++import { createJSONSchemaDefsContext } from './defs.js'
++import type { JSONSchemaDefsContext } from './defs.js'
+ import type { FormattedItemJSONSchema } from './item.js'
+ import { getFormattedItemJSONSchema } from './item.js'
++import type { FormattedLazyJSONSchema } from './lazy.js'
++import { getFormattedLazyJSONSchema } from './lazy.js'
+ import type { FormattedListJSONSchema } from './list.js'
+ import { getFormattedListJSONSchema } from './list.js'
+ import type { FormattedMapJSONSchema } from './map.js'
+@@ -36,9 +41,32 @@ export type FormattedValueJSONSchema<SCHEMA extends Schema> = Schema extends SCH
+       | (SCHEMA extends RecordSchema ? FormattedRecordJSONSchema<SCHEMA> : never)
+       | (SCHEMA extends AnyOfSchema ? FormattedAnyOfJSONSchema<SCHEMA> : never)
+       | (SCHEMA extends ItemSchema ? FormattedItemJSONSchema<SCHEMA> : never)
++      | (SCHEMA extends LazySchema ? FormattedLazyJSONSchema : never)
+ 
+ export const getFormattedValueJSONSchema = <SCHEMA extends Schema>(
+-  schema: SCHEMA
++  schema: SCHEMA,
++  ctx?: JSONSchemaDefsContext
++): FormattedValueJSONSchema<SCHEMA> => {
++  type RESPONSE = FormattedValueJSONSchema<SCHEMA>
++
++  const isRoot = ctx === undefined
++  const nextCtx = ctx ?? createJSONSchemaDefsContext()
++
++  const jsonSchema = getFormattedSchemaJSONSchema(schema, nextCtx)
++
++  if (isRoot && Object.keys(nextCtx.defs).length > 0) {
++    return {
++      ...(jsonSchema as Record<string, unknown>),
++      $defs: nextCtx.defs
++    } as unknown as RESPONSE
++  }
++
++  return jsonSchema as RESPONSE
++}
++
++const getFormattedSchemaJSONSchema = <SCHEMA extends Schema>(
++  schema: SCHEMA,
++  ctx: JSONSchemaDefsContext
+ ): FormattedValueJSONSchema<SCHEMA> => {
+   type RESPONSE = FormattedValueJSONSchema<SCHEMA>
+ 
+@@ -54,14 +82,16 @@ export const getFormattedValueJSONSchema = <SCHEMA extends Schema>(
+     case 'set':
+       return getFormattedSetJSONSchema(schema) as RESPONSE
+     case 'list':
+-      return getFormattedListJSONSchema(schema) as RESPONSE
++      return getFormattedListJSONSchema(schema, ctx) as RESPONSE
+     case 'map':
+-      return getFormattedMapJSONSchema(schema) as RESPONSE
++      return getFormattedMapJSONSchema(schema, ctx) as RESPONSE
+     case 'record':
+-      return getFormattedRecordJSONSchema(schema) as RESPONSE
++      return getFormattedRecordJSONSchema(schema, ctx) as RESPONSE
+     case 'anyOf':
+-      return getFormattedAnyOfJSONSchema(schema) as RESPONSE
++      return getFormattedAnyOfJSONSchema(schema, ctx) as RESPONSE
+     case 'item':
+-      return getFormattedItemJSONSchema(schema) as RESPONSE
++      return getFormattedItemJSONSchema(schema, ctx) as RESPONSE
++    case 'lazy':
++      return getFormattedLazyJSONSchema(schema, ctx) as RESPONSE
+   }
+ }
+diff --git a/src/schema/actions/parse/schema.ts b/src/schema/actions/parse/schema.ts
+index 1b092c3f..2cb72214 100644
+--- a/src/schema/actions/parse/schema.ts
++++ b/src/schema/actions/parse/schema.ts
+@@ -121,6 +121,8 @@ export function* schemaParser<OPTIONS extends ParseAttrValueOptions = {}>(
+       return yield* recordSchemaParser(schema, unextendedInput, nextOpts)
+     case 'anyOf':
+       return yield* anyOfSchemaParser(schema, unextendedInput, nextOpts)
++    case 'lazy':
++      return yield* schemaParser(schema.resolve(), unextendedInput, nextOpts)
+   }
+ }
+ 
+diff --git a/src/schema/actions/zodSchemer/formatter/lazy.ts b/src/schema/actions/zodSchemer/formatter/lazy.ts
+new file mode 100644
+index 00000000..8260940e
+--- /dev/null
++++ b/src/schema/actions/zodSchemer/formatter/lazy.ts
+@@ -0,0 +1,23 @@
++import { z } from 'zod'
++
++import type { LazySchema } from '~/schema/index.js'
++
++import { withValidate } from '../utils.js'
++import { schemaZodFormatter } from './schema.js'
++import type { ZodFormatterOptions } from './types.js'
++import { withOptional } from './utils.js'
++
++export type LazyZodFormatter = z.ZodTypeAny
++
++export const lazyZodFormatter = (
++  schema: LazySchema,
++  options: ZodFormatterOptions = {}
++): z.ZodTypeAny =>
++  withOptional(
++    schema,
++    options,
++    withValidate(
++      schema,
++      z.lazy(() => schemaZodFormatter(schema.resolve(), options))
++    )
++  )
+diff --git a/src/schema/actions/zodSchemer/formatter/schema.ts b/src/schema/actions/zodSchemer/formatter/schema.ts
+index 1f07ac60..0300c49a 100644
+--- a/src/schema/actions/zodSchemer/formatter/schema.ts
++++ b/src/schema/actions/zodSchemer/formatter/schema.ts
+@@ -6,6 +6,7 @@ import type {
+   BinarySchema,
+   BooleanSchema,
+   ItemSchema,
++  LazySchema,
+   ListSchema,
+   MapSchema,
+   NullSchema,
+@@ -26,6 +27,8 @@ import type { BooleanZodFormatter } from './boolean.js'
+ import { booleanZodFormatter } from './boolean.js'
+ import type { ItemZodFormatter } from './item.js'
+ import { itemZodFormatter } from './item.js'
++import type { LazyZodFormatter } from './lazy.js'
++import { lazyZodFormatter } from './lazy.js'
+ import type { ListZodFormatter } from './list.js'
+ import { listZodFormatter } from './list.js'
+ import type { MapZodFormatter } from './map.js'
+@@ -68,6 +71,7 @@ export type SchemaZodFormatter<
+       | (SCHEMA extends MapSchema ? MapZodFormatter<SCHEMA, OPTIONS> : never)
+       | (SCHEMA extends RecordSchema ? RecordZodFormatter<SCHEMA, OPTIONS> : never)
+       | (SCHEMA extends AnyOfSchema ? AnyOfZodFormatter<SCHEMA, OPTIONS> : never)
++      | (SCHEMA extends LazySchema ? LazyZodFormatter : never)
+ 
+ export const schemaZodFormatter = <SCHEMA extends Schema, OPTIONS extends ZodFormatterOptions = {}>(
+   schema: SCHEMA,
+@@ -98,6 +102,8 @@ export const schemaZodFormatter = <SCHEMA extends Schema, OPTIONS extends ZodFor
+       return recordZodFormatter(schema, options) as ZOD_FORMATTER
+     case 'anyOf':
+       return anyOfZodFormatter(schema, options) as ZOD_FORMATTER
++    case 'lazy':
++      return lazyZodFormatter(schema, options) as ZOD_FORMATTER
+     case 'item':
+       // NOTE: Should not happen
+       return itemZodFormatter(schema, options) as unknown as ZOD_FORMATTER
+diff --git a/src/schema/actions/zodSchemer/parser/lazy.ts b/src/schema/actions/zodSchemer/parser/lazy.ts
+new file mode 100644
+index 00000000..01d2d8e6
+--- /dev/null
++++ b/src/schema/actions/zodSchemer/parser/lazy.ts
+@@ -0,0 +1,24 @@
++import { z } from 'zod'
++
++import type { LazySchema } from '~/schema/index.js'
++
++import { withValidate } from '../utils.js'
++import { schemaZodParser } from './schema.js'
++import type { ZodParserOptions } from './types.js'
++import { withDefault, withOptional } from './utils.js'
++
++export type LazyZodParser = z.ZodTypeAny
++
++export const lazyZodParser = (schema: LazySchema, options: ZodParserOptions = {}): z.ZodTypeAny =>
++  withDefault(
++    schema,
++    options,
++    withOptional(
++      schema,
++      options,
++      withValidate(
++        schema,
++        z.lazy(() => schemaZodParser(schema.resolve(), { ...options, defined: false }))
++      )
++    )
++  )
+diff --git a/src/schema/actions/zodSchemer/parser/schema.ts b/src/schema/actions/zodSchemer/parser/schema.ts
+index 11887199..275f3750 100644
+--- a/src/schema/actions/zodSchemer/parser/schema.ts
++++ b/src/schema/actions/zodSchemer/parser/schema.ts
+@@ -6,6 +6,7 @@ import type {
+   BinarySchema,
+   BooleanSchema,
+   ItemSchema,
++  LazySchema,
+   ListSchema,
+   MapSchema,
+   NullSchema,
+@@ -26,6 +27,8 @@ import type { BooleanZodParser } from './boolean.js'
+ import { booleanZodParser } from './boolean.js'
+ import type { ItemZodParser } from './item.js'
+ import { itemZodParser } from './item.js'
++import type { LazyZodParser } from './lazy.js'
++import { lazyZodParser } from './lazy.js'
+ import type { ListZodParser } from './list.js'
+ import { listZodParser } from './list.js'
+ import type { MapZodParser } from './map.js'
+@@ -68,6 +71,7 @@ export type SchemaZodParser<
+       | (SCHEMA extends MapSchema ? MapZodParser<SCHEMA, OPTIONS> : never)
+       | (SCHEMA extends RecordSchema ? RecordZodParser<SCHEMA, OPTIONS> : never)
+       | (SCHEMA extends AnyOfSchema ? AnyOfZodParser<SCHEMA, OPTIONS> : never)
++      | (SCHEMA extends LazySchema ? LazyZodParser : never)
+ 
+ export const schemaZodParser = <SCHEMA extends Schema, OPTIONS extends ZodParserOptions = {}>(
+   schema: SCHEMA,
+@@ -98,6 +102,8 @@ export const schemaZodParser = <SCHEMA extends Schema, OPTIONS extends ZodParser
+       return recordZodParser(schema, options) as ZOD_PARSER
+     case 'anyOf':
+       return anyOfZodParser(schema, options) as ZOD_PARSER
++    case 'lazy':
++      return lazyZodParser(schema, options) as ZOD_PARSER
+     case 'item':
+       // NOTE: Should not happen
+       return itemZodParser(schema, options) as unknown as ZOD_PARSER
+diff --git a/src/schema/anyOf/schema.ts b/src/schema/anyOf/schema.ts
+index 79e10f08..6d7ab151 100644
+--- a/src/schema/anyOf/schema.ts
++++ b/src/schema/anyOf/schema.ts
+@@ -119,40 +119,65 @@ export class AnyOfSchema<
+   }
+ 
+   get [$discriminators](): Record<string, string> {
+-    if (!this[$discriminators_][$computed]) {
+-      Object.assign(
+-        this[$discriminators_],
+-        this.elements.map(getDiscriminators).reduce(intersectDiscriminators, undefined) ?? {},
+-        { [$computed]: true }
+-      )
++    if (!this[$discriminators_][$computed] && !$computingDiscriminators.has(this)) {
++      // NOTE: Guards against infinite loops on self-referencing schemas
++      $computingDiscriminators.add(this)
++
++      try {
++        Object.assign(
++          this[$discriminators_],
++          this.elements.map(getDiscriminators).reduce(intersectDiscriminators, undefined) ?? {},
++          { [$computed]: true }
++        )
++      } finally {
++        $computingDiscriminators.delete(this)
++      }
+     }
+ 
+     return this[$discriminators_]
+   }
+ 
+   match(value: string): Schema | undefined {
+-    if (!this[$discriminations_][$computed]) {
++    if (!this[$discriminations_][$computed] && !$matchingDiscriminations.has(this)) {
+       const { discriminator } = this.props
+ 
+       if (discriminator === undefined) {
+         return undefined
+       }
+ 
+-      for (const elementSchema of this.elements) {
+-        Object.assign(this[$discriminations_], getDiscriminations(elementSchema, discriminator))
+-      }
++      // NOTE: Guards against infinite loops on self-referencing schemas
++      $matchingDiscriminations.add(this)
++
++      try {
++        for (const elementSchema of this.elements) {
++          Object.assign(this[$discriminations_], getDiscriminations(elementSchema, discriminator))
++        }
+ 
+-      Object.assign(this[$discriminations_], { [$computed]: true })
++        Object.assign(this[$discriminations_], { [$computed]: true })
++      } finally {
++        $matchingDiscriminations.delete(this)
++      }
+     }
+ 
+     return this[$discriminations_][value]
+   }
+ }
+ 
++const $computingDiscriminators = new Set<AnyOfSchema>()
++const $matchingDiscriminations = new Set<AnyOfSchema>()
++
+ const getDiscriminators = (schema: Schema): Record<string, string> | undefined => {
+   switch (schema.type) {
+     case 'anyOf':
+-      return schema[$discriminators]
++      return $computingDiscriminators.has(schema) ? {} : schema[$discriminators]
++    case 'lazy': {
++      const resolvedSchema = schema.resolve()
++      if (resolvedSchema === schema) {
++        return {}
++      }
++
++      return getDiscriminators(resolvedSchema)
++    }
+     case 'map': {
+       const discriminators: Record<string, string> = {}
+ 
+@@ -203,9 +228,21 @@ const intersectDiscriminators = (
+ 
+ const getDiscriminations = (schema: Schema, discriminator: string): Record<string, Schema> => {
+   switch (schema.type) {
++    case 'lazy': {
++      const resolvedSchema = schema.resolve()
++      if (resolvedSchema === schema) {
++        return {}
++      }
++
++      return getDiscriminations(resolvedSchema, discriminator)
++    }
+     case 'anyOf': {
+       let discriminations: Record<string, Schema> = {}
+ 
++      if ($matchingDiscriminations.has(schema)) {
++        return discriminations
++      }
++
+       for (const elementSchema of schema.elements) {
+         discriminations = {
+           ...discriminations,
+diff --git a/src/schema/anyOf/types.ts b/src/schema/anyOf/types.ts
+index c9fe51f1..5e587342 100644
+--- a/src/schema/anyOf/types.ts
++++ b/src/schema/anyOf/types.ts
+@@ -1,3 +1,4 @@
++import type { LazySchema } from '../lazy/schema.js'
+ import type { MapSchema } from '../map/schema.js'
+ import type { StringSchema } from '../string/schema.js'
+ import type { Always, AtLeastOnce, Schema, SchemaProps } from '../types/index.js'
+@@ -6,6 +7,7 @@ import type { AnyOfSchema } from './schema.js'
+ type ElementDiscriminator<ELEMENT extends Schema> = Schema extends ELEMENT
+   ? string
+   :
++      | (ELEMENT extends LazySchema ? [string, string] : never)
+       | (ELEMENT extends AnyOfSchema ? Discriminator<ELEMENT['elements']> : never)
+       | (ELEMENT extends MapSchema
+           ? {
+diff --git a/src/schema/errors.ts b/src/schema/errors.ts
+index 1d3ea068..c84c9eff 100644
+--- a/src/schema/errors.ts
++++ b/src/schema/errors.ts
+@@ -1,6 +1,7 @@
+ import type { ActionErrorBlueprints } from './actions/errors.js'
+ import type { AnyOfSchemaErrorBlueprint } from './anyOf/errors.js'
+ import type { ItemSchemaErrorBlueprints } from './item/errors.js'
++import type { LazySchemaErrorBlueprint } from './lazy/errors.js'
+ import type { ListSchemaErrorBlueprint } from './list/errors.js'
+ import type { MapSchemaErrorBlueprint } from './map/errors.js'
+ import type { PrimitiveSchemaErrorBlueprint } from './primitive/errors.js'
+@@ -13,6 +14,7 @@ export type SchemaErrorBlueprints =
+   | SetSchemaErrorBlueprint
+   | ListSchemaErrorBlueprint
+   | MapSchemaErrorBlueprint
++  | LazySchemaErrorBlueprint
+   | RecordSchemaErrorBlueprint
+   | AnyOfSchemaErrorBlueprint
+   | SharedSchemaErrorBlueprint
+diff --git a/src/schema/index.ts b/src/schema/index.ts
+index 0d22c810..03ac998d 100644
+--- a/src/schema/index.ts
++++ b/src/schema/index.ts
+@@ -3,6 +3,7 @@ import { anyOf } from './anyOf/index.js'
+ import { binary } from './binary/index.js'
+ import { boolean } from './boolean/index.js'
+ import { item } from './item/index.js'
++import { lazy } from './lazy/index.js'
+ import { list } from './list/index.js'
+ import { map } from './map/index.js'
+ import { nul } from './null/index.js'
+@@ -26,6 +27,7 @@ export * from './map/index.js'
+ export * from './record/index.js'
+ export * from './anyOf/index.js'
+ export * from './item/index.js'
++export * from './lazy/index.js'
+ 
+ export { SchemaAction } from './schema.js'
+ 
+@@ -42,6 +44,7 @@ export const schema: {
+   record: typeof record
+   anyOf: typeof anyOf
+   item: typeof item
++  lazy: typeof lazy
+ } = {
+   any,
+   nul,
+@@ -54,6 +57,7 @@ export const schema: {
+   map,
+   record,
+   anyOf,
+-  item
++  item,
++  lazy
+ }
+ export const s = schema
+diff --git a/src/schema/lazy/constants.ts b/src/schema/lazy/constants.ts
+new file mode 100644
+index 00000000..ede82e11
+--- /dev/null
++++ b/src/schema/lazy/constants.ts
+@@ -0,0 +1,2 @@
++export const $resolved = Symbol('$resolved')
++export type $resolved = typeof $resolved
+diff --git a/src/schema/lazy/errors.ts b/src/schema/lazy/errors.ts
+new file mode 100644
+index 00000000..53b037f5
+--- /dev/null
++++ b/src/schema/lazy/errors.ts
+@@ -0,0 +1,9 @@
++import type { ErrorBlueprint } from '~/errors/blueprint.js'
++
++type InvalidResolutionErrorBlueprint = ErrorBlueprint<{
++  code: 'schema.lazy.invalidResolution'
++  hasPath: true
++  payload: { received: unknown }
++}>
++
++export type LazySchemaErrorBlueprint = InvalidResolutionErrorBlueprint
+diff --git a/src/schema/lazy/index.ts b/src/schema/lazy/index.ts
+new file mode 100644
+index 00000000..ccd65070
+--- /dev/null
++++ b/src/schema/lazy/index.ts
+@@ -0,0 +1,4 @@
++export { LazySchema } from './schema.js'
++export { lazy, LazySchema_ } from './schema_.js'
++export type { ResolveLazySchema } from './resolve.js'
++export type { GetLazySchema, LazySchemaProps } from './types.js'
+diff --git a/src/schema/lazy/recursion.unit.test.ts b/src/schema/lazy/recursion.unit.test.ts
+new file mode 100644
+index 00000000..2834d6fb
+--- /dev/null
++++ b/src/schema/lazy/recursion.unit.test.ts
+@@ -0,0 +1,235 @@
++import { DynamoDBToolboxError } from '~/errors/index.js'
++import { SchemaDTO } from '~/schema/actions/dto/index.js'
++import { Finder } from '~/schema/actions/finder/index.js'
++import { Formatter } from '~/schema/actions/format/index.js'
++import { fromSchemaDTO } from '~/schema/actions/fromDTO/index.js'
++import { JSONSchemer } from '~/schema/actions/jsonSchemer/index.js'
++import { Parser } from '~/schema/actions/parse/index.js'
++import { ConditionParser } from '~/schema/actions/parseCondition/index.js'
++import { ZodSchemer } from '~/schema/actions/zodSchemer/index.js'
++import { anyOf } from '~/schema/anyOf/index.js'
++import { item } from '~/schema/item/index.js'
++import { lazy } from '~/schema/lazy/index.js'
++import { list } from '~/schema/list/index.js'
++import { map } from '~/schema/map/index.js'
++import { string } from '~/schema/string/index.js'
++
++// NOTE: Recursive schemas are (by nature) hard to type, so tests use `any` here
++const buildRecursiveTree = (): any => {
++  let $tree: any = map({ name: string() })
++  $tree = map({
++    name: string(),
++    children: list(lazy((): any => $tree))
++  })
++
++  return $tree
++}
++
++describe('lazy - recursion', () => {
++  test('parses recursive values', () => {
++    const $tree = buildRecursiveTree()
++
++    const parsedValue = new Parser($tree).parse({
++      name: 'a',
++      children: [{ name: 'b', children: [{ name: 'c', children: [] }] }]
++    })
++
++    expect(parsedValue).toStrictEqual({
++      name: 'a',
++      children: [{ name: 'b', children: [{ name: 'c', children: [] }] }]
++    })
++  })
++
++  test('formats recursive values', () => {
++    const $tree = buildRecursiveTree()
++
++    const formattedValue = new Formatter($tree).format({
++      name: 'a',
++      children: [{ name: 'b', children: [] }]
++    })
++
++    expect(formattedValue).toStrictEqual({ name: 'a', children: [{ name: 'b', children: [] }] })
++  })
++
++  test('searches recursive paths', () => {
++    const $tree = buildRecursiveTree()
++
++    const subSchemas = $tree.build(Finder).search('children[0].children[0].name')
++
++    expect(subSchemas).toHaveLength(1)
++  })
++
++  test('parses conditions on recursive paths', () => {
++    const $tree = buildRecursiveTree()
++
++    const condition = $tree.build(ConditionParser).parse({ attr: 'children[0].name', eq: 'foo' })
++
++    expect(condition.ConditionExpression).toBe('#c_1[0].#c_2 = :c_1')
++  })
++
++  test('exports correct DTO', () => {
++    const $tree = buildRecursiveTree()
++    const $schema = item({ tree: $tree })
++
++    expect(JSON.parse(JSON.stringify($schema.build(SchemaDTO)))).toStrictEqual({
++      type: 'item',
++      attributes: {
++        tree: {
++          type: 'map',
++          attributes: {
++            name: { type: 'string' },
++            children: { type: 'list', elements: { $ref: 'lazy0' } }
++          }
++        }
++      },
++      $schemaDefs: {
++        lazy0: {
++          type: 'map',
++          attributes: {
++            name: { type: 'string' },
++            children: { type: 'list', elements: { $ref: 'lazy0' } }
++          }
++        }
++      }
++    })
++  })
++
++  test('does not export $schemaDefs if no lazy schema', () => {
++    const $schema = item({ foo: string() })
++
++    expect($schema.build(SchemaDTO).toJSON()).toStrictEqual({
++      type: 'item',
++      attributes: { foo: { type: 'string' } }
++    })
++  })
++
++  test('deserializes DTOs of recursive schemas', () => {
++    const $tree = buildRecursiveTree()
++    const $schema: any = item({ tree: $tree })
++
++    const dto = $schema.build(SchemaDTO).toJSON()
++    const importedSchema: any = fromSchemaDTO(dto)
++
++    expect(importedSchema.build(SchemaDTO).toJSON()).toStrictEqual(dto)
++
++    const data = { tree: { name: 'a', children: [{ name: 'b', children: [] }] } }
++
++    expect(new Parser(importedSchema).parse(data)).toStrictEqual(new Parser($schema).parse(data))
++  })
++
++  test('deserializes DTOs of deeply nested recursive schemas', () => {
++    let $A: any = map({ foo: string() })
++    let $B: any = map({ foo: string() })
++
++    $A = map({ b: list(lazy((): any => $B)) })
++    $B = map({ a: list(lazy((): any => $A)) })
++
++    const $schema: any = item({ a: $A })
++
++    const dto = $schema.build(SchemaDTO).toJSON()
++    expect(Object.keys(dto.$schemaDefs ?? {})).toHaveLength(2)
++
++    const importedSchema: any = fromSchemaDTO(dto)
++    expect(importedSchema.build(SchemaDTO).toJSON()).toStrictEqual(dto)
++
++    const data = { a: { b: [{ a: [{ b: [] }] }] } }
++    expect(new Parser(importedSchema).parse(data)).toStrictEqual(new Parser($schema).parse(data))
++  })
++
++  test('throws on unknown $ref', () => {
++    expect(() =>
++      fromSchemaDTO({
++        type: 'item',
++        attributes: { foo: { $ref: 'unknown' } as never }
++      })
++    ).toThrowError(DynamoDBToolboxError)
++  })
++
++  test('resolves $refs at any depth', () => {
++    let $tree: any = map({ name: string() })
++    $tree = map({
++      name: string(),
++      records: map({ nested: map({ children: list(lazy((): any => $tree)) }) })
++    })
++
++    const $schema = item({ tree: $tree })
++    const dto = $schema.build(SchemaDTO).toJSON()
++    const importedSchema = fromSchemaDTO(dto)
++
++    const data = {
++      tree: {
++        name: 'a',
++        records: { nested: { children: [{ name: 'b', records: { nested: { children: [] } } }] } }
++      }
++    }
++
++    expect(new Parser(importedSchema).parse(data)).toStrictEqual(data)
++  })
++
++  test('exports JSON schemas with $ref & $defs', () => {
++    const $tree = buildRecursiveTree()
++    const $schema = item({ tree: $tree })
++
++    const jsonSchema = $schema.build(JSONSchemer).formattedValueSchema() as Record<string, any>
++
++    expect(jsonSchema.properties.tree.properties.children).toStrictEqual({
++      type: 'array',
++      items: { $ref: '#/$defs/lazy0' }
++    })
++    expect(jsonSchema.$defs).toStrictEqual({
++      lazy0: {
++        type: 'object',
++        properties: {
++          name: { type: 'string' },
++          children: { type: 'array', items: { $ref: '#/$defs/lazy0' } }
++        },
++        required: ['name', 'children']
++      }
++    })
++  })
++
++  test('exports working zod parsers & formatters', () => {
++    const $tree = buildRecursiveTree()
++    const $schema = item({ tree: $tree })
++
++    const parser = $schema.build(ZodSchemer).parser()
++    const formatter = $schema.build(ZodSchemer).formatter()
++
++    const data = { tree: { name: 'a', children: [{ name: 'b', children: [] }] } }
++
++    expect(parser.parse(data)).toStrictEqual(data)
++    expect(formatter.parse(data)).toStrictEqual(data)
++    expect(() => parser.parse({ tree: { children: [] } })).toThrow()
++  })
++
++  test('resolves lazy elements in discriminated anyOf', () => {
++    const $A = map({ type: string().enum('a'), a: string() })
++
++    let $union: any = anyOf($A, map({ type: string().enum('b'), b: string() }))
++    $union = anyOf(
++      lazy((): any => $A),
++      map({ type: string().enum('b'), b: string() })
++    ).discriminate('type')
++
++    expect($union.match('a')).toBe($A)
++    expect($union.match('b')).toBeDefined()
++  })
++
++  test('does not loop on recursive discriminated anyOf', () => {
++    let $union: any = map({ type: string().enum('leaf'), value: string() })
++    $union = anyOf(
++      $union,
++      map({ type: string().enum('node'), children: list(lazy((): any => $union)) })
++    ).discriminate('type')
++
++    expect($union.match('leaf')).toBeDefined()
++    expect($union.match('unknown')).toBeUndefined()
++  })
++
++  test('parses recursive anyOf values', () => {
++    let $tree: any = anyOf(string(), list(lazy((): any => $tree)))
++    $tree = anyOf(string(), list(lazy((): any => $tree)))
++
++    expect(new Parser($tree).parse(['a', ['b', []]])).toStrictEqual(['a', ['b', []]])
++  })
++})
+diff --git a/src/schema/lazy/resolve.ts b/src/schema/lazy/resolve.ts
+new file mode 100644
+index 00000000..7a91ad21
+--- /dev/null
++++ b/src/schema/lazy/resolve.ts
+@@ -0,0 +1,3 @@
++import type { LazySchema } from './schema.js'
++
++export type ResolveLazySchema<SCHEMA extends LazySchema> = ReturnType<SCHEMA['getSchema']>
+diff --git a/src/schema/lazy/schema.ts b/src/schema/lazy/schema.ts
+new file mode 100644
+index 00000000..ceeb29cd
+--- /dev/null
++++ b/src/schema/lazy/schema.ts
+@@ -0,0 +1,68 @@
++import { DynamoDBToolboxError } from '~/errors/index.js'
++
++import type { Schema } from '../types/index.js'
++import { checkSchemaProps } from '../utils/checkSchemaProps.js'
++import { $resolved } from './constants.js'
++import type { GetLazySchema, LazySchemaProps } from './types.js'
++import { isSchema } from './utils.js'
++
++export class LazySchema<
++  GET_SCHEMA extends GetLazySchema = GetLazySchema,
++  PROPS extends LazySchemaProps = LazySchemaProps
++> {
++  type: 'lazy'
++  getSchema: GET_SCHEMA
++  props: PROPS;
++
++  /**
++   * Cached resolution of the thunk (executed only once)
++   */
++  [$resolved]?: Schema
++
++  constructor(getSchema: GET_SCHEMA, props: PROPS) {
++    this.type = 'lazy'
++    this.getSchema = getSchema
++    this.props = props
++  }
++
++  get checked(): boolean {
++    return Object.isFrozen(this.props)
++  }
++
++  check(path?: string): void {
++    if (this.checked) {
++      return
++    }
++
++    checkSchemaProps(this.props, path)
++
++    // NOTE: Props are frozen **before** checking the resolution to prevent infinite
++    // loops on self-referencing schemas
++    Object.freeze(this.props)
++
++    const resolved = this.resolve()
++
++    if (!isSchema(resolved)) {
++      throw new DynamoDBToolboxError('schema.lazy.invalidResolution', {
++        message: `Invalid lazy schema${
++          path !== undefined ? ` at path '${path}'` : ''
++        }: The provided thunk must return a schema.`,
++        path,
++        payload: { received: resolved }
++      })
++    }
++
++    resolved.check(path)
++  }
++
++  /**
++   * Resolve the referenced schema (thunk is executed only once)
++   */
++  resolve(): Schema {
++    if (this[$resolved] === undefined) {
++      this[$resolved] = this.getSchema()
++    }
++
++    return this[$resolved] as Schema
++  }
++}
+diff --git a/src/schema/lazy/schema.unit.test.ts b/src/schema/lazy/schema.unit.test.ts
+new file mode 100644
+index 00000000..3997b600
+--- /dev/null
++++ b/src/schema/lazy/schema.unit.test.ts
+@@ -0,0 +1,74 @@
++import { DynamoDBToolboxError } from '~/errors/index.js'
++
++import { map } from '../map/index.js'
++import { string } from '../string/index.js'
++import { LazySchema } from './schema.js'
++import { lazy } from './schema_.js'
++
++describe('lazy - check', () => {
++  test('checks valid schemas', () => {
++    const $map = map({ foo: string() })
++    const $lazy = lazy(() => $map)
++
++    expect($lazy).toBeInstanceOf(LazySchema)
++    expect($lazy.checked).toBe(false)
++
++    $lazy.check()
++
++    expect($lazy.checked).toBe(true)
++  })
++
++  test('checks checked schemas', () => {
++    const $lazy = lazy(() => map({ foo: string() }))
++
++    $lazy.check()
++    $lazy.check()
++
++    expect($lazy.checked).toBe(true)
++  })
++
++  test('throws on invalid resolutions', () => {
++    const $lazy = lazy((() => undefined) as never)
++
++    expect(() => $lazy.check()).toThrowError(
++      new DynamoDBToolboxError('schema.lazy.invalidResolution', {
++        message: 'Invalid lazy schema: The provided thunk must return a schema.',
++        path: undefined,
++        payload: { received: undefined }
++      })
++    )
++  })
++
++  test('throws on invalid nested resolutions', () => {
++    const $map = map({ foo: lazy((() => 42) as never) })
++
++    expect(() => $map.check()).toThrowError(
++      new DynamoDBToolboxError('schema.lazy.invalidResolution', {
++        message: `Invalid lazy schema at path 'foo': The provided thunk must return a schema.`,
++        path: 'foo',
++        payload: { received: 42 }
++      })
++    )
++  })
++
++  test('does not loop on self-referencing schemas', () => {
++    let $recursive: any = map({ foo: string() })
++    $recursive = map({
++      foo: string(),
++      bar: lazy(() => $recursive).optional()
++    })
++
++    expect(() => $recursive.check()).not.toThrow()
++  })
++
++  test('does not loop on mutually-referencing schemas', () => {
++    let $A: any = map({ foo: string() })
++    let $B: any = map({ foo: string() })
++
++    $A = map({ b: lazy(() => $B).optional() })
++    $B = map({ a: lazy(() => $A).optional() })
++
++    expect(() => $A.check()).not.toThrow()
++    expect(() => $B.check()).not.toThrow()
++  })
++})
+diff --git a/src/schema/lazy/schema_.ts b/src/schema/lazy/schema_.ts
+new file mode 100644
+index 00000000..6c85a94f
+--- /dev/null
++++ b/src/schema/lazy/schema_.ts
+@@ -0,0 +1,321 @@
++import type { UpdateValueInput } from '~/entity/actions/update/types.js'
++import type { Paths, SchemaAction, ValidValue } from '~/schema/index.js'
++import type { If, NarrowObject, Overwrite, ValueOrGetter } from '~/types/index.js'
++import { ifThenElse } from '~/utils/ifThenElse.js'
++import { overwrite } from '~/utils/overwrite.js'
++
++import type {
++  Always,
++  AtLeastOnce,
++  Never,
++  Schema,
++  SchemaRequiredProp,
++  Validator
++} from '../types/index.js'
++import { LazySchema } from './schema.js'
++import type { GetLazySchema } from './types.js'
++import type { LazySchemaProps } from './types.js'
++
++type LazySchemer = <
++  GET_SCHEMA extends GetLazySchema = GetLazySchema,
++  PROPS extends LazySchemaProps = {}
++>(
++  getSchema: GET_SCHEMA,
++  props?: NarrowObject<PROPS>
++) => LazySchema_<GET_SCHEMA, PROPS>
++
++/**
++ * Define a new schema referencing another schema (enables recursive schemas)
++ *
++ * @param getSchema Thunk returning the referenced schema
++ * @param props _(optional)_ Attribute Props
++ */
++export const lazy: LazySchemer = <
++  GET_SCHEMA extends GetLazySchema = GetLazySchema,
++  PROPS extends LazySchemaProps = {}
++>(
++  getSchema: GET_SCHEMA,
++  props: NarrowObject<PROPS> = {} as NarrowObject<PROPS>
++) => new LazySchema_(getSchema, props)
++
++/**
++ * Lazy attribute (warm)
++ */
++export class LazySchema_<
++  GET_SCHEMA extends GetLazySchema = GetLazySchema,
++  PROPS extends LazySchemaProps = LazySchemaProps
++> extends LazySchema<GET_SCHEMA, PROPS> {
++  /**
++   * Tag attribute as required. Possible values are:
++   * - `'atLeastOnce'` _(default)_: Required in PUTs, optional in UPDATEs
++   * - `'never'`: Optional in PUTs and UPDATEs
++   * - `'always'`: Required in PUTs and UPDATEs
++   *
++   * @param nextRequired SchemaRequiredProp
++   */
++  required<NEXT_IS_REQUIRED extends SchemaRequiredProp = AtLeastOnce>(
++    nextRequired: NEXT_IS_REQUIRED = 'atLeastOnce' as NEXT_IS_REQUIRED
++  ): LazySchema_<GET_SCHEMA, Overwrite<PROPS, { required: NEXT_IS_REQUIRED }>> {
++    return new LazySchema_(this.getSchema, overwrite(this.props, { required: nextRequired }))
++  }
++
++  /**
++   * Shorthand for `required('never')`
++   */
++  optional(): LazySchema_<GET_SCHEMA, Overwrite<PROPS, { required: Never }>> {
++    return this.required('never')
++  }
++
++  /**
++   * Hide attribute after fetch commands and formatting
++   */
++  hidden<NEXT_HIDDEN extends boolean = true>(
++    nextHidden: NEXT_HIDDEN = true as NEXT_HIDDEN
++  ): LazySchema_<GET_SCHEMA, Overwrite<PROPS, { hidden: NEXT_HIDDEN }>> {
++    return new LazySchema_(this.getSchema, overwrite(this.props, { hidden: nextHidden }))
++  }
++
++  /**
++   * Tag attribute as a primary key attribute or linked to a primary attribute
++   */
++  key<NEXT_KEY extends boolean = true>(
++    nextKey: NEXT_KEY = true as NEXT_KEY
++  ): LazySchema_<GET_SCHEMA, Overwrite<PROPS, { key: NEXT_KEY; required: Always }>> {
++    return new LazySchema_(
++      this.getSchema,
++      overwrite(this.props, { key: nextKey, required: 'always' })
++    )
++  }
++
++  /**
++   * Rename attribute before save commands
++   */
++  savedAs<NEXT_SAVED_AS extends string | undefined>(
++    nextSavedAs: NEXT_SAVED_AS
++  ): LazySchema_<GET_SCHEMA, Overwrite<PROPS, { savedAs: NEXT_SAVED_AS }>> {
++    return new LazySchema_(this.getSchema, overwrite(this.props, { savedAs: nextSavedAs }))
++  }
++
++  /**
++   * Provide a default value for attribute in Primary Key computing
++   *
++   * @param nextKeyDefault `keyAttributeInput | (() => keyAttributeInput)`
++   */
++  keyDefault(
++    nextKeyDefault: ValueOrGetter<ValidValue<this, { mode: 'key' }>>
++  ): LazySchema_<GET_SCHEMA, Overwrite<PROPS, { keyDefault: unknown }>> {
++    return new LazySchema_(
++      this.getSchema,
++      overwrite(this.props, { keyDefault: nextKeyDefault as unknown })
++    )
++  }
++
++  /**
++   * Provide a default value for attribute in PUT commands
++   *
++   * @param nextPutDefault `putAttributeInput | (() => putAttributeInput)`
++   */
++  putDefault(
++    nextPutDefault: ValueOrGetter<ValidValue<this>>
++  ): LazySchema_<GET_SCHEMA, Overwrite<PROPS, { putDefault: unknown }>> {
++    return new LazySchema_(
++      this.getSchema,
++      overwrite(this.props, { putDefault: nextPutDefault as unknown })
++    )
++  }
++
++  /**
++   * Provide a default value for attribute in UPDATE commands
++   *
++   * @param nextUpdateDefault `updateAttributeInput | (() => updateAttributeInput)`
++   */
++  updateDefault(
++    nextUpdateDefault: ValueOrGetter<UpdateValueInput<this, { filled: true }>>
++  ): LazySchema_<GET_SCHEMA, Overwrite<PROPS, { updateDefault: unknown }>> {
++    return new LazySchema_(
++      this.getSchema,
++      overwrite(this.props, { updateDefault: nextUpdateDefault as unknown })
++    )
++  }
++
++  /**
++   * Provide a default value for attribute in PUT commands OR Primary Key computing if attribute is tagged as key
++   *
++   * @param nextDefault `key/putAttributeInput | (() => key/putAttributeInput)`
++   */
++  default(
++    nextDefault: ValueOrGetter<
++      If<PROPS['key'], ValidValue<this, { mode: 'key' }>, ValidValue<this>>
++    >
++  ): If<
++    PROPS['key'],
++    LazySchema_<GET_SCHEMA, Overwrite<PROPS, { keyDefault: unknown }>>,
++    LazySchema_<GET_SCHEMA, Overwrite<PROPS, { putDefault: unknown }>>
++  > {
++    return ifThenElse(
++      this.props.key as PROPS['key'],
++      new LazySchema_(
++        this.getSchema,
++        overwrite(this.props, { keyDefault: nextDefault as unknown })
++      ),
++      new LazySchema_(this.getSchema, overwrite(this.props, { putDefault: nextDefault as unknown }))
++    )
++  }
++
++  /**
++   * Provide a **linked** default value for attribute in Primary Key computing
++   *
++   * @param nextKeyLink `keyAttributeInput | ((keyInput) => keyAttributeInput)`
++   */
++  keyLink<SCHEMA extends Schema>(
++    nextKeyLink: (
++      keyInput: ValidValue<SCHEMA, { mode: 'key'; defined: true }>
++    ) => ValidValue<this, { mode: 'key' }>
++  ): LazySchema_<GET_SCHEMA, Overwrite<PROPS, { keyLink: unknown }>> {
++    return new LazySchema_(
++      this.getSchema,
++      overwrite(this.props, { keyLink: nextKeyLink as unknown })
++    )
++  }
++
++  /**
++   * Provide a **linked** default value for attribute in PUT commands
++   *
++   * @param nextPutLink `putAttributeInput | ((putItemInput) => putAttributeInput)`
++   */
++  putLink<SCHEMA extends Schema>(
++    nextPutLink: (putItemInput: ValidValue<SCHEMA, { defined: true }>) => ValidValue<this>
++  ): LazySchema_<GET_SCHEMA, Overwrite<PROPS, { putLink: unknown }>> {
++    return new LazySchema_(
++      this.getSchema,
++      overwrite(this.props, { putLink: nextPutLink as unknown })
++    )
++  }
++
++  /**
++   * Provide a **linked** default value for attribute in UPDATE commands
++   *
++   * @param nextUpdateLink `unknown | ((updateItemInput) => updateAttributeInput)`
++   */
++  updateLink<SCHEMA extends Schema>(
++    nextUpdateLink: (
++      updateItemInput: UpdateValueInput<SCHEMA, { defined: true; extended: false }, Paths<SCHEMA>>
++    ) => UpdateValueInput<this, { filled: true }>
++  ): LazySchema_<GET_SCHEMA, Overwrite<PROPS, { updateLink: unknown }>> {
++    return new LazySchema_(
++      this.getSchema,
++      overwrite(this.props, { updateLink: nextUpdateLink as unknown })
++    )
++  }
++
++  /**
++   * Provide a **linked** default value for attribute in PUT commands OR Primary Key computing if attribute is tagged as key
++   *
++   * @param nextLink `key/putAttributeInput | (() => key/putAttributeInput)`
++   */
++  link<SCHEMA extends Schema>(
++    nextLink: (
++      keyOrPutItemInput: If<
++        PROPS['key'],
++        ValidValue<SCHEMA, { mode: 'key'; defined: true }>,
++        ValidValue<SCHEMA, { defined: true }>
++      >
++    ) => If<PROPS['key'], ValidValue<this, { mode: 'key' }>, ValidValue<this>>
++  ): If<
++    PROPS['key'],
++    LazySchema_<GET_SCHEMA, Overwrite<PROPS, { keyLink: unknown }>>,
++    LazySchema_<GET_SCHEMA, Overwrite<PROPS, { putLink: unknown }>>
++  > {
++    return ifThenElse(
++      this.props.key as PROPS['key'],
++      new LazySchema_(this.getSchema, overwrite(this.props, { keyLink: nextLink as unknown })),
++      new LazySchema_(this.getSchema, overwrite(this.props, { putLink: nextLink as unknown }))
++    )
++  }
++
++  /**
++   * Provide a custom validator for attribute in Primary Key computing
++   *
++   * @param nextKeyValidator `(keyAttributeInput) => boolean | string`
++   */
++  keyValidate(
++    nextKeyValidator: Validator<ValidValue<this, { mode: 'key'; defined: true }>, this>
++  ): LazySchema_<GET_SCHEMA, Overwrite<PROPS, { keyValidator: Validator }>> {
++    return new LazySchema_(
++      this.getSchema,
++      overwrite(this.props, { keyValidator: nextKeyValidator as Validator })
++    )
++  }
++
++  /**
++   * Provide a custom validator for attribute in PUT commands
++   *
++   * @param nextPutValidator `(putAttributeInput) => boolean | string`
++   */
++  putValidate(
++    nextPutValidator: Validator<ValidValue<this, { defined: true }>, this>
++  ): LazySchema_<GET_SCHEMA, Overwrite<PROPS, { putValidator: Validator }>> {
++    return new LazySchema_(
++      this.getSchema,
++      overwrite(this.props, { putValidator: nextPutValidator as Validator })
++    )
++  }
++
++  /**
++   * Provide a custom validator for attribute in UPDATE commands
++   *
++   * @param nextUpdateValidator `(updateAttributeInput) => boolean | string`
++   */
++  updateValidate(
++    nextUpdateValidator: Validator<UpdateValueInput<this, { filled: true }>, this>
++  ): LazySchema_<GET_SCHEMA, Overwrite<PROPS, { updateValidator: Validator }>> {
++    return new LazySchema_(
++      this.getSchema,
++      overwrite(this.props, { updateValidator: nextUpdateValidator as Validator })
++    )
++  }
++
++  /**
++   * Provide a custom validator for attribute in PUT commands OR Primary Key computing if attribute is tagged as key
++   *
++   * @param nextValidator `(key/putAttributeInput) => boolean | string`
++   */
++  validate(
++    nextValidator: Validator<
++      If<
++        PROPS['key'],
++        ValidValue<this, { mode: 'key'; defined: true }>,
++        ValidValue<this, { defined: true }>
++      >,
++      this
++    >
++  ): If<
++    PROPS['key'],
++    LazySchema_<GET_SCHEMA, Overwrite<PROPS, { keyValidator: Validator }>>,
++    LazySchema_<GET_SCHEMA, Overwrite<PROPS, { putValidator: Validator }>>
++  > {
++    return ifThenElse(
++      this.props.key as PROPS['key'],
++      new LazySchema_(
++        this.getSchema,
++        overwrite(this.props, { keyValidator: nextValidator as Validator })
++      ),
++      new LazySchema_(
++        this.getSchema,
++        overwrite(this.props, { putValidator: nextValidator as Validator })
++      )
++    )
++  }
++
++  clone<NEXT_PROPS extends LazySchemaProps = {}>(
++    nextProps: NarrowObject<NEXT_PROPS> = {} as NEXT_PROPS
++  ): LazySchema_<GET_SCHEMA, Overwrite<PROPS, NEXT_PROPS>> {
++    return new LazySchema_(this.getSchema, overwrite(this.props, nextProps))
++  }
++
++  build<ACTION extends SchemaAction<this> = SchemaAction<this>>(
++    Action: new (schema: this) => ACTION
++  ): ACTION {
++    return new Action(this)
++  }
++}
+diff --git a/src/schema/lazy/schema_.unit.test.ts b/src/schema/lazy/schema_.unit.test.ts
+new file mode 100644
+index 00000000..66ba7633
+--- /dev/null
++++ b/src/schema/lazy/schema_.unit.test.ts
+@@ -0,0 +1,133 @@
++import type { A } from 'ts-toolbelt'
++
++import { Finder } from '~/schema/actions/finder/index.js'
++import { string } from '~/schema/string/index.js'
++
++import type { Always, AtLeastOnce, Never } from '../types/index.js'
++import type { LazySchema } from './schema.js'
++import { lazy } from './schema_.js'
++
++describe('lazy', () => {
++  test('returns lazy schema', () => {
++    const lazySchema = lazy(() => undefined as never)
++
++    const assertType: A.Equals<(typeof lazySchema)['type'], 'lazy'> = 1
++    assertType
++    expect(lazySchema.type).toBe('lazy')
++
++    const assertProps: A.Equals<(typeof lazySchema)['props'], {}> = 1
++    assertProps
++    expect(lazySchema.props).toStrictEqual({})
++
++    const assertExtends: A.Extends<typeof lazySchema, LazySchema> = 1
++    assertExtends
++  })
++
++  test('resolves referenced schema (once)', () => {
++    const referencedSchema = { type: 'map' } as never
++    let callCount = 0
++
++    const lazySchema = lazy(() => {
++      callCount += 1
++      return referencedSchema
++    })
++
++    expect(lazySchema.resolve()).toBe(referencedSchema)
++    expect(lazySchema.resolve()).toBe(referencedSchema)
++    expect(callCount).toBe(1)
++  })
++
++  test('returns lazy schema (props)', () => {
++    const lazySchema = lazy(() => undefined as never, { required: 'always' })
++
++    const assertProps: A.Contains<(typeof lazySchema)['props'], { required: 'always' }> = 1
++    assertProps
++    expect(lazySchema.props).toStrictEqual({ required: 'always' })
++  })
++
++  test('returns required lazy (prop)', () => {
++    const lazyAtLeastOnce = lazy(() => undefined as never, { required: 'atLeastOnce' })
++    const lazyAlways = lazy(() => undefined as never, { required: 'always' })
++    const lazyNever = lazy(() => undefined as never, { required: 'never' })
++
++    const assertAtLeastOnce: A.Contains<
++      (typeof lazyAtLeastOnce)['props'],
++      { required: AtLeastOnce }
++    > = 1
++    assertAtLeastOnce
++    const assertAlways: A.Contains<(typeof lazyAlways)['props'], { required: Always }> = 1
++    assertAlways
++    const assertNever: A.Contains<(typeof lazyNever)['props'], { required: Never }> = 1
++    assertNever
++
++    expect(lazyAtLeastOnce.props.required).toBe('atLeastOnce')
++    expect(lazyAlways.props.required).toBe('always')
++    expect(lazyNever.props.required).toBe('never')
++  })
++
++  test('returns required lazy (method)', () => {
++    const lazyAtLeastOnce = lazy(() => undefined as never).required()
++    const lazyAlways = lazy(() => undefined as never).required('always')
++    const lazyNever = lazy(() => undefined as never).required('never')
++    const lazyOpt = lazy(() => undefined as never).optional()
++
++    expect(lazyAtLeastOnce.props.required).toBe('atLeastOnce')
++    expect(lazyAlways.props.required).toBe('always')
++    expect(lazyNever.props.required).toBe('never')
++    expect(lazyOpt.props.required).toBe('never')
++  })
++
++  test('returns hidden lazy', () => {
++    const hiddenLazy = lazy(() => undefined as never).hidden()
++    const unhiddenLazy = lazy(() => undefined as never).hidden(false)
++
++    expect(hiddenLazy.props.hidden).toBe(true)
++    expect(unhiddenLazy.props.hidden).toBe(false)
++  })
++
++  test('returns key lazy', () => {
++    const keyLazy = lazy(() => undefined as never).key()
++
++    expect(keyLazy.props.key).toBe(true)
++    expect(keyLazy.props.required).toBe('always')
++  })
++
++  test('returns saved as lazy', () => {
++    const savedAsLazy = lazy(() => undefined as never).savedAs('_foo')
++
++    expect(savedAsLazy.props.savedAs).toBe('_foo')
++  })
++
++  test('returns lazy with default values', () => {
++    const defaultedLazy = lazy(() => string()).default('foo')
++
++    expect(defaultedLazy.props.putDefault).toBe('foo')
++  })
++
++  test('returns lazy with linked default values', () => {
++    const linkedLazy = lazy(() => string()).link(() => 'foo')
++
++    expect(linkedLazy.props.putLink).toBeDefined()
++  })
++
++  test('returns lazy with custom validators', () => {
++    const validatedLazy = lazy(() => string()).validate(() => true)
++
++    expect(validatedLazy.props.putValidator).toBeInstanceOf(Function)
++  })
++
++  test('clones lazy', () => {
++    const lazySchema = lazy(() => undefined as never)
++    const clonedLazy = lazySchema.clone({ hidden: true })
++
++    expect(clonedLazy.props).toStrictEqual({ hidden: true })
++    expect(clonedLazy.getSchema).toBe(lazySchema.getSchema)
++    expect(lazySchema.props).toStrictEqual({})
++  })
++
++  test('builds actions', () => {
++    const lazySchema = lazy(() => undefined as never)
++
++    expect(lazySchema.build(Finder).schema).toBe(lazySchema)
++  })
++})
+diff --git a/src/schema/lazy/types.ts b/src/schema/lazy/types.ts
+new file mode 100644
+index 00000000..4c180812
+--- /dev/null
++++ b/src/schema/lazy/types.ts
+@@ -0,0 +1,12 @@
++import type { SchemaProps } from '../types/index.js'
++
++/**
++ * Thunk returning the schema referenced by a lazy schema
++ *
++ * NOTE: The return type is loosely typed to prevent contextual typing issues
++ * (schemas are not assignable to the `Schema` union when contextually typed)
++ */
++// eslint-disable-next-line @typescript-eslint/no-explicit-any
++export type GetLazySchema = () => any
++
++export interface LazySchemaProps extends SchemaProps {}
+diff --git a/src/schema/lazy/utils.ts b/src/schema/lazy/utils.ts
+new file mode 100644
+index 00000000..bbc6dc8c
+--- /dev/null
++++ b/src/schema/lazy/utils.ts
+@@ -0,0 +1,12 @@
++import { isObject } from '~/utils/validation/isObject.js'
++
++import type { Schema } from '../types/index.js'
++
++/**
++ * Check whether a value is a schema (duck-typing to avoid circular imports)
++ *
++ * @param candidate unknown
++ * @return boolean
++ */
++export const isSchema = (candidate: unknown): candidate is Schema =>
++  isObject(candidate) && typeof (candidate as { check?: unknown }).check === 'function'
+diff --git a/src/schema/types/decodedValue.ts b/src/schema/types/decodedValue.ts
+index d6b5a605..1e8df6d7 100644
+--- a/src/schema/types/decodedValue.ts
++++ b/src/schema/types/decodedValue.ts
+@@ -4,6 +4,7 @@ import type {
+   BinarySchema,
+   BooleanSchema,
+   ItemSchema,
++  LazySchema,
+   ListSchema,
+   MapSchema,
+   Never,
+@@ -13,6 +14,7 @@ import type {
+   ResolveAnySchema,
+   ResolveBinarySchema,
+   ResolveBooleanSchema,
++  ResolveLazySchema,
+   ResolveNumberSchema,
+   ResolveStringSchema,
+   ResolvedNullSchema,
+@@ -105,6 +107,16 @@ type SchemaDecodedValue<
+       | (SCHEMA extends MapSchema ? MapSchemaDecodedValue<SCHEMA, OPTIONS> : never)
+       | (SCHEMA extends RecordSchema ? RecordSchemaDecodedValue<SCHEMA, OPTIONS> : never)
+       | (SCHEMA extends AnyOfSchema ? AnyOfSchemaDecodedValue<SCHEMA, OPTIONS> : never)
++      | (SCHEMA extends LazySchema ? LazySchemaDecodedValue<SCHEMA, OPTIONS> : never)
++
++type LazySchemaDecodedValue<
++  SCHEMA extends LazySchema,
++  OPTIONS extends ReadValueOptions<SCHEMA> = {}
++> = LazySchema extends SCHEMA
++  ? unknown
++  :
++      | If<MustBeDefined<SCHEMA>, never, undefined>
++      | DecodedValue<ResolveLazySchema<SCHEMA>, Omit<OPTIONS, 'attributes'>>
+ 
+ type AnySchemaDecodedValue<SCHEMA extends AnySchema> = AnySchema extends SCHEMA
+   ? unknown
+diff --git a/src/schema/types/formattedValue.ts b/src/schema/types/formattedValue.ts
+index 9a6ad3a3..f137d139 100644
+--- a/src/schema/types/formattedValue.ts
++++ b/src/schema/types/formattedValue.ts
+@@ -4,6 +4,7 @@ import type {
+   BinarySchema,
+   BooleanSchema,
+   ItemSchema,
++  LazySchema,
+   ListSchema,
+   MapSchema,
+   Never,
+@@ -13,6 +14,7 @@ import type {
+   ResolveAnySchema,
+   ResolveBinarySchema,
+   ResolveBooleanSchema,
++  ResolveLazySchema,
+   ResolveNumberSchema,
+   ResolveStringSchema,
+   ResolvedNullSchema,
+@@ -102,6 +104,16 @@ type SchemaFormattedValue<
+       | (SCHEMA extends MapSchema ? MapSchemaFormattedValue<SCHEMA, OPTIONS> : never)
+       | (SCHEMA extends RecordSchema ? RecordSchemaFormattedValue<SCHEMA, OPTIONS> : never)
+       | (SCHEMA extends AnyOfSchema ? AnyOfSchemaFormattedValue<SCHEMA, OPTIONS> : never)
++      | (SCHEMA extends LazySchema ? LazySchemaFormattedValue<SCHEMA, OPTIONS> : never)
++
++type LazySchemaFormattedValue<
++  SCHEMA extends LazySchema,
++  OPTIONS extends ReadValueOptions<SCHEMA> = {}
++> = LazySchema extends SCHEMA
++  ? unknown
++  :
++      | If<MustBeDefined<SCHEMA>, never, undefined>
++      | FormattedValue<ResolveLazySchema<SCHEMA>, Omit<OPTIONS, 'attributes'>>
+ 
+ type AnySchemaFormattedValue<SCHEMA extends AnySchema> = AnySchema extends SCHEMA
+   ? unknown
+diff --git a/src/schema/types/inputValue.ts b/src/schema/types/inputValue.ts
+index d392407e..1d499bc4 100644
+--- a/src/schema/types/inputValue.ts
++++ b/src/schema/types/inputValue.ts
+@@ -3,12 +3,14 @@ import type {
+   AnyOfSchema,
+   AnySchema,
+   ItemSchema,
++  LazySchema,
+   ListSchema,
+   MapSchema,
+   Never,
+   PrimitiveSchema,
+   RecordSchema,
+   ResolveAnySchema,
++  ResolveLazySchema,
+   ResolvePrimitiveSchema,
+   ResolveStringSchema,
+   ResolvedPrimitiveSchema,
+@@ -92,6 +94,17 @@ type SchemaInputValue<
+       | (SCHEMA extends MapSchema ? MapSchemaInputValue<SCHEMA, OPTIONS> : never)
+       | (SCHEMA extends RecordSchema ? RecordSchemaInputValue<SCHEMA, OPTIONS> : never)
+       | (SCHEMA extends AnyOfSchema ? AnyOfSchemaInputValue<SCHEMA, OPTIONS> : never)
++      | (SCHEMA extends LazySchema ? LazySchemaInputValue<SCHEMA, OPTIONS> : never)
++
++type LazySchemaInputValue<
++  SCHEMA extends LazySchema,
++  OPTIONS extends WriteValueOptions = {}
++> = LazySchema extends SCHEMA
++  ? unknown
++  :
++      | If<MustBeProvided<SCHEMA, OPTIONS>, never, undefined>
++      | SchemaExtendedWriteValue<SCHEMA, OPTIONS>
++      | InputValue<ResolveLazySchema<SCHEMA>, OPTIONS>
+ 
+ type AnySchemaInputValue<
+   SCHEMA extends AnySchema,
+diff --git a/src/schema/types/paths.ts b/src/schema/types/paths.ts
+index d6cad1b5..619d29e7 100644
+--- a/src/schema/types/paths.ts
++++ b/src/schema/types/paths.ts
+@@ -2,9 +2,11 @@ import type {
+   AnyOfSchema,
+   AnySchema,
+   ItemSchema,
++  LazySchema,
+   ListSchema,
+   MapSchema,
+   RecordSchema,
++  ResolveLazySchema,
+   ResolveStringSchema,
+   Schema
+ } from '~/schema/index.js'
+@@ -31,6 +33,7 @@ export type SchemaPaths<SCHEMA extends Schema, SCHEMA_PATH extends string = ''>
+   | (SCHEMA extends MapSchema ? MapSchemaPaths<SCHEMA, SCHEMA_PATH> : never)
+   | (SCHEMA extends RecordSchema ? RecordSchemaPaths<SCHEMA, SCHEMA_PATH> : never)
+   | (SCHEMA extends AnyOfSchema ? AnyOfSchemaPaths<SCHEMA, SCHEMA_PATH> : never)
++  | (SCHEMA extends LazySchema ? LazySchemaPaths<SCHEMA, SCHEMA_PATH> : never)
+ 
+ export type ItemSchemaPaths<SCHEMA extends ItemSchema = ItemSchema> = ItemSchema extends SCHEMA
+   ? string
+@@ -46,6 +49,13 @@ export type ItemSchemaPaths<SCHEMA extends ItemSchema = ItemSchema> = ItemSchema
+       : never
+     : never
+ 
++type LazySchemaPaths<
++  SCHEMA extends LazySchema,
++  SCHEMA_PATH extends string = ''
++> = LazySchema extends SCHEMA
++  ? AnySchemaPaths<SCHEMA_PATH>
++  : SchemaPaths<ResolveLazySchema<SCHEMA>, SCHEMA_PATH>
++
+ type AnySchemaPaths<SCHEMA_PATH extends string = ''> = SCHEMA_PATH extends ''
+   ? string
+   : SCHEMA_PATH | `${SCHEMA_PATH}${'.' | '['}${string}`
+diff --git a/src/schema/types/schema.ts b/src/schema/types/schema.ts
+index 57410a1f..aa17dd3e 100644
+--- a/src/schema/types/schema.ts
++++ b/src/schema/types/schema.ts
+@@ -1,6 +1,7 @@
+ import type { AnySchema, AnySchema_ } from '../any/index.js'
+ import type { AnyOfSchema, AnyOfSchema_ } from '../anyOf/index.js'
+ import type { ItemSchema, ItemSchema_ } from '../item/index.js'
++import type { LazySchema, LazySchema_ } from '../lazy/index.js'
+ import type { ListSchema, ListSchema_ } from '../list/index.js'
+ import type { MapSchema, MapSchema_ } from '../map/index.js'
+ import type { PrimitiveSchema, PrimitiveSchema_ } from '../primitive/index.js'
+@@ -12,6 +13,7 @@ export type Schema =
+   | PrimitiveSchema
+   | SetSchema
+   | ListSchema
++  | LazySchema
+   | MapSchema
+   | RecordSchema
+   | AnyOfSchema
+@@ -22,6 +24,7 @@ export type Schema_ =
+   | PrimitiveSchema_
+   | SetSchema_
+   | ListSchema_
++  | LazySchema_
+   | MapSchema_
+   | RecordSchema_
+   | AnyOfSchema_
+diff --git a/src/schema/types/transformedValue.ts b/src/schema/types/transformedValue.ts
+index ea261d6f..deac841b 100644
+--- a/src/schema/types/transformedValue.ts
++++ b/src/schema/types/transformedValue.ts
+@@ -7,6 +7,7 @@ import type {
+   BinarySchema,
+   BooleanSchema,
+   ItemSchema,
++  LazySchema,
+   ListSchema,
+   MapSchema,
+   Never,
+@@ -17,6 +18,7 @@ import type {
+   ResolveAnySchema,
+   ResolveBinarySchema,
+   ResolveBooleanSchema,
++  ResolveLazySchema,
+   ResolveNumberSchema,
+   ResolveStringSchema,
+   ResolvedNullSchema,
+@@ -94,6 +96,17 @@ type SchemaTransformedValue<
+       | (SCHEMA extends MapSchema ? MapSchemaTransformedValue<SCHEMA, OPTIONS> : never)
+       | (SCHEMA extends RecordSchema ? RecordSchemaTransformedValue<SCHEMA, OPTIONS> : never)
+       | (SCHEMA extends AnyOfSchema ? AnyOfSchemaTransformedValue<SCHEMA, OPTIONS> : never)
++      | (SCHEMA extends LazySchema ? LazySchemaTransformedValue<SCHEMA, OPTIONS> : never)
++
++type LazySchemaTransformedValue<
++  SCHEMA extends LazySchema,
++  OPTIONS extends WriteValueOptions = {}
++> = LazySchema extends SCHEMA
++  ? unknown
++  :
++      | If<MustBeDefined<SCHEMA, OPTIONS>, never, undefined>
++      | SchemaExtendedWriteValue<SCHEMA, OPTIONS>
++      | TransformedValue<ResolveLazySchema<SCHEMA>, OPTIONS>
+ 
+ type AnySchemaTransformedValue<
+   SCHEMA extends AnySchema,
+diff --git a/src/schema/types/validValue.ts b/src/schema/types/validValue.ts
+index 43029384..d880682f 100644
+--- a/src/schema/types/validValue.ts
++++ b/src/schema/types/validValue.ts
+@@ -3,12 +3,14 @@ import type {
+   AnyOfSchema,
+   AnySchema,
+   ItemSchema,
++  LazySchema,
+   ListSchema,
+   MapSchema,
+   Never,
+   PrimitiveSchema,
+   RecordSchema,
+   ResolveAnySchema,
++  ResolveLazySchema,
+   ResolvePrimitiveSchema,
+   ResolvedPrimitiveSchema,
+   Schema,
+@@ -75,6 +77,17 @@ type SchemaValidValue<
+       | (SCHEMA extends MapSchema ? MapSchemaValidValue<SCHEMA, OPTIONS> : never)
+       | (SCHEMA extends RecordSchema ? RecordSchemaValidValue<SCHEMA, OPTIONS> : never)
+       | (SCHEMA extends AnyOfSchema ? AnyOfSchemaValidValue<SCHEMA, OPTIONS> : never)
++      | (SCHEMA extends LazySchema ? LazySchemaValidValue<SCHEMA, OPTIONS> : never)
++
++type LazySchemaValidValue<
++  SCHEMA extends LazySchema,
++  OPTIONS extends WriteValueOptions = {}
++> = LazySchema extends SCHEMA
++  ? unknown
++  :
++      | If<MustBeDefined<SCHEMA, OPTIONS>, never, undefined>
++      | SchemaExtendedWriteValue<SCHEMA, OPTIONS>
++      | ValidValue<ResolveLazySchema<SCHEMA>, OPTIONS>
+ 
+ type AnySchemaValidValue<
+   SCHEMA extends AnySchema,
+diff --git a/src/schema/utils/light.ts b/src/schema/utils/light.ts
+index 78c625e4..818cb0a1 100644
+--- a/src/schema/utils/light.ts
++++ b/src/schema/utils/light.ts
+@@ -4,6 +4,7 @@ import type { AnySchema } from '../any/index.js'
+ import type { AnyOfSchema } from '../anyOf/index.js'
+ import type { BinarySchema } from '../binary/index.js'
+ import type { BooleanSchema } from '../boolean/index.js'
++import type { LazySchema } from '../lazy/index.js'
+ import type { ListSchema } from '../list/index.js'
+ import type { MapSchema } from '../map/index.js'
+ import type { NullSchema } from '../null/index.js'
+@@ -37,7 +38,9 @@ export type Light<SCHEMA extends Schema> = SCHEMA extends AnySchema
+                     ? RecordSchema<SCHEMA['keys'], SCHEMA['elements'], SCHEMA['props']>
+                     : SCHEMA extends AnyOfSchema
+                       ? AnyOfSchema<SCHEMA['elements'], SCHEMA['props']>
+-                      : never
++                      : SCHEMA extends LazySchema
++                        ? LazySchema<SCHEMA['getSchema'], SCHEMA['props']>
++                        : never
+ 
+ type Lightener = <SCHEMA extends Schema>(schema: SCHEMA) => Light<SCHEMA>
+ 
+diff --git a/src/schema/utils/resetLinks.ts b/src/schema/utils/resetLinks.ts
+index 0e151d87..61c458a4 100644
+--- a/src/schema/utils/resetLinks.ts
++++ b/src/schema/utils/resetLinks.ts
+@@ -3,6 +3,7 @@ import type {
+   AnySchema,
+   BinarySchema,
+   BooleanSchema,
++  LazySchema,
+   ListSchema,
+   MapSchema,
+   NullSchema,
+@@ -108,6 +109,17 @@ export type ResetLinks<SCHEMA extends Schema> =
+           }
+         >
+       : never)
++  | (SCHEMA extends LazySchema
++      ? LazySchema<
++          SCHEMA['getSchema'],
++          {
++            [KEY in Exclude<
++              keyof SCHEMA['props'],
++              'keyLink' | 'putLink' | 'updateLink'
++            >]: SCHEMA['props'][KEY]
++          }
++        >
++      : never)
+   | (SCHEMA extends AnyOfSchema
+       ? AnyOfSchema<
+           SCHEMA['elements'],

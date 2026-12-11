@@ -1,0 +1,560 @@
+diff --git a/callable.go b/callable.go
+new file mode 100644
+index 0000000..5c00f53
+--- /dev/null
++++ b/callable.go
+@@ -0,0 +1,296 @@
++package tengo
++
++import (
++	"fmt"
++
++	"github.com/d5/tengo/v2/parser"
++)
++
++// funcRuntime is the execution context of the compiled function values. It
++// holds everything that is required to invoke a compiled function (or a
++// closure) outside of the VM that created it: the constant pool (the
++// instructions of a function refer to it by index), the global variables,
++// the source file set (for error positions) and the object allocation limit.
++//
++// A VM creates a runtime for itself, and, binds all the function values that
++// it produces (function constants and closures) to it. Compiled instances
++// also own a runtime so that callable values can be transferred (re-bound)
++// between them.
++type funcRuntime struct {
++	constants []Object
++	globals   []Object
++	fileSet   *parser.SourceFileSet
++	mainFunc  *CompiledFunction
++	maxAllocs int64
++}
++
++// newFuncRuntime creates a funcRuntime for the given bytecode and global
++// variables. All the compiled function constants are copied and bound to the
++// returned runtime, so, they can be called from Go.
++func newFuncRuntime(
++	bytecode *Bytecode,
++	globals []Object,
++	maxAllocs int64,
++) *funcRuntime {
++	if globals == nil {
++		globals = make([]Object, GlobalsSize)
++	}
++	rt := &funcRuntime{
++		globals:   globals,
++		maxAllocs: maxAllocs,
++	}
++	if bytecode != nil {
++		rt.fileSet = bytecode.FileSet
++		rt.mainFunc = bytecode.MainFunction
++		rt.constants = bindConstants(bytecode.Constants, rt)
++	}
++	return rt
++}
++
++// bind returns a copy of the compiled function that is bound to rt. The
++// captured (free) variables of the function are copied as they are at this
++// point in time, and, the returned function shares nothing mutable with the
++// source function other than its instructions and source map.
++func (o *CompiledFunction) bind(rt *funcRuntime) *CompiledFunction {
++	fn := *o
++	fn.rt = rt
++	fn.Free = copyFree(o.Free)
++	return &fn
++}
++
++// bindConstants returns a copy of the constants array in which all the
++// compiled functions are bound to rt. If there is no compiled function in
++// the constants, the original array is returned as it is.
++func bindConstants(constants []Object, rt *funcRuntime) []Object {
++	found := false
++	for _, c := range constants {
++		if _, ok := c.(*CompiledFunction); ok {
++			found = true
++			break
++		}
++	}
++	if !found {
++		return constants
++	}
++	bound := make([]Object, len(constants))
++	for i, c := range constants {
++		if fn, ok := c.(*CompiledFunction); ok {
++			bound[i] = fn.bind(rt)
++		} else {
++			bound[i] = c
++		}
++	}
++	return bound
++}
++
++// copyFree copies the free variable pointers of a closure. The pointees are
++// dereferenced, so, the copy holds the captured values at this point in time
++// instead of sharing the pointers with the source closure.
++func copyFree(free []*ObjectPtr) []*ObjectPtr {
++	if len(free) == 0 {
++		return nil
++	}
++	copied := make([]*ObjectPtr, len(free))
++	for i, ptr := range free {
++		if ptr == nil || ptr.Value == nil {
++			copied[i] = ptr
++			continue
++		}
++		value := *ptr.Value
++		copied[i] = &ObjectPtr{Value: &value}
++	}
++	return copied
++}
++
++// callFrameFunc is a dummy function that is used as the caller frame of a
++// Go-side function call. It has no instructions other than OpSuspend, so,
++// the VM stops right after the called function returns.
++var callFrameFunc = &CompiledFunction{
++	Instructions: []byte{parser.OpSuspend},
++}
++
++// Call invokes the compiled function with the given arguments, and, returns
++// its return value. It executes the function with the same globals, imports,
++// free variables (closure captures) and the constant pool that the function
++// was created with, and, it formats the runtime errors in the same way as an
++// in-script call does.
++//
++// Only the function values that are bound to a runtime can be called from
++// Go. All the function values that are produced by a VM (or, obtained from
++// a Compiled instance) are bound to it. Otherwise, Call returns
++// ErrNotCallable.
++func (o *CompiledFunction) Call(args ...Object) (Object, error) {
++	rt := o.rt
++	if rt == nil || len(o.Instructions) == 0 {
++		return nil, ErrNotCallable
++	}
++
++	numArgs := len(args)
++	if o.VarArgs {
++		// roll up the variadic arguments into an array, the same way
++		// the VM does for an in-script call.
++		numFixed := o.NumParameters - 1
++		if numArgs >= numFixed {
++			varArgs := make([]Object, numArgs-numFixed)
++			copy(varArgs, args[numFixed:])
++			rolled := make([]Object, 0, numFixed+1)
++			rolled = append(rolled, args[:numFixed]...)
++			rolled = append(rolled, &Array{Value: varArgs})
++			args = rolled
++			numArgs = numFixed + 1
++		}
++	}
++	if numArgs != o.NumParameters {
++		if o.VarArgs {
++			return nil, fmt.Errorf(
++				"wrong number of arguments: want>=%d, got=%d",
++				o.NumParameters-1, numArgs)
++		}
++		return nil, fmt.Errorf(
++			"wrong number of arguments: want=%d, got=%d",
++			o.NumParameters, numArgs)
++	}
++	if numArgs+o.NumLocals+1 >= StackSize {
++		return nil, ErrStackOverflow
++	}
++
++	v := &VM{
++		constants: rt.constants,
++		globals:   rt.globals,
++		fileSet:   rt.fileSet,
++		maxAllocs: rt.maxAllocs,
++		rt:        rt,
++	}
++	// the caller frame is only there to hold the return value; the called
++	// function's frame is set up the same way the VM sets it up for an
++	// in-script call (the callee object is right below the base pointer).
++	v.frames[0].fn = callFrameFunc
++	v.frames[0].basePointer = 0
++	v.frames[0].ip = -1
++	copy(v.stack[1:], args)
++	v.stack[0] = o
++
++	v.curFrame = &v.frames[1]
++	v.curFrame.fn = o
++	v.curFrame.freeVars = o.Free
++	v.curFrame.basePointer = 1
++	v.curInsts = o.Instructions
++	v.sp = v.curFrame.basePointer + o.NumLocals
++	v.framesIndex = 2
++	v.ip = -1
++	v.allocs = rt.maxAllocs + 1
++
++	v.run()
++
++	if v.err != nil {
++		return nil, v.wrapError()
++	}
++	if v.sp < 1 || v.stack[0] == nil {
++		return UndefinedValue, nil
++	}
++	return v.stack[0], nil
++}
++
++// wrapError returns the VM error with the source positions of the call
++// frames that are currently on the stack (the root frame is excluded).
++func (v *VM) wrapError() error {
++	if v.fileSet == nil || v.curFrame == nil || v.curFrame.fn == nil {
++		return v.err
++	}
++	err := fmt.Errorf("Runtime Error: %w\n\tat %s",
++		v.err, v.fileSet.Position(
++			v.curFrame.fn.SourcePos(v.ip-1)))
++	for v.framesIndex > 2 {
++		v.framesIndex--
++		v.curFrame = &v.frames[v.framesIndex-1]
++		filePos := v.fileSet.Position(
++			v.curFrame.fn.SourcePos(v.curFrame.ip - 1))
++		err = fmt.Errorf("%w\n\tat %s", err, filePos)
++	}
++	return err
++}
++
++// rebindObject returns an object in which all the compiled functions that
++// are reachable from o are bound to rt. Objects that do not contain any
++// function bound to another runtime are returned as they are, and, the
++// containers that must be copied for the re-binding are copied.
++func rebindObject(o Object, rt *funcRuntime) Object {
++	switch o := o.(type) {
++	case *CompiledFunction:
++		if o.rt == rt {
++			return o
++		}
++		return o.bind(rt)
++	case *Array:
++		vals, changed := rebindSlice(o.Value, rt)
++		if !changed {
++			return o
++		}
++		return &Array{Value: vals}
++	case *ImmutableArray:
++		vals, changed := rebindSlice(o.Value, rt)
++		if !changed {
++			return o
++		}
++		return &ImmutableArray{Value: vals}
++	case *Map:
++		kv, changed := rebindMap(o.Value, rt)
++		if !changed {
++			return o
++		}
++		return &Map{Value: kv}
++	case *ImmutableMap:
++		kv, changed := rebindMap(o.Value, rt)
++		if !changed {
++			return o
++		}
++		return &ImmutableMap{Value: kv}
++	case *Error:
++		val := rebindObject(o.Value, rt)
++		if val == o.Value {
++			return o
++		}
++		return &Error{Value: val}
++	}
++	return o
++}
++
++func rebindSlice(
++	src []Object,
++	rt *funcRuntime,
++) (dst []Object, changed bool) {
++	for i, o := range src {
++		val := rebindObject(o, rt)
++		if val == o {
++			continue
++		}
++		if !changed {
++			dst = make([]Object, len(src))
++			copy(dst, src)
++			changed = true
++		}
++		dst[i] = val
++	}
++	return
++}
++
++func rebindMap(
++	src map[string]Object,
++	rt *funcRuntime,
++) (dst map[string]Object, changed bool) {
++	for k, o := range src {
++		val := rebindObject(o, rt)
++		if val == o {
++			continue
++		}
++		if !changed {
++			dst = make(map[string]Object, len(src))
++			for mk, mv := range src {
++				dst[mk] = mv
++			}
++			changed = true
++		}
++		dst[k] = val
++	}
++	return
++}
+diff --git a/docs/interoperability.md b/docs/interoperability.md
+index df48ce8..807e4a4 100644
+--- a/docs/interoperability.md
++++ b/docs/interoperability.md
+@@ -20,7 +20,9 @@ your code,
+ [Script Variables](https://godoc.org/github.com/d5/tengo#Variable) to Script,
+ - compile or directly run the script,
+ - retrieve _output_ values from the
+-[Compiled](https://godoc.org/github.com/d5/tengo#Compiled) instance.
++[Compiled](https://godoc.org/github.com/d5/tengo#Compiled) instance,
++- _optionally_ call the _functions_ that the script defines (see
++[Calling Functions](#calling-functions)).
+ 
+ The following is an example where a Tengo script is compiled and run with no
+ input/output variables.
+@@ -104,6 +106,56 @@ Value of the global variables can be replaced using
+ But it will return an error if you try to set the value of un-defined global
+ variables _(e.g. trying to set the value of `x` in the example)_.  
+ 
++### Calling Functions
++
++Functions (and closures) that a script defines can also be called from Go. The
++function values are [CompiledFunction](https://godoc.org/github.com/d5/tengo#CompiledFunction)
++objects, and, they are called with their `Call` function:
++
++```golang
++script := tengo.NewScript([]byte(`
++greeting := "hello"
++greet := func(name) { return greeting + ", " + name }
++`))
++compiled, err := script.Run()
++if err != nil {
++    panic(err)
++}
++
++greet, ok := compiled.Get("greet").Object().(*tengo.CompiledFunction)
++if !ok {
++    panic("'greet' is not a function")
++}
++ret, err := greet.Call(&tengo.String{Value: "gopher"})
++if err != nil {
++    panic(err)
++}
++fmt.Println(ret.String())  // prints "hello, gopher"
++```
++
++A called function is executed with the global variables, the imported modules,
++and, the captured (free) variables of the instance that the function value came
++from. Its runtime errors are returned in the same format as the in-script
++runtime errors _(e.g. `Runtime Error: ... \n\tat (main):1:1`)_ and, the
++returned values can be functions _(closures)_ as well, so, they are callable
++too.
++
++Functions that are nested in arrays/maps can be called the same way after they
++are extracted:
++
++```golang
++fns := compiled.Get("fns").Object().(*tengo.Map)
++fn := fns.Value["add"].(*tengo.CompiledFunction)
++ret, err := fn.Call(&tengo.Int{Value: 1}, &tengo.Int{Value: 2})
++```
++
++Callable values can be moved between compiled instances using
++[Compiled.Set](https://godoc.org/github.com/d5/tengo#Compiled.Set) (or
++[Script.Add](https://godoc.org/github.com/d5/tengo#Script.Add)). The moved
++values _(including the ones that are nested in arrays/maps)_ are re-bound to the
++destination instance, so, they run with the globals of the destination instance
++while keeping their captured variables as they were at the time of the move.
++
+ ### Type Conversion Table
+ 
+ When adding a Variable
+diff --git a/errors.go b/errors.go
+index 8ef610a..c1d235e 100644
+--- a/errors.go
++++ b/errors.go
+@@ -42,6 +42,11 @@ var (
+ 	// ErrNotIndexable is an error where an Object is not indexable.
+ 	ErrNotIndexable = errors.New("not indexable")
+ 
++	// ErrNotCallable is an error where an Object cannot be called. A compiled
++	// function must be bound to a runtime (i.e. it must have been created by
++	// a VM, or, obtained from a Compiled instance) to be callable from Go.
++	ErrNotCallable = errors.New("not callable")
++
+ 	// ErrNotIndexAssignable is an error where an Object is not index
+ 	// assignable.
+ 	ErrNotIndexAssignable = errors.New("not index-assignable")
+diff --git a/objects.go b/objects.go
+index ef9185f..68af391 100644
+--- a/objects.go
++++ b/objects.go
+@@ -576,6 +576,11 @@ type CompiledFunction struct {
+ 	VarArgs       bool
+ 	SourceMap     map[int]parser.Pos
+ 	Free          []*ObjectPtr
++
++	// rt is the execution context that the function value is bound to. It is
++	// set by the VM (or the Compiled instance) that creates the function
++	// value, and, it is required to call the function from Go.
++	rt *funcRuntime
+ }
+ 
+ // TypeName returns the name of the type.
+@@ -601,6 +606,7 @@ func (o *CompiledFunction) Copy() Object {
+ 		NumParameters: o.NumParameters,
+ 		VarArgs:       o.VarArgs,
+ 		Free:          append([]*ObjectPtr{}, o.Free...), // DO NOT Copy() of elements; these are variable pointers
++		rt:            o.rt,
+ 	}
+ }
+ 
+diff --git a/script.go b/script.go
+index d2023c4..7e2ff2a 100644
+--- a/script.go
++++ b/script.go
+@@ -133,12 +133,21 @@ func (s *Script) Compile() (*Compiled, error) {
+ 			return nil, fmt.Errorf("exceeding constant objects limit: %d", cnt)
+ 		}
+ 	}
+-	return &Compiled{
++	compiled := &Compiled{
+ 		globalIndexes: globalIndexes,
+ 		bytecode:      bytecode,
+ 		globals:       globals,
+ 		maxAllocs:     s.maxAllocs,
+-	}, nil
++	}
++	// bind the callable values that were added by the user to this compiled
++	// instance, so, that they can be called from Go as well.
++	rt := compiled.runtime()
++	for idx, g := range globals {
++		if g != nil {
++			globals[idx] = rebindObject(g, rt)
++		}
++	}
++	return compiled, nil
+ }
+ 
+ // Run compiles and runs the scripts. Use returned compiled object to access
+@@ -199,15 +208,27 @@ type Compiled struct {
+ 	bytecode      *Bytecode
+ 	globals       []Object
+ 	maxAllocs     int64
++	funcRuntime   *funcRuntime
+ 	lock          sync.RWMutex
+ }
+ 
++// runtime returns the execution context of the compiled instance. The
++// function values that are created (or, transferred) in the context of this
++// instance are bound to it, and, it's created lazily. Callers must hold the
++// lock (read or write) while calling this function.
++func (c *Compiled) runtime() *funcRuntime {
++	if c.funcRuntime == nil {
++		c.funcRuntime = newFuncRuntime(c.bytecode, c.globals, c.maxAllocs)
++	}
++	return c.funcRuntime
++}
++
+ // Run executes the compiled script in the virtual machine.
+ func (c *Compiled) Run() error {
+ 	c.lock.Lock()
+ 	defer c.lock.Unlock()
+ 
+-	v := NewVM(c.bytecode, c.globals, c.maxAllocs)
++	v := newVM(c.runtime())
+ 	return v.Run()
+ }
+ 
+@@ -216,7 +237,7 @@ func (c *Compiled) RunContext(ctx context.Context) (err error) {
+ 	c.lock.Lock()
+ 	defer c.lock.Unlock()
+ 
+-	v := NewVM(c.bytecode, c.globals, c.maxAllocs)
++	v := newVM(c.runtime())
+ 	ch := make(chan error, 1)
+ 	go func() {
+ 		defer func() {
+@@ -265,10 +286,15 @@ func (c *Compiled) Clone() *Compiled {
+ 		globals:       make([]Object, len(c.globals)),
+ 		maxAllocs:     c.maxAllocs,
+ 	}
+-	// copy global objects
++	clone.funcRuntime = newFuncRuntime(
++		clone.bytecode, clone.globals, clone.maxAllocs)
++
++	// copy global objects; the callable values (including the ones that are
++	// nested in the arrays/maps) must be bound to the clone's runtime, so,
++	// that the clone and the source stay isolated.
+ 	for idx, g := range c.globals {
+ 		if g != nil {
+-			clone.globals[idx] = g.Copy()
++			clone.globals[idx] = rebindObject(g.Copy(), clone.funcRuntime)
+ 		}
+ 	}
+ 	return clone
+@@ -342,6 +368,9 @@ func (c *Compiled) Set(name string, value interface{}) error {
+ 	if !ok {
+ 		return fmt.Errorf("'%s' is not defined", name)
+ 	}
+-	c.globals[idx] = obj
++	// re-bind the callable values (recursively) to this compiled instance,
++	// so, that the transferred values do not use the runtime of the instance
++	// that they came from.
++	c.globals[idx] = rebindObject(obj, c.runtime())
+ 	return nil
+ }
+diff --git a/vm.go b/vm.go
+index 74b7742..4430bca 100644
+--- a/vm.go
++++ b/vm.go
+@@ -32,6 +32,7 @@ type VM struct {
+ 	maxAllocs   int64
+ 	allocs      int64
+ 	err         error
++	rt          *funcRuntime
+ }
+ 
+ // NewVM creates a VM.
+@@ -40,19 +41,22 @@ func NewVM(
+ 	globals []Object,
+ 	maxAllocs int64,
+ ) *VM {
+-	if globals == nil {
+-		globals = make([]Object, GlobalsSize)
+-	}
++	return newVM(newFuncRuntime(bytecode, globals, maxAllocs))
++}
++
++// newVM creates a VM that runs with the given function runtime.
++func newVM(rt *funcRuntime) *VM {
+ 	v := &VM{
+-		constants:   bytecode.Constants,
++		constants:   rt.constants,
+ 		sp:          0,
+-		globals:     globals,
+-		fileSet:     bytecode.FileSet,
++		globals:     rt.globals,
++		fileSet:     rt.fileSet,
+ 		framesIndex: 1,
+ 		ip:          -1,
+-		maxAllocs:   maxAllocs,
++		maxAllocs:   rt.maxAllocs,
++		rt:          rt,
+ 	}
+-	v.frames[0].fn = bytecode.MainFunction
++	v.frames[0].fn = rt.mainFunc
+ 	v.frames[0].ip = -1
+ 	v.curFrame = &v.frames[0]
+ 	v.curInsts = v.curFrame.fn.Instructions
+@@ -772,6 +776,7 @@ func (v *VM) run() {
+ 				VarArgs:       fn.VarArgs,
+ 				SourceMap:     fn.SourceMap,
+ 				Free:          free,
++				rt:            v.rt,
+ 			}
+ 			v.allocs--
+ 			if v.allocs == 0 {

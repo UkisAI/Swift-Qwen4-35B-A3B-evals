@@ -1,0 +1,1440 @@
+diff --git a/README.md b/README.md
+index f7cbc79b..18f307c6 100644
+--- a/README.md
++++ b/README.md
+@@ -143,6 +143,7 @@ editing for your IDE or custom editor
+ * [API](#api)
+   * [Shared Types](#shared-types)
+   * [Y.Doc](#ydoc)
++  * [Map Conflict Detection](#map-conflict-detection)
+   * [Document Updates](#document-updates)
+   * [Relative Positions](#relative-positions)
+   * [Y.UndoManager](#yundomanager)
+@@ -930,6 +931,114 @@ transaction). Emitted before the first transaction.
+   <dd>Emitted after the last transaction is cleaned up.</dd>
+ </dl>
+ 
++### Map Conflict Detection
++
++Yjs merges concurrent writes deterministically - it never loses data. Sometimes
++you want to *know* that two peers wrote to the same map key (e.g.
++`ytype.setAttr(key, value)` or `ytype.deleteAttr(key)`) so that you can warn
++users, reject the change, or show a merge dialog.
++
++`Y.Doc` accepts a `mapConflictPolicy` option that controls this behaviour:
++
++```js
++new Y.Doc({ mapConflictPolicy: 'allow' })
++// 'allow' | 'collect' | 'error' (default: 'allow')
++```
++
++* `'allow'` - (default) no conflict detection. Updates apply as usual.
++* `'collect'` - conflicts are recorded on the document. Read them with
++  `doc.getMapConflicts()` and `doc.getMapConflictSummary()`. Remove them with
++  `doc.clearMapConflicts()`.
++* `'error'` - conflicting map writes throw `Y.MapConflictError`. All detected
++  conflicts are available on `err.conflicts`. Updates are applied *atomically*:
++  a conflicting update is rejected before any of its content is applied, hence
++  updates never apply partially.
++
++A conflict is detected when several writes on the **same key** of the **same
++type** happen within the same transaction / merged update:
++
++```js
++const doc = new Y.Doc({ mapConflictPolicy: 'collect' })
++const map = doc.get('map')
++doc.transact(() => {
++  map.setAttr('key', 'a')
++  map.setAttr('key', 'b') // => set-set conflict
++})
++doc.getMapConflicts() // => [ conflict ]
++doc.getMapConflictSummary()
++// => { byType, byKey, byParent, bySource, count, total }
++```
++
++Conflicts involving Yjs types (e.g. `new Y.Type()`) or subdocs (`new Y.Doc()`)
++are marked as `ambiguous` - they can not be compared deterministically without
++inspecting their content:
++
++```js
++conflict.type // => 'ambiguous'
++conflict.ambiguous // => true
++```
++
++Every conflict has the following shape:
++
++```js
++{
++  // the map key that was written to concurrently
++  key: 'key',
++  // stable identifier of the type that owns the key
++  // ('root:<name>' for root types, 'item:<client>:<clock>' for nested types)
++  parentId: 'root:map',
++  // 'set-set' | 'delete-set' | 'delete-delete' | 'ambiguous'
++  type: 'set-set',
++  // 'set-set' | 'delete-set' | 'delete-delete' - ignoring ambiguity
++  baseType: 'set-set',
++  // true if a Yjs type or a subdoc was written
++  ambiguous: false,
++  // 'local' | 'remote' | 'mixed'
++  source: 'local',
++  count: 2,
++  message: 'Conflicting map writes on key "key" in root:map ..',
++  writes: [{
++    kind: 'set', // 'set' | 'delete'
++    source: 'local', // 'local' | 'remote'
++    client: 1,
++    clock: 0,
++    id: '1:0',
++    value: 'a',
++    ambiguous: false,
++    snapshot: {
++      // a non-empty, human readable description of the write
++      summary: 'set key "key" = "a"'
++    }
++  }],
++  resolution: {
++    // the id of the write that wins
++    winner: '1:1',
++    winnerId: '1:1',
++    winnerIndex: 1,
++    // 'crdt-last-write-wins' - or 'manual-review' if ambiguous
++    strategy: 'crdt-last-write-wins',
++    // false for ambiguous conflicts
++    deterministic: true
++  }
++}
++```
++
++`doc.getMapConflictSummary()` counts the recorded conflicts by type, by key, by
++parent, and by source - and exposes the total number of conflicts:
++
++```js
++const summary = doc.getMapConflictSummary()
++summary.count // => 3
++summary.total // => 3
++summary.byType['set-set'] // => 2
++summary.byKey.key // => 1
++summary.byParent['root:map'] // => 3
++summary.bySource.local // => 3
++```
++
++Writes of the same client are causally ordered. Hence syncing a document that
++overwrote the same key several times does not report conflicts.
++
+ ### Document Updates
+ 
+ Changes on the shared document are encoded into *document updates*. Document
+diff --git a/src/index.js b/src/index.js
+index d81bc5e8..e4d7fe24 100644
+--- a/src/index.js
++++ b/src/index.js
+@@ -2,6 +2,8 @@
+ 
+ export {
+   Doc,
++  MapConflictError,
++  mapConflictPolicies,
+   Transaction,
+   YType as Type,
+   YEvent,
+diff --git a/src/internals.js b/src/internals.js
+index 207a74b7..93ba10a1 100644
+--- a/src/internals.js
++++ b/src/internals.js
+@@ -16,6 +16,7 @@ export * from './utils/updates.js'
+ export * from './utils/YEvent.js'
+ export * from './utils/BlockSet.js'
+ export * from './utils/IdMap.js'
++export * from './utils/MapConflicts.js'
+ export * from './utils/AttributionManager.js'
+ export * from './utils/delta-helpers.js'
+ export * from './utils/meta.js'
+diff --git a/src/structs/Item.js b/src/structs/Item.js
+index 3733348e..8e7a6d2b 100644
+--- a/src/structs/Item.js
++++ b/src/structs/Item.js
+@@ -20,6 +20,8 @@ import {
+   createID,
+   readContentFormat,
+   readContentType,
++  trackMapKeyWrite,
++  withDerivedMapDeletes,
+   addChangedTypeToTransaction,
+   addStructToIdSet,
+   IdSet, StackItem, UpdateDecoderV1, UpdateDecoderV2, UpdateEncoderV1, UpdateEncoderV2, ContentType, ContentDeleted, StructStore, ID, YType, Transaction, // eslint-disable-line
+@@ -441,6 +443,16 @@ export class Item extends AbstractStruct {
+    * @param {number} offset
+    */
+   integrate (transaction, offset) {
++    /**
++     * The item that currently stores the value of this map-key. Captured before any modification so
++     * that conflicting map writes can be detected.
++     *
++     * @type {Item|null}
++     */
++    let previousMapValue = null
++    if (this.parentSub !== null && transaction.doc.mapConflictPolicy !== 'allow') {
++      previousMapValue = /** @type {YType} */ (this.parent)._map.get(this.parentSub) || null
++    }
+     if (offset > 0) {
+       this.id.clock += offset
+       this.left = getItemCleanEnd(transaction, transaction.doc.store, createID(this.id.client, this.id.clock - 1))
+@@ -535,7 +547,8 @@ export class Item extends AbstractStruct {
+         /** @type {YType} */ (this.parent)._map.set(this.parentSub, this)
+         if (this.left !== null) {
+           // this is the current attribute value of parent. delete right
+-          this.left.delete(transaction)
++          const left = this.left
++          withDerivedMapDeletes(transaction, () => left.delete(transaction))
+         }
+       }
+       // adjust length of parent
+@@ -547,9 +560,12 @@ export class Item extends AbstractStruct {
+       this.content.integrate(transaction, this)
+       // add parent to transaction.changed
+       addChangedTypeToTransaction(transaction, /** @type {YType} */ (this.parent), this.parentSub)
++      if (this.parentSub !== null && transaction.doc.mapConflictPolicy !== 'allow') {
++        trackMapKeyWrite(transaction, /** @type {YType} */ (this.parent), this.parentSub, 'set', this, previousMapValue)
++      }
+       if ((/** @type {YType} */ (this.parent)._item !== null && /** @type {YType} */ (this.parent)._item.deleted) || (this.parentSub !== null && this.right !== null)) {
+         // delete if parent is deleted or if this is not the current attribute value of parent
+-        this.delete(transaction)
++        withDerivedMapDeletes(transaction, () => this.delete(transaction))
+       }
+     } else {
+       // parent is not defined. Integrate GC struct instead
+@@ -648,6 +664,9 @@ export class Item extends AbstractStruct {
+       this.markDeleted()
+       addToIdSet(transaction.deleteSet, this.id.client, this.id.clock, this.length)
+       addChangedTypeToTransaction(transaction, parent, this.parentSub)
++      if (this.parentSub !== null && transaction.doc.mapConflictPolicy !== 'allow') {
++        trackMapKeyWrite(transaction, /** @type {YType} */ (parent), this.parentSub, 'delete', this)
++      }
+       this.content.delete(transaction)
+     }
+   }
+diff --git a/src/utils/Doc.js b/src/utils/Doc.js
+index 4e8edf5e..5bce33d9 100644
+--- a/src/utils/Doc.js
++++ b/src/utils/Doc.js
+@@ -6,6 +6,8 @@ import {
+   StructStore,
+   transact,
+   applyUpdate,
++  normalizeMapConflictPolicy,
++  getMapConflictSummary as computeMapConflictSummary,
+   ContentDoc, Item, Transaction, // eslint-disable-line
+   encodeStateAsUpdate
+ } from '../internals.js'
+@@ -31,6 +33,14 @@ export const generateNewClientId = random.uint32
+  * @property {boolean} [DocOpts.isSuggestionDoc] Set to true if this document merely suggests
+  * changes. If this flag is not set in a suggestion document, automatic formatting changes will be
+  * displayed as suggestions, which might not be intended.
++ * @property {import('./MapConflicts.js').MapConflictPolicy} [DocOpts.mapConflictPolicy='allow'] Strategy for detecting conflicting
++ * Y.Map-style writes on the same key (e.g. two writes or a delete and a write on the same key within
++ * the same transaction / merged update).
++ * - `'allow'` (default): conflicts are neither detected nor collected.
++ * - `'collect'`: conflicts are recorded and can be read using `ydoc.getMapConflicts()` and
++ *   `ydoc.getMapConflictSummary()`.
++ * - `'error'`: conflicting map writes throw a `MapConflictError` (exposing `err.conflicts`). Updates
++ *   are applied atomically - they never apply partially.
+  */
+ 
+ /**
+@@ -57,10 +67,29 @@ export class Doc extends ObservableV2 {
+   /**
+    * @param {DocOpts} opts configuration
+    */
+-  constructor ({ guid = random.uuidv4(), collectionid = null, gc = true, gcFilter = () => true, meta = null, autoLoad = false, shouldLoad = true, isSuggestionDoc = false } = {}) {
++  constructor ({ guid = random.uuidv4(), collectionid = null, gc = true, gcFilter = () => true, meta = null, autoLoad = false, shouldLoad = true, isSuggestionDoc = false, mapConflictPolicy = 'allow' } = {}) {
+     super()
+     this.gc = gc
+     this.gcFilter = gcFilter
++    /**
++     * The strategy that is used to detect conflicting Y.Map-style writes on the same key.
++     *
++     * @type {import('./MapConflicts.js').MapConflictPolicy}
++     */
++    this.mapConflictPolicy = normalizeMapConflictPolicy(mapConflictPolicy)
++    /**
++     * All map conflicts that were detected on this document (`mapConflictPolicy: 'collect' | 'error'`).
++     *
++     * @type {Array<import('./MapConflicts.js').MapConflict>}
++     */
++    this._mapConflicts = []
++    /**
++     * Whether this document is currently used to "dry-run" an update (see
++     * `checkUpdateForMapConflicts`).
++     *
++     * @type {boolean}
++     */
++    this._mapConflictDryRun = false
+     this.clientID = generateNewClientId()
+     this.guid = guid
+     this.collectionid = collectionid
+@@ -228,6 +257,39 @@ export class Doc extends ObservableV2 {
+     return doc
+   }
+ 
++  /**
++   * All map conflicts that were detected on this document.
++   *
++   * Conflicts are only detected if this document was created with
++   * `new Y.Doc({ mapConflictPolicy: 'collect' | 'error' })`.
++   *
++   * @returns {Array<import('./MapConflicts.js').MapConflict>}
++   */
++  getMapConflicts () {
++    return this._mapConflicts.slice()
++  }
++
++  /**
++   * A summary of all map conflicts that were detected on this document.
++   *
++   * The summary contains `byType`, `byKey`, `byParent` and `bySource` - each of them is a plain
++   * object that maps a string to the number of conflicts - as well as `count` / `total`.
++   *
++   * @returns {import('./MapConflicts.js').MapConflictSummary}
++   */
++  getMapConflictSummary () {
++    return computeMapConflictSummary(this._mapConflicts)
++  }
++
++  /**
++   * Forget all map conflicts that were detected on this document.
++   *
++   * @returns {void}
++   */
++  clearMapConflicts () {
++    this._mapConflicts = []
++  }
++
+   /**
+    * Emit `destroy` event and unregister all event handlers.
+    */
+diff --git a/src/utils/MapConflicts.js b/src/utils/MapConflicts.js
+new file mode 100644
+index 00000000..ead527d9
+--- /dev/null
++++ b/src/utils/MapConflicts.js
+@@ -0,0 +1,678 @@
++/**
++ * @module MapConflicts
++ *
++ * Strict, deterministic conflict detection for Y.Map-style key writes (in yjs v14 these are the
++ * "attribute" / `parentSub` writes of a {@link YType}).
++ *
++ * A `Doc` can be configured with `new Y.Doc({ mapConflictPolicy: 'allow' | 'collect' | 'error' })`:
++ *
++ * - `allow` (default): No conflict detection is performed. Updates apply as usual.
++ * - `collect`: Conflicts are recorded on the document and can be read using
++ *   `ydoc.getMapConflicts()` / `ydoc.getMapConflictSummary()`.
++ * - `error`: Conflicting map writes throw a {@link MapConflictError} (which exposes
++ *   `err.conflicts`). Updates are applied atomically - i.e. they never apply partially.
++ */
++
++import {
++  Doc,
++  YType,
++  ContentDeleted,
++  applyUpdateV2,
++  encodeStateAsUpdateV2,
++  UpdateDecoderV2,
++  findRootTypeKey,
++  getState,
++  Item, Transaction // eslint-disable-line
++} from '../internals.js'
++
++/**
++ * The map conflict policy of a {@link Doc}.
++ *
++ * - `allow`: Don't detect conflicts (default).
++ * - `collect`: Record conflicts on the document (`ydoc.getMapConflicts()`).
++ * - `error`: Throw a {@link MapConflictError} on conflicting map writes.
++ *
++ * @typedef {'allow'|'collect'|'error'} MapConflictPolicy
++ */
++
++/**
++ * @typedef {Object} MapConflictWriteSnapshot
++ * @property {'set'|'delete'} MapConflictWriteSnapshot.kind
++ * @property {'local'|'remote'} MapConflictWriteSnapshot.source
++ * @property {number} MapConflictWriteSnapshot.client
++ * @property {number} MapConflictWriteSnapshot.clock
++ * @property {string} MapConflictWriteSnapshot.id
++ * @property {string} MapConflictWriteSnapshot.key
++ * @property {string} MapConflictWriteSnapshot.parentId
++ * @property {any} MapConflictWriteSnapshot.value
++ * @property {string} MapConflictWriteSnapshot.summary A human readable, non-empty description of the write.
++ */
++
++/**
++ * A single (map-key) write that contributes to a conflict.
++ *
++ * @typedef {Object} MapConflictWrite
++ * @property {'set'|'delete'} MapConflictWrite.kind
++ * @property {'local'|'remote'} MapConflictWrite.source
++ * @property {number} MapConflictWrite.client
++ * @property {number} MapConflictWrite.clock
++ * @property {string} MapConflictWrite.id
++ * @property {string} MapConflictWrite.key
++ * @property {string} MapConflictWrite.parentId
++ * @property {any} MapConflictWrite.value
++ * @property {boolean} MapConflictWrite.ambiguous
++ * @property {MapConflictWriteSnapshot} MapConflictWrite.snapshot
++ */
++
++/**
++ * @typedef {Object} MapConflictResolution
++ * @property {string|null} MapConflictResolution.winner The id of the write that wins.
++ * @property {string|null} MapConflictResolution.winnerId
++ * @property {number} MapConflictResolution.winnerIndex
++ * @property {string} MapConflictResolution.strategy
++ * @property {boolean} MapConflictResolution.deterministic
++ */
++
++/**
++ * @typedef {Object} MapConflict
++ * @property {string} MapConflict.key
++ * @property {string} MapConflict.parentId
++ * @property {string} MapConflict.type
++ * @property {string} MapConflict.baseType
++ * @property {boolean} MapConflict.ambiguous
++ * @property {'local'|'remote'|'mixed'} MapConflict.source
++ * @property {number} MapConflict.count
++ * @property {string} MapConflict.message
++ * @property {Array<MapConflictWrite>} MapConflict.writes
++ * @property {MapConflictResolution} MapConflict.resolution
++ */
++
++/**
++ * @typedef {Object} MapConflictSummary
++ * @property {Object<string,number>} MapConflictSummary.byType
++ * @property {Object<string,number>} MapConflictSummary.byKey
++ * @property {Object<string,number>} MapConflictSummary.byParent
++ * @property {Object<string,number>} MapConflictSummary.bySource
++ * @property {number} MapConflictSummary.count
++ * @property {number} MapConflictSummary.total
++ */
++
++/**
++ * Internal bookkeeping for the map-writes of a single (parent, key) pair within a transaction.
++ *
++ * @typedef {Object} MapConflictWriteEntry
++ * @property {YType|null} MapConflictWriteEntry.parent
++ * @property {string} MapConflictWriteEntry.key
++ * @property {string} MapConflictWriteEntry.parentId
++ * @property {Array<MapConflictWrite>} MapConflictWriteEntry.writes
++ * @property {MapConflict|null} MapConflictWriteEntry.conflict
++ * @property {MapConflictWrite|null} MapConflictWriteEntry.lastWrite
++ */
++
++/**
++ * Valid values for `ydoc.mapConflictPolicy`.
++ *
++ * @type {Array<MapConflictPolicy>}
++ */
++export const mapConflictPolicies = ['allow', 'collect', 'error']
++
++/**
++ * Normalize a `mapConflictPolicy` option. Unknown values are treated as `'allow'`.
++ *
++ * @param {any} policy
++ * @returns {MapConflictPolicy}
++ */
++export const normalizeMapConflictPolicy = policy =>
++  policy === 'collect' || policy === 'error' ? policy : 'allow'
++
++/**
++ * The error that is thrown when conflicting map writes are detected and
++ * `ydoc.mapConflictPolicy === 'error'`.
++ *
++ * All detected conflicts are available on `err.conflicts`.
++ */
++export class MapConflictError extends Error {
++  /**
++   * @param {Array<MapConflict>} conflicts
++   * @param {string} [message]
++   */
++  constructor (conflicts, message) {
++    super(message != null ? message : MapConflictError.createMessage(conflicts))
++    this.name = 'MapConflictError'
++    /**
++     * The conflicts that have been detected.
++     *
++     * @type {Array<MapConflict>}
++     */
++    this.conflicts = conflicts
++  }
++
++  /**
++   * @param {Array<MapConflict>} conflicts
++   * @returns {string}
++   */
++  static createMessage (conflicts) {
++    const n = conflicts.length
++    if (n === 0) {
++      return 'Conflicting map writes detected'
++    }
++    return `Conflicting map writes detected (${n} conflict${n === 1 ? '' : 's'}). First conflict: ${conflicts[0].message}`
++  }
++}
++
++/**
++ * Cache for the parent-ids computed by {@link getMapConflictParentId}.
++ *
++ * @type {WeakMap<YType,string>}
++ */
++const mapConflictParentIdCache = new WeakMap()
++
++/**
++ * Create a stable string identifier for a YType.
++ *
++ * Root types are identified by their root-name, nested types by the id of the item that
++ * integrates them. Hence the identifier is stable across documents - two documents that sync the
++ * same content report the same `parentId`.
++ *
++ * @param {YType} parent
++ * @returns {string}
++ */
++export const getMapConflictParentId = parent => {
++  const cached = mapConflictParentIdCache.get(parent)
++  if (cached != null) {
++    return cached
++  }
++  let id = 'unknown'
++  try {
++    if (parent._item === null) {
++      id = `root:${findRootTypeKey(parent)}`
++    } else {
++      const item = /** @type {Item} */ (parent._item)
++      id = `item:${item.id.client}:${item.id.clock}`
++    }
++  } catch (e) {
++    id = 'unknown'
++  }
++  if (id !== 'unknown') {
++    mapConflictParentIdCache.set(parent, id)
++  }
++  return id
++}
++
++/**
++ * @param {{ client: number, clock: number }} id
++ * @returns {string}
++ */
++export const mapItemIdToString = id => `${id.client}:${id.clock}`
++
++/**
++ * Whether a value is a Yjs type or a subdocument. Such values can not be compared
++ * deterministically without inspecting their content - hence conflicts involving them are
++ * marked as `ambiguous`.
++ *
++ * @param {any} value
++ * @returns {boolean}
++ */
++export const isAmbiguousMapValue = value => value instanceof YType || value instanceof Doc
++
++/**
++ * Create a human readable representation of a value. Used to create `snapshot.summary` strings.
++ *
++ * @param {any} value
++ * @returns {string}
++ */
++export const summarizeMapValue = value => {
++  if (value === undefined) {
++    return 'undefined'
++  }
++  if (value === null) {
++    return 'null'
++  }
++  if (typeof value === 'string') {
++    return value.length > 32 ? `"${value.slice(0, 29)}..."` : `"${value}"`
++  }
++  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
++    return `${value}`
++  }
++  if (value instanceof Doc) {
++    return `subdoc(${value.guid})`
++  }
++  if (value instanceof YType) {
++    return `ytype(${value.name != null ? value.name : 'anonymous'})`
++  }
++  if (value instanceof Uint8Array) {
++    return `binary(${value.byteLength})`
++  }
++  if (value instanceof Date) {
++    return `date(${value.toISOString()})`
++  }
++  if (Array.isArray(value)) {
++    return `array(${value.length})`
++  }
++  try {
++    const s = `${value}`
++    return s.length > 48 ? `${s.slice(0, 45)}...` : s
++  } catch (e) {
++    return 'object'
++  }
++}
++
++/**
++ * Compute the value and a description of the value that an item writes.
++ *
++ * @param {Item} item
++ * @returns {{ value: any, description: string }}
++ */
++const describeItem = item => {
++  const content = /** @type {any} */ (item.content)
++  if (item.deleted || content.constructor === ContentDeleted || typeof content.getContent !== 'function') {
++    return { value: undefined, description: 'delete' }
++  }
++  const c = content.getContent()
++  const value = c[c.length - 1]
++  return { value, description: summarizeMapValue(value) }
++}
++
++/**
++ * @param {{ client: number, clock: number }} id
++ * @param {'local'|'remote'} source
++ * @param {string} key
++ * @param {string} parentId
++ * @param {'set'|'delete'} kind
++ * @param {any} value
++ * @param {string} description
++ * @returns {MapConflictWrite}
++ */
++const createWrite = (id, source, key, parentId, kind, value, description) => ({
++  kind,
++  source,
++  client: id.client,
++  clock: id.clock,
++  id: mapItemIdToString(id),
++  key,
++  parentId,
++  value,
++  ambiguous: isAmbiguousMapValue(value),
++  snapshot: {
++    kind,
++    source,
++    client: id.client,
++    clock: id.clock,
++    id: mapItemIdToString(id),
++    key,
++    parentId,
++    value,
++    summary: `${kind === 'delete' ? 'delete' : 'set'} key "${key}"${kind === 'delete' ? '' : ` = ${description}`}`
++  }
++})
++
++/**
++ * @param {Array<string>} kinds
++ * @returns {string}
++ */
++const conflictTypeFromKinds = kinds => {
++  /**
++   * @type {Object<string,number>}
++   */
++  const counts = { delete: 0, set: 0 }
++  for (const k of kinds) {
++    counts[k] = (counts[k] || 0) + 1
++  }
++  // e.g. 'set-set', 'delete-set', 'delete-delete'
++  const parts = []
++  const nDeletes = Math.min(counts.delete, 2)
++  const nSets = Math.min(counts.set, 2)
++  for (let i = 0; i < nDeletes; i++) {
++    parts.push('delete')
++  }
++  for (let i = 0; i < nSets; i++) {
++    parts.push('set')
++  }
++  return parts.join('-')
++}
++
++/**
++ * Compute how yjs resolves the conflict. Yjs always resolves map conflicts deterministically
++ * (last-write-wins by item-id). Conflicts that involve Yjs types or subdocs are `ambiguous` -
++ * they are resolved by yjs, but the *meaning* of the resolution requires manual review.
++ *
++ * @param {MapConflictWriteEntry} entry
++ * @returns {MapConflictResolution}
++ */
++const computeResolution = entry => {
++  const { writes } = entry
++  /**
++   * @type {Array<MapConflictWrite>}
++   */
++  const sets = writes.filter(w => w.kind === 'set')
++  /**
++   * @type {MapConflictWrite|null}
++   */
++  let winner = null
++  if (sets.length > 0) {
++    // the value that is currently stored for the key always wins
++    const curr = entry.parent != null ? entry.parent._map.get(entry.key) : undefined
++    const currId = curr != null ? mapItemIdToString(curr.id) : null
++    winner = currId != null ? sets.find(w => w.id === currId) || null : null
++    if (winner == null) {
++      // the highest id wins
++      winner = sets[0]
++      for (let i = 1; i < sets.length; i++) {
++        if (sets[i].client > winner.client || (sets[i].client === winner.client && sets[i].clock > winner.clock)) {
++          winner = sets[i]
++        }
++      }
++    }
++  } else if (writes.length > 0) {
++    winner = writes[writes.length - 1]
++  }
++  const ambiguous = writes.some(w => w.ambiguous)
++  return {
++    winner: winner != null ? winner.id : null,
++    winnerId: winner != null ? winner.id : null,
++    winnerIndex: winner != null ? writes.indexOf(winner) : -1,
++    strategy: ambiguous ? 'manual-review' : 'crdt-last-write-wins',
++    deterministic: !ambiguous
++  }
++}
++
++/**
++ * Create (or refresh) the conflict object of a set of conflicting writes.
++ *
++ * The conflict object is created once and mutated while further conflicting writes are recorded -
++ * hence `ydoc.getMapConflicts()` always refers to the most recent state of the conflict.
++ *
++ * @param {MapConflictWriteEntry} entry
++ * @returns {MapConflict}
++ */
++export const createMapConflict = entry => {
++  const { writes } = entry
++  const ambiguous = writes.some(w => w.ambiguous)
++  const baseType = conflictTypeFromKinds(writes.map(w => w.kind))
++  const resolution = computeResolution(entry)
++  const source = writes.some(w => w.source === 'local')
++    ? (writes.some(w => w.source === 'remote') ? 'mixed' : 'local')
++    : 'remote'
++  const message = `Conflicting map writes on key "${entry.key}" in ${entry.parentId} (${baseType}, ${source}): ` +
++    writes.map(w => `${w.source} ${w.kind} ${w.snapshot.summary} [${w.id}]`).join(' | ') +
++    (ambiguous ? ' - ambiguous: conflicting Yjs types or subdocs' : '') +
++    ` - resolved by ${resolution.strategy} (winner: ${resolution.winner})`
++  const conflict = entry.conflict ?? {
++    key: entry.key,
++    parentId: entry.parentId,
++    type: baseType,
++    /** the type of conflict, ignoring the ambiguity of the written values - e.g. `set-set` */
++    baseType,
++    ambiguous: false,
++    source,
++    count: writes.length,
++    writes,
++    resolution,
++    message: ''
++  }
++  conflict.key = entry.key
++  conflict.parentId = entry.parentId
++  conflict.type = ambiguous ? 'ambiguous' : baseType
++  conflict.baseType = baseType
++  conflict.ambiguous = ambiguous
++  conflict.source = source
++  conflict.count = writes.length
++  conflict.writes = writes
++  conflict.resolution = resolution
++  conflict.message = message
++  entry.conflict = conflict
++  return conflict
++}
++
++/**
++ * Record a map write for a (parent, key) pair. Creates / refreshes the conflict and throws if
++ * `mapConflictPolicy === 'error'`.
++ *
++ * @param {Transaction} transaction
++ * @param {MapConflictWriteEntry} entry
++ * @param {MapConflictWrite} write
++ */
++const pushWrite = (transaction, entry, write) => {
++  const doc = transaction.doc
++  if (write.kind === 'delete' && entry.writes.some(w => w.kind === 'set' && w.id === write.id)) {
++    // This delete is a side-effect of another write on the same key that was performed within this
++    // transaction (the previous value of the key is deleted). It is not a conflicting operation.
++    return
++  }
++  entry.writes.push(write)
++  entry.lastWrite = write
++  if (entry.writes.length > 1 && !(transaction.local === false && entry.writes.every(w => w.client === write.client))) {
++    // Note: writes of the same client are causally ordered. Hence a remote update that only contains
++    // writes of a single client can never conflict with itself.
++    createMapConflict(entry)
++    const conflict = /** @type {MapConflict} */ (entry.conflict)
++    if (!doc._mapConflicts.includes(conflict)) {
++      doc._mapConflicts.push(conflict)
++    }
++    if (doc.mapConflictPolicy === 'error') {
++      throw new MapConflictError(doc._mapConflicts)
++    }
++  }
++}
++
++/**
++ * Record the write that a (parent, key) pair had *before* the current transaction modified it.
++ *
++ * This detects conflicts between an incoming update and the state that the document already knows
++ * about (`source: 'mixed'`). It is intentionally only performed for remote updates - and only if
++ * the previous write was created by another client (writes of the same client are causally
++ * ordered and hence not conflicting).
++ *
++ * @param {Transaction} transaction
++ * @param {MapConflictWriteEntry} entry
++ * @param {Item} item
++ * @param {'set'|'delete'} kind
++ * @param {Item|null} [previousItem] The item that stored the value of the key before this write.
++ */
++const seedPreviousWrite = (transaction, entry, item, kind, previousItem) => {
++  if (transaction.local || kind !== 'set') {
++    return
++  }
++  const parent = entry.parent
++  const doc = transaction.doc
++  if (parent == null) {
++    return
++  }
++  const curr = previousItem ?? parent._map.get(entry.key)
++  if (curr == null || curr.id.client === item.id.client) {
++    return
++  }
++  // items that were created within this transaction are already recorded
++  if (transaction.insertSet.hasId(curr.id)) {
++    return
++  }
++  const isSet = !curr.deleted
++  const { value, description } = describeItem(curr)
++  pushWrite(transaction, entry, createWrite(
++    curr.id,
++    curr.id.client === doc.clientID ? 'local' : 'remote',
++    entry.key,
++    entry.parentId,
++    isSet ? 'set' : 'delete',
++    isSet ? value : undefined,
++    description
++  ))
++}
++
++/**
++ * Execute `f` and mark all map-key deletes that happen while `f` is executed as "derived". Derived
++ * deletes are side-effects of another write on the same key (e.g. the previous value of a key is
++ * deleted when a new value is written) - they are never reported as conflicting operations.
++ *
++ * @param {Transaction} transaction
++ * @param {() => void} f
++ */
++export const withDerivedMapDeletes = (transaction, f) => {
++  transaction._derivedMapDeletes++
++  try {
++    f()
++  } finally {
++    transaction._derivedMapDeletes--
++  }
++}
++
++/**
++ * Record a Y.Map-style key write on the transaction and detect conflicting writes.
++ *
++ * This is called when an item that writes to a map-key is integrated, and when a map-key item is
++ * deleted.
++ *
++ * @param {Transaction} transaction
++ * @param {YType} parent
++ * @param {string} key
++ * @param {'set'|'delete'} kind
++ * @param {Item} item
++ * @param {Item|null} [previousItem] The item that stored the value of the key before this write
++ * (must be captured *before* the write is applied).
++ *
++ * @returns {void}
++ */
++export const trackMapKeyWrite = (transaction, parent, key, kind, item, previousItem = null) => {
++  const doc = transaction.doc
++  if (doc.mapConflictPolicy === 'allow') {
++    return
++  }
++  if (kind === 'delete' && transaction._derivedMapDeletes > 0) {
++    // This delete is a side-effect of another (map-)write - it is not a conflicting operation.
++    return
++  }
++  if (kind === 'set' && /** @type {any} */ (item.content).constructor === ContentDeleted) {
++    // an item with deleted content is a tombstone - it describes a delete
++    kind = 'delete'
++  }
++  const parentId = getMapConflictParentId(parent)
++  const mapKey = `${parentId}\u0000${key}`
++  const mapWrites = transaction._mapWrites ?? (transaction._mapWrites = new Map())
++  let entry = mapWrites.get(mapKey)
++  if (entry == null) {
++    entry = { parent, key, parentId, writes: [], conflict: null, lastWrite: null }
++    mapWrites.set(mapKey, entry)
++    seedPreviousWrite(transaction, entry, item, kind, previousItem)
++  }
++  const { value, description } = describeItem(item)
++  pushWrite(transaction, entry, createWrite(
++    item.id,
++    transaction.local ? 'local' : 'remote',
++    key,
++    parentId,
++    kind,
++    kind === 'set' ? value : undefined,
++    description
++  ))
++}
++
++/**
++ * This is called *before* a local map write is applied. In `error` mode this throws a
++ * {@link MapConflictError} before the write is applied - hence the conflicting write is never
++ * applied.
++ *
++ * @param {Transaction} transaction
++ * @param {YType} parent
++ * @param {string} key
++ * @param {'set'|'delete'} kind
++ * @param {any} value
++ *
++ * @returns {void}
++ */
++export const assertNoMapConflict = (transaction, parent, key, kind, value) => {
++  const doc = transaction.doc
++  if (doc.mapConflictPolicy !== 'error') {
++    return
++  }
++  const parentId = getMapConflictParentId(parent)
++  const entry = transaction._mapWrites != null ? transaction._mapWrites.get(`${parentId}\u0000${key}`) : undefined
++  if (entry == null || entry.writes.length === 0) {
++    return
++  }
++  // simulate the write that is about to be applied
++  const id = { client: doc.clientID, clock: getState(doc.store, doc.clientID) }
++  const simulated = { parent: entry.parent, key: entry.key, parentId: entry.parentId, writes: entry.writes.concat([]), conflict: entry.conflict, lastWrite: null }
++  pushWrite(transaction, simulated, createWrite(
++    id,
++    'local',
++    key,
++    parentId,
++    kind,
++    value,
++    summarizeMapValue(value)
++  ))
++}
++
++/**
++ * Compute a summary of all conflicts that were recorded on `ydoc`.
++ *
++ * @param {Array<MapConflict>} conflicts
++ * @returns {MapConflictSummary}
++ */
++export const getMapConflictSummary = conflicts => {
++  /**
++   * @type {Object<string,number>}
++   */
++  const byType = {}
++  /**
++   * @type {Object<string,number>}
++   */
++  const byKey = {}
++  /**
++   * @type {Object<string,number>}
++   */
++  const byParent = {}
++  /**
++   * @type {Object<string,number>}
++   */
++  const bySource = {}
++  for (let i = 0; i < conflicts.length; i++) {
++    const c = conflicts[i]
++    byType[c.type] = (byType[c.type] || 0) + 1
++    byKey[c.key] = (byKey[c.key] || 0) + 1
++    byParent[c.parentId] = (byParent[c.parentId] || 0) + 1
++    bySource[c.source] = (bySource[c.source] || 0) + 1
++  }
++  return {
++    byType,
++    byKey,
++    byParent,
++    bySource,
++    count: conflicts.length,
++    total: conflicts.length
++  }
++}
++
++/**
++ * Verify - before an update is applied to `ydoc` - that applying the update does not create
++ * conflicting map writes. This is performed on a scratch document that mirrors the current state
++ * of `ydoc`. Hence conflicting updates never apply partially to `ydoc`.
++ *
++ * Throws a {@link MapConflictError} if the update contains conflicting map writes.
++ *
++ * @param {Doc} ydoc
++ * @param {Uint8Array} update
++ * @param {any} YDecoder
++ *
++ * @returns {void}
++ */
++export const checkUpdateForMapConflicts = (ydoc, update, YDecoder) => {
++  const scratch = new Doc({ mapConflictPolicy: 'allow', gc: false })
++  // prevent nested dry-runs
++  scratch._mapConflictDryRun = true
++  try {
++    applyUpdateV2(scratch, encodeStateAsUpdateV2(ydoc), null, UpdateDecoderV2)
++    scratch.mapConflictPolicy = 'error'
++    applyUpdateV2(scratch, update, null, YDecoder)
++  } catch (err) {
++    if (err instanceof MapConflictError) {
++      // report the conflicts on the original document as well
++      for (const c of err.conflicts) {
++        if (!ydoc._mapConflicts.includes(c)) {
++          ydoc._mapConflicts.push(c)
++        }
++      }
++    }
++    throw err
++  }
++}
+diff --git a/src/utils/Transaction.js b/src/utils/Transaction.js
+index d1a3a4e7..65dd0a06 100644
+--- a/src/utils/Transaction.js
++++ b/src/utils/Transaction.js
+@@ -129,6 +129,20 @@ export class Transaction {
+      * @type {boolean}
+      */
+     this._needFormattingCleanup = false
++    /**
++     * Map-writes that happened in this transaction, keyed by `${parentId}\u0000${key}`.
++     * Only used if `doc.mapConflictPolicy !== 'allow'`.
++     *
++     * @type {Map<string,import('./MapConflicts.js').MapConflictWriteEntry>|null}
++     */
++    this._mapWrites = null
++    /**
++     * Counts how many map-key deletes are currently "derived" (a side-effect of another write on the
++     * same key). Derived deletes are never reported as conflicting operations.
++     *
++     * @type {number}
++     */
++    this._derivedMapDeletes = 0
+     this._done = false
+   }
+ 
+diff --git a/src/utils/encoding.js b/src/utils/encoding.js
+index 1cb6bf25..85bab5a5 100644
+--- a/src/utils/encoding.js
++++ b/src/utils/encoding.js
+@@ -34,6 +34,7 @@ import {
+   diffUpdateV2,
+   convertUpdateFormatV2ToV1,
+   readBlockSet,
++  checkUpdateForMapConflicts,
+   createIdSet,
+   BlockSet, IdSet, IdSetDecoderV2, Doc, Transaction, GC, Item, StructStore, // eslint-disable-line
+   createID,
+@@ -452,6 +453,10 @@ export const readUpdate = (decoder, ydoc, transactionOrigin) => readUpdateV2(dec
+  * @function
+  */
+ export const applyUpdateV2 = (ydoc, update, transactionOrigin, YDecoder = UpdateDecoderV2) => {
++  if (ydoc.mapConflictPolicy === 'error' && ydoc._mapConflictDryRun !== true) {
++    // detect conflicts *before* applying the update, so that conflicting updates never apply partially
++    checkUpdateForMapConflicts(ydoc, update, YDecoder)
++  }
+   const decoder = decoding.createDecoder(update)
+   readUpdateV2(decoder, ydoc, transactionOrigin, new YDecoder(decoder))
+ }
+diff --git a/src/ytype.js b/src/ytype.js
+index b90f4faa..13961922 100644
+--- a/src/ytype.js
++++ b/src/ytype.js
+@@ -19,6 +19,7 @@ import {
+   getItemCleanStart,
+   noAttributionsManager,
+   transact,
++  assertNoMapConflict,
+   ContentDoc, UpdateEncoderV1, UpdateEncoderV2, Doc, Snapshot, Transaction, EventHandler, YEvent, Item, createAttributionFromAttributionItems, AbstractAttributionManager // eslint-disable-line
+ } from './internals.js'
+ 
+@@ -1738,6 +1739,7 @@ export const typeListDelete = (transaction, parent, index, length) => {
+  * @function
+  */
+ export const typeMapDelete = (transaction, parent, key) => {
++  assertNoMapConflict(transaction, /** @type {YType} */ (parent), key, 'delete', undefined)
+   const c = parent._map.get(key)
+   if (c !== undefined) {
+     c.delete(transaction)
+@@ -1754,6 +1756,7 @@ export const typeMapDelete = (transaction, parent, key) => {
+  * @function
+  */
+ export const typeMapSet = (transaction, parent, key, value) => {
++  assertNoMapConflict(transaction, /** @type {YType} */ (parent), key, 'set', value)
+   const left = parent._map.get(key) || null
+   const doc = transaction.doc
+   const ownClientId = doc.clientID
+diff --git a/tests/index.js b/tests/index.js
+index 83b536e0..d81ec167 100644
+--- a/tests/index.js
++++ b/tests/index.js
+@@ -15,6 +15,7 @@ import * as idset from './IdSet.tests.js'
+ import * as idmap from './IdMap.tests.js'
+ import * as attribution from './attribution.tests.js'
+ import * as delta from './delta.tests.js'
++import * as mapConflicts from './map-conflicts.tests.js'
+ 
+ import { runTests } from 'lib0/testing'
+ import { isBrowser, isNode } from 'lib0/environment'
+@@ -25,7 +26,7 @@ if (isBrowser) {
+ }
+ 
+ const tests = {
+-  doc, map, array, text, xml, encoding, undoredo, compatibility, snapshot, updates, relativePositions, idset, idmap, attribution, delta
++  doc, map, array, text, xml, encoding, undoredo, compatibility, snapshot, updates, relativePositions, idset, idmap, attribution, delta, mapConflicts
+ }
+ 
+ const run = async () => {
+diff --git a/tests/map-conflicts.tests.js b/tests/map-conflicts.tests.js
+new file mode 100644
+index 00000000..40d1bbbc
+--- /dev/null
++++ b/tests/map-conflicts.tests.js
+@@ -0,0 +1,338 @@
++import * as Y from '../src/index.js'
++import * as t from 'lib0/testing'
++
++/**
++ * @param {t.TestCase} _tc
++ * @param {any} _policy
++ * @param {Array<(map: Y.Type) => void>} _ops
++ */
++const expectConflicts = (_tc, _policy, _ops) => {
++  const doc = new Y.Doc({ mapConflictPolicy: _policy })
++  const map = doc.get('map')
++  doc.transact(() => _ops.forEach(op => op(map)))
++  return doc
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testMapConflictAllowIsDefault = _tc => {
++  t.compare(new Y.Doc().mapConflictPolicy, 'allow')
++  t.compare(new Y.Doc({ mapConflictPolicy: 'allow' }).mapConflictPolicy, 'allow')
++  t.compare(new Y.Doc({ mapConflictPolicy: 'collect' }).mapConflictPolicy, 'collect')
++  t.compare(new Y.Doc({ mapConflictPolicy: 'error' }).mapConflictPolicy, 'error')
++  // 'allow' neither blocks nor collects
++  const doc = expectConflicts(_tc, 'allow', [
++    map => map.setAttr('key', 'a'),
++    map => map.setAttr('key', 'b')
++  ])
++  t.compare(doc.getMapConflicts().length, 0)
++  t.compare(doc.getMapConflictSummary().count, 0)
++  t.compare(doc.get('map').getAttr('key'), 'b')
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testMapConflictCollectSetSet = _tc => {
++  const doc = expectConflicts(_tc, 'collect', [
++    map => map.setAttr('key', 'a'),
++    map => map.setAttr('key', 'b')
++  ])
++  const conflicts = doc.getMapConflicts()
++  t.compare(conflicts.length, 1)
++  const conflict = conflicts[0]
++  t.compare(conflict.key, 'key')
++  t.compare(conflict.parentId, 'root:map')
++  t.compare(conflict.type, 'set-set')
++  t.compare(conflict.ambiguous, false)
++  t.compare(conflict.source, 'local')
++  t.assert(typeof conflict.message === 'string' && conflict.message.length > 0, 'conflict must have a message')
++  t.assert(conflict.writes.length === 2, 'conflict must describe all writes')
++  conflict.writes.forEach(w => t.assert(typeof w.snapshot.summary === 'string' && w.snapshot.summary.length > 0, 'write snapshots must have a summary'))
++  t.compare(typeof conflict.resolution.winner, 'string')
++  t.compare(typeof conflict.resolution.strategy, 'string')
++  t.compare(typeof conflict.resolution.deterministic, 'boolean')
++
++  const summary = doc.getMapConflictSummary()
++  t.compare(summary.count, 1)
++  t.compare(summary.total, 1)
++  t.compare(summary.byType[conflict.type], 1)
++  t.compare(summary.byKey.key, 1)
++  t.compare(summary.byParent[conflict.parentId], 1)
++  t.compare(summary.bySource.local, 1)
++  // the last write wins
++  t.compare(doc.get('map').getAttr('key'), 'b')
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testMapConflictCollectDeleteSet = _tc => {
++  const doc = new Y.Doc({ mapConflictPolicy: 'collect' })
++  const map = doc.get('map')
++  map.setAttr('key', 'a')
++  doc.transact(() => {
++    map.deleteAttr('key')
++    map.setAttr('key', 'b')
++  })
++  const conflicts = doc.getMapConflicts()
++  t.compare(conflicts.length, 1)
++  t.compare(conflicts[0].key, 'key')
++  t.compare(conflicts[0].type, 'delete-set')
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testMapConflictAmbiguousYTypes = _tc => {
++  const doc = expectConflicts(_tc, 'collect', [
++    map => map.setAttr('key', new Y.Type('a')),
++    map => map.setAttr('key', new Y.Type('b'))
++  ])
++  const conflict = doc.getMapConflicts()[0]
++  t.assert(conflict.type === 'ambiguous' || conflict.ambiguous === true, 'type-conflicts must be marked as ambiguous')
++  t.compare(conflict.ambiguous, true)
++  t.compare(conflict.resolution.deterministic, false)
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testMapConflictAmbiguousSubdocs = _tc => {
++  const doc = expectConflicts(_tc, 'collect', [
++    map => map.setAttr('key', new Y.Doc()),
++    map => map.setAttr('key', new Y.Doc())
++  ])
++  const conflict = doc.getMapConflicts()[0]
++  t.assert(conflict.type === 'ambiguous' || conflict.ambiguous === true, 'subdoc-conflicts must be marked as ambiguous')
++  t.compare(conflict.ambiguous, true)
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testMapConflictNestedType = _tc => {
++  const doc = new Y.Doc({ mapConflictPolicy: 'collect' })
++  const root = doc.get('root')
++  const nested = new Y.Type()
++  root.setAttr('child', nested)
++  doc.transact(() => {
++    nested.setAttr('key', 1)
++    nested.setAttr('key', 2)
++  })
++  const conflicts = doc.getMapConflicts()
++  t.compare(conflicts.length, 1)
++  t.compare(conflicts[0].key, 'key')
++  t.assert(conflicts[0].parentId.startsWith('item:'), 'nested types must be identified by their item')
++  t.compare(doc.getMapConflictSummary().byParent[conflicts[0].parentId], 1)
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testMapConflictNoFalsePositives = _tc => {
++  const doc = new Y.Doc({ mapConflictPolicy: 'collect' })
++  const map = doc.get('map')
++  // different keys
++  map.setAttr('a', 1)
++  map.setAttr('b', 2)
++  map.deleteAttr('a')
++  // the same key written in separate transactions
++  map.setAttr('c', 1)
++  map.setAttr('c', 2)
++  t.compare(doc.getMapConflicts().length, 0)
++  // syncing a document that contains sequential writes of a single client is not a conflict
++  const clone = new Y.Doc({ mapConflictPolicy: 'collect' })
++  Y.applyUpdate(clone, Y.encodeStateAsUpdate(doc))
++  t.compare(clone.getMapConflicts().length, 0)
++  // plain deletes are not conflicts
++  const remote = new Y.Doc()
++  remote.get('map').setAttr('d', 'x')
++  Y.applyUpdate(clone, Y.encodeStateAsUpdate(remote))
++  remote.get('map').deleteAttr('d')
++  Y.applyUpdate(clone, Y.encodeStateAsUpdate(remote))
++  t.compare(clone.get('map').getAttr('d'), undefined)
++  t.compare(clone.getMapConflicts().length, 0)
++}
++
++/**
++ * @param {t.TestCase} _tc
++ * @return {Uint8Array}
++ */
++const createConflictingUpdates = _tc => {
++  const a = new Y.Doc()
++  a.get('map').setAttr('key', 'a')
++  const b = new Y.Doc()
++  b.get('map').setAttr('key', 'b')
++  return Y.mergeUpdates([Y.encodeStateAsUpdate(a), Y.encodeStateAsUpdate(b)])
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testMapConflictMergedUpdateCollect = _tc => {
++  const doc = new Y.Doc({ mapConflictPolicy: 'collect' })
++  Y.applyUpdate(doc, createConflictingUpdates(_tc))
++  const conflicts = doc.getMapConflicts()
++  t.compare(conflicts.length, 1)
++  t.compare(conflicts[0].key, 'key')
++  t.compare(conflicts[0].source, 'remote')
++  t.assert(conflicts[0].writes.every(w => typeof w.snapshot.summary === 'string' && w.snapshot.summary.length > 0), 'write snapshots must have a summary')
++  t.compare(doc.getMapConflictSummary().byType[conflicts[0].type], 1)
++  // the update is applied
++  t.assert(doc.get('map').getAttr('key') !== undefined, 'update must apply')
++}
++
++/**
++ * @param {t.TestCase} _tc
++ * @param {(a: Y.Doc, b: Y.Doc) => void} _modify
++ */
++const mergedUpdateThrowsAtomically = (_tc, _modify) => {
++  const a = new Y.Doc()
++  const b = new Y.Doc()
++  _modify(a, b)
++  const merged = Y.mergeUpdates([Y.encodeStateAsUpdate(a), Y.encodeStateAsUpdate(b)])
++  const doc = new Y.Doc({ mapConflictPolicy: 'error' })
++  let err = null
++  try {
++    Y.applyUpdate(doc, merged)
++  } catch (e) {
++    err = /** @type {any} */ (e)
++  }
++  t.assert(err instanceof Y.MapConflictError, 'must throw MapConflictError')
++  t.assert(Array.isArray(err.conflicts) && err.conflicts.length > 0, 'error must expose conflicts')
++  // the update must not be applied partially
++  t.compare(doc.get('map').getAttr('key'), undefined)
++  t.compare(doc.store.clients.size, 0)
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testMapConflictErrorMergedUpdateSetSet = _tc => {
++  mergedUpdateThrowsAtomically(_tc, (a, b) => {
++    a.get('map').setAttr('key', 'a')
++    b.get('map').setAttr('key', 'b')
++  })
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testMapConflictErrorMergedUpdateDeleteSet = _tc => {
++  mergedUpdateThrowsAtomically(_tc, (a, b) => {
++    a.get('map').setAttr('key', 'a')
++    Y.applyUpdate(b, Y.encodeStateAsUpdate(a))
++    b.get('map').deleteAttr('key')
++    b.get('map').setAttr('key', 'b')
++  })
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testMapConflictErrorMergedUpdateAmbiguous = _tc => {
++  mergedUpdateThrowsAtomically(_tc, (a, b) => {
++    a.get('map').setAttr('key', new Y.Type('a'))
++    b.get('map').setAttr('key', new Y.Type('b'))
++  })
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testMapConflictErrorLocalSetSet = _tc => {
++  const doc = new Y.Doc({ mapConflictPolicy: 'error' })
++  const map = doc.get('map')
++  let err = null
++  try {
++    doc.transact(() => {
++      map.setAttr('key', 'a')
++      map.setAttr('key', 'b')
++    })
++  } catch (e) {
++    err = /** @type {any} */ (e)
++  }
++  t.assert(err instanceof Y.MapConflictError, 'must throw MapConflictError')
++  t.assert(Array.isArray(err.conflicts) && err.conflicts.length > 0, 'error must expose conflicts')
++  t.compare(err.conflicts[0].key, 'key')
++  t.compare(err.conflicts[0].type, 'set-set')
++  // the conflicting write is not applied
++  t.compare(map.getAttr('key'), 'a')
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testMapConflictMixedSource = _tc => {
++  const a = new Y.Doc({ mapConflictPolicy: 'collect' })
++  const b = new Y.Doc({ mapConflictPolicy: 'collect' })
++  a.get('map').setAttr('key', 'a')
++  b.get('map').setAttr('key', 'b')
++  Y.applyUpdate(a, Y.encodeStateAsUpdate(b))
++  const conflicts = a.getMapConflicts()
++  t.compare(conflicts.length, 1)
++  t.compare(conflicts[0].source, 'mixed')
++  t.compare(a.getMapConflictSummary().bySource.mixed, 1)
++  // b has not received the update yet - hence no conflict on b
++  t.compare(b.getMapConflicts().length, 0)
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testMapConflictErrorDoesNotThrowOnValidUpdates = _tc => {
++  const a = new Y.Doc({ mapConflictPolicy: 'error' })
++  const map = a.get('map')
++  a.transact(() => {
++    for (let i = 0; i < 10; i++) {
++      map.setAttr(`key${i}`, i)
++    }
++  })
++  for (let i = 0; i < 10; i++) {
++    map.setAttr('single', i)
++  }
++  const b = new Y.Doc({ mapConflictPolicy: 'error' })
++  Y.applyUpdate(b, Y.encodeStateAsUpdate(a))
++  t.compare(b.get('map').getAttr('single'), 9)
++  t.compare(b.getMapConflicts().length, 0)
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testMapConflictSummaryMultipleKeys = _tc => {
++  const doc = new Y.Doc({ mapConflictPolicy: 'collect' })
++  const m1 = doc.get('m1')
++  const m2 = doc.get('m2')
++  doc.transact(() => {
++    m1.setAttr('key', 1)
++    m1.setAttr('key', 2)
++    m2.setAttr('other', 1)
++    m2.setAttr('other', 2)
++  })
++  const summary = doc.getMapConflictSummary()
++  t.compare(summary.count, 2)
++  t.compare(summary.total, 2)
++  t.compare(summary.byType['set-set'], 2)
++  t.compare(summary.byKey.key, 1)
++  t.compare(summary.byKey.other, 1)
++  t.compare(summary.byParent['root:m1'], 1)
++  t.compare(summary.byParent['root:m2'], 1)
++  t.compare(summary.bySource.local, 2)
++}
++
++/**
++ * @param {t.TestCase} _tc
++ */
++export const testMapConflictClear = _tc => {
++  const doc = expectConflicts(_tc, 'collect', [
++    map => map.setAttr('key', 'a'),
++    map => map.setAttr('key', 'b')
++  ])
++  t.assert(doc.getMapConflicts().length === 1, 'conflict recorded')
++  doc.clearMapConflicts()
++  t.compare(doc.getMapConflicts().length, 0)
++  t.compare(doc.getMapConflictSummary().total, 0)
++}

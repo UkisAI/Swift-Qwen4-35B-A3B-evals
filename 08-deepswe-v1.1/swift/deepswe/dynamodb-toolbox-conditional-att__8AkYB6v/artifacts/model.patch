@@ -1,0 +1,2228 @@
+diff --git a/docs/docs/4-schemas/1-usage/index.md b/docs/docs/4-schemas/1-usage/index.md
+index 932ee2cc..f207943e 100644
+--- a/docs/docs/4-schemas/1-usage/index.md
++++ b/docs/docs/4-schemas/1-usage/index.md
+@@ -126,6 +126,45 @@ const pokeTypeSchema = string()
+   .savedAs('t')
+ ```
+ 
++## Conditional Requirements
++
++Polymorphic single-table items often need attributes which are only required for **some values of a sibling attribute**. Instead of duplicating shared fields in `anyOf` schemas, you can tag attributes as **conditionally required** with the `.requiredIf(attributeName, ...values)` method _(available on all schema types)_:
++
++```ts
++import { item } from 'dynamodb-toolbox/schema/item'
++import { string } from 'dynamodb-toolbox/schema/string'
++import { number } from 'dynamodb-toolbox/schema/number'
++
++const pokemonSchema = item({
++  pokemonClass: string().enum('Pokemon', 'Trainer').optional(),
++  // 👇 Required if `pokemonClass` is set to `'Pokemon'`
++  ability: string().optional().requiredIf('pokemonClass', 'Pokemon'),
++  // 👇 Required if `pokemonClass` is set to `'Trainer'` or `'Gym'`
++  badge: string().optional().requiredIf('pokemonClass', 'Trainer', 'Gym')
++})
++```
++
++Conditional requirements are **chainable** with **OR** semantics:
++
++```ts
++const pokeTypeSchema = string()
++  .optional()
++  .requiredIf('pokemonClass', 'Pokemon')
++  .requiredIf('level', 42)
++// 👇 Required if `pokemonClass` is `'Pokemon'` **OR** if `level` is `42`
++```
++
++:::info
++
++⚠️ Conditional requirements are only available for attributes of `map` and `item` schemas, and only reference **sibling attributes** (schema `.check()` throws if a referenced attribute does not exist, if an attribute references itself, or if it is tagged as a primary key).
++
++:::
++
++**How it works:**
++
++- In **PUT** commands, items which match a conditional requirement without providing the required attribute are rejected (attributes filled by parsing defaults satisfy the requirement);
++- In **UPDATE** commands, setting a controlling attribute to a matching value adds an `attribute_exists` condition on the (missing) required attributes, so the operation is rejected by DynamoDB if the attribute is absent from the stored item.
++
+ ## Validating Schemas
+ 
+ You can inspect a schema's properties at runtime and through its types via the `props` attribute:
+diff --git a/src/entity/actions/transactUpdate/updateTransaction.ts b/src/entity/actions/transactUpdate/updateTransaction.ts
+index c260e1be..31bfdcde 100644
+--- a/src/entity/actions/transactUpdate/updateTransaction.ts
++++ b/src/entity/actions/transactUpdate/updateTransaction.ts
+@@ -1,6 +1,10 @@
+ import { EntityParser } from '~/entity/actions/parse/index.js'
+ import { expressUpdate } from '~/entity/actions/update/expressUpdate/index.js'
+ import type { UpdateItemInput } from '~/entity/actions/update/index.js'
++import {
++  appendRequiredIfConditions,
++  getRequiredIfConditions
++} from '~/entity/actions/update/requiredIf/index.js'
+ import { parseUpdateExtension } from '~/entity/actions/update/updateItemParams/extension/index.js'
+ import type { Entity } from '~/entity/index.js'
+ import { DynamoDBToolboxError } from '~/errors/index.js'
+@@ -70,11 +74,19 @@ export class UpdateTransaction<
+     } = expressUpdate(this.entity, omit(item, ...Object.keys(key)))
+ 
+     const options = this[$options]
++
++    // Conditional requirements are enforced by adding `attribute_exists` conditions
++    const requiredIfConditions = getRequiredIfConditions(this.entity.schema, parsedItem)
++    const condition = appendRequiredIfConditions(options.condition, requiredIfConditions)
++
+     const {
+       ExpressionAttributeNames: optionsExpressionAttributeNames,
+       ExpressionAttributeValues: optionsExpressionAttributeValues,
+       ...awsOptions
+-    } = parseOptions(this.entity, options)
++    } = parseOptions(
++      this.entity,
++      condition === options.condition ? options : { ...options, condition }
++    )
+ 
+     const ExpressionAttributeNames = {
+       ...optionsExpressionAttributeNames,
+diff --git a/src/entity/actions/update/requiredIf/conditions.ts b/src/entity/actions/update/requiredIf/conditions.ts
+new file mode 100644
+index 00000000..6c2a8374
+--- /dev/null
++++ b/src/entity/actions/update/requiredIf/conditions.ts
+@@ -0,0 +1,120 @@
++import type { SchemaCondition } from '~/schema/actions/parseCondition/index.js'
++import type { ItemSchema, MapSchema, Schema } from '~/schema/index.js'
++import { areAnyRequiredIfMet } from '~/schema/utils/requiredIf.js'
++import { isObject } from '~/utils/validation/isObject.js'
++
++import { isExtension } from '../symbols/isExtension.js'
++import { $SET, isSetting } from '../symbols/set.js'
++
++/**
++ * Returns the value which is set by an update input value (if it can be inferred)
++ *
++ * **Note**: `undefined` is returned if the value cannot be inferred (e.g. `$get` references)
++ *
++ * @param value Update input value
++ */
++const getSetValue = (value: unknown): unknown => {
++  if (value === undefined) {
++    return undefined
++  }
++
++  if (isExtension(value)) {
++    return isSetting(value) ? (value as Record<symbol, unknown>)[$SET] : undefined
++  }
++
++  return value
++}
++
++/**
++ * Collects the `attribute_exists` conditions needed to enforce the conditional requirements
++ * (`requiredIf`) of an UPDATE command
++ *
++ * I.e. If a sibling attribute is set to a value which makes an attribute required, and if this
++ * attribute is not part of the update input, the update should only succeed if the attribute
++ * exists in the stored item
++ *
++ * @param schema Root schema
++ * @param updateItem Parsed (i.e. formatted) update input
++ * @param path Path of the value in the stored item _(attribute names, `savedAs` is resolved later on)_
++ */
++export const getRequiredIfConditions = (
++  schema: Schema,
++  updateItem: unknown,
++  path: string[] = []
++): SchemaCondition[] => {
++  if (schema.type !== 'map' && schema.type !== 'item') {
++    return []
++  }
++
++  if (!isObject(updateItem) || isExtension(updateItem)) {
++    return []
++  }
++
++  const mapSchema = schema as MapSchema | ItemSchema
++  const attributesValues = updateItem as Record<string, unknown>
++  const conditions: SchemaCondition[] = []
++
++  const conditionallyRequiredEntries = Object.entries(mapSchema.attributes).filter(
++    ([, attribute]) => attribute.props.requiredIf !== undefined
++  )
++
++  // Trigger values are matched against the values which are set in the update input
++  const setValues =
++    conditionallyRequiredEntries.length > 0
++      ? Object.fromEntries(
++          Object.entries(attributesValues).map(([attributeName, value]) => [
++            attributeName,
++            getSetValue(value)
++          ])
++        )
++      : undefined
++
++  for (const [attributeName, attribute] of Object.entries(mapSchema.attributes)) {
++    const { requiredIf } = attribute.props
++    const attributePath = [...path, attributeName]
++
++    if (
++      requiredIf !== undefined &&
++      setValues !== undefined &&
++      !(attributeName in attributesValues) &&
++      areAnyRequiredIfMet(requiredIf, setValues)
++    ) {
++      conditions.push({ exists: true, attr: attributePath.join('.') })
++    }
++
++    const attributeValue = attributesValues[attributeName]
++
++    if (attributeValue === undefined) {
++      continue
++    }
++
++    conditions.push(
++      ...getRequiredIfConditions(attribute, getSetValue(attributeValue), attributePath)
++    )
++  }
++
++  return conditions
++}
++
++/**
++ * Appends conditional requirement conditions to a (potentially undefined) condition
++ *
++ * @param condition User-provided condition _(optional)_
++ * @param requiredIfConditions Conditional requirement conditions
++ */
++export const appendRequiredIfConditions = (
++  condition: SchemaCondition | undefined,
++  requiredIfConditions: SchemaCondition[]
++): SchemaCondition | undefined => {
++  if (requiredIfConditions.length === 0) {
++    return condition
++  }
++
++  if (condition === undefined) {
++    return requiredIfConditions.length === 1
++      ? requiredIfConditions[0]
++      : ({ and: requiredIfConditions } as SchemaCondition)
++  }
++
++  return { and: [condition, ...requiredIfConditions] } as SchemaCondition
++}
+diff --git a/src/entity/actions/update/requiredIf/conditions.unit.test.ts b/src/entity/actions/update/requiredIf/conditions.unit.test.ts
+new file mode 100644
+index 00000000..bd8b52db
+--- /dev/null
++++ b/src/entity/actions/update/requiredIf/conditions.unit.test.ts
+@@ -0,0 +1,79 @@
++import { Entity, Table, UpdateItemCommand, item, map, number, string } from '~/index.js'
++
++const TestTable = new Table({
++  name: 'test-table',
++  partitionKey: { type: 'string', name: 'pk' },
++  sortKey: { type: 'string', name: 'sk' }
++})
++
++const TestEntity = new Entity({
++  name: 'TestEntity',
++  schema: item({
++    email: string().key().savedAs('pk'),
++    sort: string().key().savedAs('sk'),
++    pokemonClass: string().optional(),
++    ability: string().optional().savedAs('ab').requiredIf('pokemonClass', 'Pokemon'),
++    nested: map({
++      kind: string().optional(),
++      dep: number().optional().requiredIf('kind', 'deep')
++    })
++  }),
++  table: TestTable
++})
++
++describe('requiredIf - updates', () => {
++  test('adds attribute_exists conditions for missing dependents', () => {
++    const { ConditionExpression, ExpressionAttributeNames } = new UpdateItemCommand(TestEntity, {
++      email: 'me@mail.com',
++      sort: 'sort',
++      pokemonClass: 'Pokemon'
++    }).params()
++
++    expect(ConditionExpression).toStrictEqual('attribute_exists(#c_1)')
++    expect(ExpressionAttributeNames?.['#c_1']).toStrictEqual('ab')
++  })
++
++  test('resolves full paths & savedAs', () => {
++    const { ConditionExpression, ExpressionAttributeNames } = new UpdateItemCommand(TestEntity, {
++      email: 'me@mail.com',
++      sort: 'sort',
++      nested: { kind: 'deep' }
++    }).params()
++
++    expect(ConditionExpression).toStrictEqual('attribute_exists(#c_1.#c_2)')
++    expect(ExpressionAttributeNames?.['#c_1']).toStrictEqual('nested')
++    expect(ExpressionAttributeNames?.['#c_2']).toStrictEqual('dep')
++  })
++
++  test('does not add conditions if the dependent is set', () => {
++    const params = new UpdateItemCommand(TestEntity, {
++      email: 'me@mail.com',
++      sort: 'sort',
++      pokemonClass: 'Pokemon',
++      ability: 'fly'
++    }).params()
++
++    expect(params.ConditionExpression).toBeUndefined()
++  })
++
++  test('does not add conditions if the controlling attribute is not set to a trigger value', () => {
++    const params = new UpdateItemCommand(TestEntity, {
++      email: 'me@mail.com',
++      sort: 'sort',
++      pokemonClass: 'Trainer'
++    }).params()
++
++    expect(params.ConditionExpression).toBeUndefined()
++  })
++
++  test('is chained with user-provided conditions', () => {
++    const { ConditionExpression } = new UpdateItemCommand(
++      TestEntity,
++      { email: 'me@mail.com', sort: 'sort', pokemonClass: 'Pokemon' },
++      { condition: { attr: 'email', eq: 'me@mail.com' } }
++    ).params()
++
++    expect(ConditionExpression).toContain('attribute_exists(#c_2)')
++    expect(ConditionExpression).toContain('AND')
++  })
++})
+diff --git a/src/entity/actions/update/requiredIf/index.ts b/src/entity/actions/update/requiredIf/index.ts
+new file mode 100644
+index 00000000..4691dee1
+--- /dev/null
++++ b/src/entity/actions/update/requiredIf/index.ts
+@@ -0,0 +1 @@
++export { appendRequiredIfConditions, getRequiredIfConditions } from './conditions.js'
+diff --git a/src/entity/actions/update/updateItemParams/updateItemParams.ts b/src/entity/actions/update/updateItemParams/updateItemParams.ts
+index 2bb2748b..3c500d0d 100644
+--- a/src/entity/actions/update/updateItemParams/updateItemParams.ts
++++ b/src/entity/actions/update/updateItemParams/updateItemParams.ts
+@@ -7,6 +7,7 @@ import { omit } from '~/utils/omit.js'
+ 
+ import { expressUpdate } from '../expressUpdate/index.js'
+ import type { UpdateItemOptions } from '../options.js'
++import { appendRequiredIfConditions, getRequiredIfConditions } from '../requiredIf/index.js'
+ import type { UpdateItemInput } from '../types.js'
+ import { parseUpdateExtension } from './extension/index.js'
+ import { parseUpdateItemOptions } from './parseUpdateItemOptions.js'
+@@ -36,11 +37,18 @@ export const updateItemParams: UpdateItemParamsGetter = <
+     ...update
+   } = expressUpdate(entity, omit(item, ...Object.keys(key)))
+ 
++  // Conditional requirements are enforced by adding `attribute_exists` conditions
++  const requiredIfConditions = getRequiredIfConditions(entity.schema, parsedItem)
++  const condition = appendRequiredIfConditions(options.condition, requiredIfConditions)
++
+   const {
+     ExpressionAttributeNames: optionsExpressionAttributeNames,
+     ExpressionAttributeValues: optionsExpressionAttributeValues,
+     ...awsOptions
+-  } = parseUpdateItemOptions(entity, options)
++  } = parseUpdateItemOptions(
++    entity,
++    condition === options.condition ? options : { ...options, condition }
++  )
+ 
+   const ExpressionAttributeNames = {
+     ...optionsExpressionAttributeNames,
+diff --git a/src/entity/actions/updateAttributes/updateAttributesParams/updateAttributesParams.ts b/src/entity/actions/updateAttributes/updateAttributesParams/updateAttributesParams.ts
+index 0d3c6fa9..62975a70 100644
+--- a/src/entity/actions/updateAttributes/updateAttributesParams/updateAttributesParams.ts
++++ b/src/entity/actions/updateAttributes/updateAttributesParams/updateAttributesParams.ts
+@@ -2,6 +2,10 @@ import type { UpdateCommandInput } from '@aws-sdk/lib-dynamodb'
+ 
+ import { EntityParser } from '~/entity/actions/parse/index.js'
+ import { expressUpdate } from '~/entity/actions/update/expressUpdate/index.js'
++import {
++  appendRequiredIfConditions,
++  getRequiredIfConditions
++} from '~/entity/actions/update/requiredIf/index.js'
+ import type { Entity } from '~/entity/index.js'
+ import { isEmpty } from '~/utils/isEmpty.js'
+ import { omit } from '~/utils/omit.js'
+@@ -39,11 +43,18 @@ export const updateAttributesParams: UpdateAttributesParamsGetter = <
+     ...update
+   } = expressUpdate(entity, omit(item, ...Object.keys(key)))
+ 
++  // Conditional requirements are enforced by adding `attribute_exists` conditions
++  const requiredIfConditions = getRequiredIfConditions(entity.schema, parsedItem)
++  const condition = appendRequiredIfConditions(options.condition, requiredIfConditions)
++
+   const {
+     ExpressionAttributeNames: optionsExpressionAttributeNames,
+     ExpressionAttributeValues: optionsExpressionAttributeValues,
+     ...awsOptions
+-  } = parseUpdateAttributesOptions(entity, options)
++  } = parseUpdateAttributesOptions(
++    entity,
++    condition === options.condition ? options : { ...options, condition }
++  )
+ 
+   const ExpressionAttributeNames = {
+     ...optionsExpressionAttributeNames,
+diff --git a/src/schema/actions/dto/getSchemaDTO/any.ts b/src/schema/actions/dto/getSchemaDTO/any.ts
+index 325ff4d9..03c4fd28 100644
+--- a/src/schema/actions/dto/getSchemaDTO/any.ts
++++ b/src/schema/actions/dto/getSchemaDTO/any.ts
+@@ -9,11 +9,12 @@ import { getDefaultsDTO } from './utils.js'
+  */
+ export const getAnySchemaDTO = (schema: AnySchema): AnySchemaDTO => {
+   const defaultsDTO = getDefaultsDTO(schema)
+-  const { required, hidden, key, savedAs, transform } = schema.props
++  const { required, requiredIf, hidden, key, savedAs, transform } = schema.props
+ 
+   return {
+     type: 'any',
+     ...(required !== undefined && required !== 'atLeastOnce' ? { required } : {}),
++    ...(requiredIf !== undefined && requiredIf.length > 0 ? { requiredIf } : {}),
+     ...(hidden !== undefined && hidden ? { hidden } : {}),
+     ...(key !== undefined && key ? { key } : {}),
+     ...(savedAs !== undefined ? { savedAs } : {}),
+diff --git a/src/schema/actions/dto/getSchemaDTO/anyOf.ts b/src/schema/actions/dto/getSchemaDTO/anyOf.ts
+index 7c27428f..d6935e87 100644
+--- a/src/schema/actions/dto/getSchemaDTO/anyOf.ts
++++ b/src/schema/actions/dto/getSchemaDTO/anyOf.ts
+@@ -9,12 +9,13 @@ import { getDefaultsDTO } from './utils.js'
+  */
+ export const getAnyOfSchemaDTO = (schema: AnyOfSchema): AnyOfSchemaDTO => {
+   const defaultsDTO = getDefaultsDTO(schema)
+-  const { required, hidden, key, savedAs, discriminator } = schema.props
++  const { required, requiredIf, hidden, key, savedAs, discriminator } = schema.props
+ 
+   return {
+     type: 'anyOf',
+     elements: schema.elements.map(getSchemaDTO) as AnyOfSchemaDTO['elements'],
+     ...(required !== undefined && required !== 'atLeastOnce' ? { required } : {}),
++    ...(requiredIf !== undefined && requiredIf.length > 0 ? { requiredIf } : {}),
+     ...(hidden !== undefined && hidden ? { hidden } : {}),
+     ...(key !== undefined && key ? { key } : {}),
+     ...(savedAs !== undefined ? { savedAs } : {}),
+diff --git a/src/schema/actions/dto/getSchemaDTO/list.ts b/src/schema/actions/dto/getSchemaDTO/list.ts
+index 6302e664..b5055ada 100644
+--- a/src/schema/actions/dto/getSchemaDTO/list.ts
++++ b/src/schema/actions/dto/getSchemaDTO/list.ts
+@@ -9,12 +9,13 @@ import { getDefaultsDTO } from './utils.js'
+  */
+ export const getListSchemaDTO = (schema: ListSchema): ListSchemaDTO => {
+   const defaultsDTO = getDefaultsDTO(schema)
+-  const { required, hidden, key, savedAs } = schema.props
++  const { required, requiredIf, hidden, key, savedAs } = schema.props
+ 
+   return {
+     type: 'list',
+     elements: getSchemaDTO(schema.elements) as ListSchemaDTO['elements'],
+     ...(required !== undefined && required !== 'atLeastOnce' ? { required } : {}),
++    ...(requiredIf !== undefined && requiredIf.length > 0 ? { requiredIf } : {}),
+     ...(hidden !== undefined && hidden ? { hidden } : {}),
+     ...(key !== undefined && key ? { key } : {}),
+     ...(savedAs !== undefined ? { savedAs } : {}),
+diff --git a/src/schema/actions/dto/getSchemaDTO/map.ts b/src/schema/actions/dto/getSchemaDTO/map.ts
+index b902bb2d..b2fcf675 100644
+--- a/src/schema/actions/dto/getSchemaDTO/map.ts
++++ b/src/schema/actions/dto/getSchemaDTO/map.ts
+@@ -9,7 +9,7 @@ import { getDefaultsDTO } from './utils.js'
+  */
+ export const getMapSchemaDTO = (schema: MapSchema): MapSchemaDTO => {
+   const defaultsDTO = getDefaultsDTO(schema)
+-  const { required, hidden, key, savedAs } = schema.props
++  const { required, requiredIf, hidden, key, savedAs } = schema.props
+ 
+   return {
+     type: 'map',
+@@ -20,6 +20,7 @@ export const getMapSchemaDTO = (schema: MapSchema): MapSchemaDTO => {
+       ])
+     ),
+     ...(required !== undefined && required !== 'atLeastOnce' ? { required } : {}),
++    ...(requiredIf !== undefined && requiredIf.length > 0 ? { requiredIf } : {}),
+     ...(hidden !== undefined && hidden ? { hidden } : {}),
+     ...(key !== undefined && key ? { key } : {}),
+     ...(savedAs !== undefined ? { savedAs } : {}),
+diff --git a/src/schema/actions/dto/getSchemaDTO/primitive.ts b/src/schema/actions/dto/getSchemaDTO/primitive.ts
+index 09232a8d..ef123b30 100644
+--- a/src/schema/actions/dto/getSchemaDTO/primitive.ts
++++ b/src/schema/actions/dto/getSchemaDTO/primitive.ts
+@@ -12,11 +12,12 @@ export const getPrimitiveSchemaDTO = (schema: PrimitiveSchema): PrimitiveSchemaD
+   const defaultsDTO = getDefaultsDTO(schema)
+ 
+   const { props } = schema
+-  const { required, hidden, key, savedAs, transform } = props
++  const { required, requiredIf, hidden, key, savedAs, transform } = props
+ 
+   const attrDTO = {
+     type: schema.type,
+     ...(required !== undefined && required !== 'atLeastOnce' ? { required } : {}),
++    ...(requiredIf !== undefined && requiredIf.length > 0 ? { requiredIf } : {}),
+     ...(hidden !== undefined && hidden !== false ? { hidden } : {}),
+     ...(key !== undefined && key !== false ? { key } : {}),
+     ...(savedAs !== undefined ? { savedAs } : {}),
+diff --git a/src/schema/actions/dto/getSchemaDTO/record.ts b/src/schema/actions/dto/getSchemaDTO/record.ts
+index 23000588..12357ef5 100644
+--- a/src/schema/actions/dto/getSchemaDTO/record.ts
++++ b/src/schema/actions/dto/getSchemaDTO/record.ts
+@@ -9,13 +9,14 @@ import { getDefaultsDTO } from './utils.js'
+  */
+ export const getRecordSchemaDTO = (schema: RecordSchema): RecordSchemaDTO => {
+   const defaultsDTO = getDefaultsDTO(schema)
+-  const { required, hidden, key, savedAs } = schema.props
++  const { required, requiredIf, hidden, key, savedAs } = schema.props
+ 
+   return {
+     type: 'record',
+     keys: getSchemaDTO(schema.keys) as RecordSchemaDTO['keys'],
+     elements: getSchemaDTO(schema.elements) as RecordSchemaDTO['elements'],
+     ...(required !== undefined && required !== 'atLeastOnce' ? { required } : {}),
++    ...(requiredIf !== undefined && requiredIf.length > 0 ? { requiredIf } : {}),
+     ...(hidden !== undefined && hidden ? { hidden } : {}),
+     ...(key !== undefined && key ? { key } : {}),
+     ...(savedAs !== undefined ? { savedAs } : {}),
+diff --git a/src/schema/actions/dto/getSchemaDTO/requiredIf.unit.test.ts b/src/schema/actions/dto/getSchemaDTO/requiredIf.unit.test.ts
+new file mode 100644
+index 00000000..814246d7
+--- /dev/null
++++ b/src/schema/actions/dto/getSchemaDTO/requiredIf.unit.test.ts
+@@ -0,0 +1,39 @@
++import { DynamoDBToolboxError } from '~/errors/index.js'
++import { fromSchemaDTO } from '~/schema/actions/fromDTO/index.js'
++import { Parser } from '~/schema/actions/parse/index.js'
++import { any, anyOf, item, list, map, number, record, set, string } from '~/schema/index.js'
++
++import { SchemaDTO } from '../dto.js'
++
++const buildSchema = () =>
++  item({
++    pokemonClass: string().optional(),
++    anyAttr: any().optional().requiredIf('pokemonClass', 'Pokemon'),
++    stringAttr: string().optional().requiredIf('pokemonClass', 'Pokemon'),
++    numberAttr: number().optional().requiredIf('pokemonClass', 'Rookie'),
++    booleanAttr: anyOf(string(), number()).optional().requiredIf('pokemonClass', 'Pokemon'),
++    listAttr: list(string()).optional().requiredIf('pokemonClass', 'Pokemon'),
++    mapAttr: map({ foo: string() }).optional().requiredIf('pokemonClass', 'Pokemon'),
++    recordAttr: record(string(), string()).optional().requiredIf('pokemonClass', 'Pokemon'),
++    setAttr: set(string()).optional().requiredIf('pokemonClass', 'Pokemon')
++  })
++
++describe('requiredIf - dto', () => {
++  test('preserves conditional requirements', () => {
++    const schema = buildSchema()
++    const dto = schema.build(SchemaDTO)
++
++    expect(JSON.parse(JSON.stringify(dto)).attributes.stringAttr).toStrictEqual({
++      type: 'string',
++      required: 'never',
++      requiredIf: [{ attributeName: 'pokemonClass', values: ['Pokemon'] }]
++    })
++
++    const reparsedSchema = fromSchemaDTO(JSON.parse(JSON.stringify(dto)))
++    const parser = new Parser(reparsedSchema)
++
++    expect(() => parser.parse({ pokemonClass: 'Pokemon' })).toThrow(DynamoDBToolboxError)
++    expect(() => parser.parse({ pokemonClass: 'Trainer' })).not.toThrow()
++    expect(() => parser.parse({})).not.toThrow()
++  })
++})
+diff --git a/src/schema/actions/dto/getSchemaDTO/set.ts b/src/schema/actions/dto/getSchemaDTO/set.ts
+index ddafb429..128242d9 100644
+--- a/src/schema/actions/dto/getSchemaDTO/set.ts
++++ b/src/schema/actions/dto/getSchemaDTO/set.ts
+@@ -9,12 +9,13 @@ import { getDefaultsDTO } from './utils.js'
+  */
+ export const getSetSchemaDTO = (schema: SetSchema): SetSchemaDTO => {
+   const defaultsDTO = getDefaultsDTO(schema)
+-  const { required, hidden, key, savedAs } = schema.props
++  const { required, requiredIf, hidden, key, savedAs } = schema.props
+ 
+   return {
+     type: schema.type,
+     elements: getSchemaDTO(schema.elements) as SetSchemaDTO['elements'],
+     ...(required !== undefined && required !== 'atLeastOnce' ? { required } : {}),
++    ...(requiredIf !== undefined && requiredIf.length > 0 ? { requiredIf } : {}),
+     ...(hidden !== undefined && hidden ? { hidden } : {}),
+     ...(key !== undefined && key ? { key } : {}),
+     ...(savedAs !== undefined ? { savedAs } : {}),
+diff --git a/src/schema/actions/dto/types.ts b/src/schema/actions/dto/types.ts
+index e8646495..045480b4 100644
+--- a/src/schema/actions/dto/types.ts
++++ b/src/schema/actions/dto/types.ts
+@@ -1,4 +1,4 @@
+-import type { AtLeastOnce, SchemaRequiredProp } from '~/schema/index.js'
++import type { AtLeastOnce, RequiredIfProp, SchemaRequiredProp } from '~/schema/index.js'
+ import type { JSONStringifierDTO } from '~/transformers/jsonStringify.js'
+ import type { PipeDTO } from '~/transformers/pipe.js'
+ import type { PrefixerDTO } from '~/transformers/prefix.js'
+@@ -35,6 +35,7 @@ interface SchemaLinksDTO {
+ 
+ interface SchemaPropsDTO extends SchemaDefaultsDTO, SchemaLinksDTO {
+   required?: SchemaRequiredProp
++  requiredIf?: RequiredIfProp[]
+   hidden?: boolean
+   key?: boolean
+   savedAs?: string
+diff --git a/src/schema/actions/fromDTO/fromSchemaDTO/anyOf.ts b/src/schema/actions/fromDTO/fromSchemaDTO/anyOf.ts
+index e6fa4700..e93334e4 100644
+--- a/src/schema/actions/fromDTO/fromSchemaDTO/anyOf.ts
++++ b/src/schema/actions/fromDTO/fromSchemaDTO/anyOf.ts
+@@ -17,6 +17,7 @@ export const fromAnyOfSchemaDTO = ({ elements, ...props }: AnyOfSchemaDTO): AnyO
+ 
+   const {
+     required,
++    requiredIf,
+     hidden,
+     key,
+     savedAs,
+@@ -39,6 +40,12 @@ export const fromAnyOfSchemaDTO = ({ elements, ...props }: AnyOfSchemaDTO): AnyO
+     $attr = $attr.required(required)
+   }
+ 
++  if (requiredIf !== undefined) {
++    for (const { attributeName, values } of requiredIf) {
++      $attr = $attr.requiredIf(attributeName, ...values)
++    }
++  }
++
+   if (hidden !== undefined && hidden) {
+     $attr = $attr.hidden(hidden)
+   }
+diff --git a/src/schema/actions/jsonSchemer/formattedValue/item.ts b/src/schema/actions/jsonSchemer/formattedValue/item.ts
+index e8a8fe48..6cd3b708 100644
+--- a/src/schema/actions/jsonSchemer/formattedValue/item.ts
++++ b/src/schema/actions/jsonSchemer/formattedValue/item.ts
+@@ -4,7 +4,8 @@ import type { OmitKeys } from '~/types/omitKeys.js'
+ 
+ import type { FormattedValueJSONSchema } from './schema.js'
+ import { getFormattedValueJSONSchema } from './schema.js'
+-import type { RequiredProperties } from './shared.js'
++import type { ConditionalRequirementsJSONSchema, RequiredProperties } from './shared.js'
++import { getRequiredIfJSONSchemas } from './shared.js'
+ 
+ export type FormattedItemJSONSchema<
+   SCHEMA extends ItemSchema,
+@@ -18,7 +19,8 @@ export type FormattedItemJSONSchema<
+         { props: { hidden: true } }
+       >]: FormattedValueJSONSchema<SCHEMA['attributes'][KEY]>
+     }
+-  } & ([REQUIRED_PROPERTIES] extends [never] ? {} : { required: REQUIRED_PROPERTIES[] })
++  } & ([REQUIRED_PROPERTIES] extends [never] ? {} : { required: REQUIRED_PROPERTIES[] }) &
++    ConditionalRequirementsJSONSchema<SCHEMA>
+ >
+ 
+ export const getFormattedItemJSONSchema = <SCHEMA extends ItemSchema>(
+@@ -32,6 +34,11 @@ export const getFormattedItemJSONSchema = <SCHEMA extends ItemSchema>(
+     .filter(([, { props }]) => props.required !== 'never')
+     .map(([attributeName]) => attributeName)
+ 
++  const requiredIfJSONSchemas = getRequiredIfJSONSchemas(
++    schema.attributes,
++    displayedAttrEntries.map(([attributeName]) => attributeName)
++  )
++
+   return {
+     type: 'object',
+     properties: Object.fromEntries(
+@@ -40,6 +47,7 @@ export const getFormattedItemJSONSchema = <SCHEMA extends ItemSchema>(
+         getFormattedValueJSONSchema(attribute)
+       ])
+     ),
+-    ...(requiredProperties.length > 0 ? { required: requiredProperties } : {})
++    ...(requiredProperties.length > 0 ? { required: requiredProperties } : {}),
++    ...(requiredIfJSONSchemas !== undefined ? { allOf: requiredIfJSONSchemas } : {})
+   } as FormattedItemJSONSchema<SCHEMA>
+ }
+diff --git a/src/schema/actions/jsonSchemer/formattedValue/map.ts b/src/schema/actions/jsonSchemer/formattedValue/map.ts
+index b401e0cb..4bb85cb3 100644
+--- a/src/schema/actions/jsonSchemer/formattedValue/map.ts
++++ b/src/schema/actions/jsonSchemer/formattedValue/map.ts
+@@ -4,7 +4,8 @@ import type { OmitKeys } from '~/types/omitKeys.js'
+ 
+ import type { FormattedValueJSONSchema } from './schema.js'
+ import { getFormattedValueJSONSchema } from './schema.js'
+-import type { RequiredProperties } from './shared.js'
++import type { ConditionalRequirementsJSONSchema, RequiredProperties } from './shared.js'
++import { getRequiredIfJSONSchemas } from './shared.js'
+ 
+ export type FormattedMapJSONSchema<
+   SCHEMA extends MapSchema,
+@@ -18,7 +19,8 @@ export type FormattedMapJSONSchema<
+         { props: { hidden: true } }
+       >]: FormattedValueJSONSchema<SCHEMA['attributes'][KEY]>
+     }
+-  } & ([REQUIRED_PROPERTIES] extends [never] ? {} : { required: REQUIRED_PROPERTIES[] })
++  } & ([REQUIRED_PROPERTIES] extends [never] ? {} : { required: REQUIRED_PROPERTIES[] }) &
++    ConditionalRequirementsJSONSchema<SCHEMA>
+ >
+ 
+ export const getFormattedMapJSONSchema = <SCHEMA extends MapSchema>(
+@@ -32,6 +34,11 @@ export const getFormattedMapJSONSchema = <SCHEMA extends MapSchema>(
+     .filter(([, { props }]) => props.required !== 'never')
+     .map(([attributeName]) => attributeName)
+ 
++  const requiredIfJSONSchemas = getRequiredIfJSONSchemas(
++    schema.attributes,
++    displayedAttrEntries.map(([attributeName]) => attributeName)
++  )
++
+   return {
+     type: 'object',
+     properties: Object.fromEntries(
+@@ -40,6 +47,7 @@ export const getFormattedMapJSONSchema = <SCHEMA extends MapSchema>(
+         getFormattedValueJSONSchema(attribute)
+       ])
+     ),
+-    ...(requiredProperties.length > 0 ? { required: requiredProperties } : {})
++    ...(requiredProperties.length > 0 ? { required: requiredProperties } : {}),
++    ...(requiredIfJSONSchemas !== undefined ? { allOf: requiredIfJSONSchemas } : {})
+   } as FormattedMapJSONSchema<SCHEMA>
+ }
+diff --git a/src/schema/actions/jsonSchemer/formattedValue/requiredIf.unit.test.ts b/src/schema/actions/jsonSchemer/formattedValue/requiredIf.unit.test.ts
+new file mode 100644
+index 00000000..eb5ccac8
+--- /dev/null
++++ b/src/schema/actions/jsonSchemer/formattedValue/requiredIf.unit.test.ts
+@@ -0,0 +1,64 @@
++import { JSONSchemer } from '~/schema/actions/jsonSchemer/index.js'
++import { item, map, number, string } from '~/schema/index.js'
++
++describe('requiredIf - jsonSchemer', () => {
++  test('enforces conditional presence', () => {
++    const schema = item({
++      pokemonClass: string().optional(),
++      ability: string().optional().requiredIf('pokemonClass', 'Pokemon'),
++      badge: number().optional().requiredIf('pokemonClass', 'Trainer').requiredIf('level', 42),
++      level: number().optional(),
++      nested: map({
++        kind: string().optional(),
++        dep: number().optional().requiredIf('kind', 'deep')
++      }).optional(),
++      hidden: string().hidden().optional().requiredIf('pokemonClass', 'Hidden')
++    })
++
++    const jsonSchema = schema.build(JSONSchemer).formattedValueSchema()
++
++    expect(jsonSchema).toStrictEqual({
++      type: 'object',
++      properties: {
++        pokemonClass: { type: 'string' },
++        ability: { type: 'string' },
++        badge: { type: 'number' },
++        level: { type: 'number' },
++        nested: {
++          type: 'object',
++          properties: {
++            kind: { type: 'string' },
++            dep: { type: 'number' }
++          },
++          allOf: [
++            {
++              if: { properties: { kind: { enum: ['deep'] } }, required: ['kind'] },
++              then: { required: ['dep'] }
++            }
++          ]
++        }
++      },
++      allOf: [
++        {
++          if: { properties: { pokemonClass: { enum: ['Pokemon'] } }, required: ['pokemonClass'] },
++          then: { required: ['ability'] }
++        },
++        {
++          anyOf: [
++            {
++              if: {
++                properties: { pokemonClass: { enum: ['Trainer'] } },
++                required: ['pokemonClass']
++              },
++              then: { required: ['badge'] }
++            },
++            {
++              if: { properties: { level: { enum: [42] } }, required: ['level'] },
++              then: { required: ['badge'] }
++            }
++          ]
++        }
++      ]
++    })
++  })
++})
+diff --git a/src/schema/actions/jsonSchemer/formattedValue/shared.ts b/src/schema/actions/jsonSchemer/formattedValue/shared.ts
+index 0a51ee7e..08776d57 100644
+--- a/src/schema/actions/jsonSchemer/formattedValue/shared.ts
++++ b/src/schema/actions/jsonSchemer/formattedValue/shared.ts
+@@ -1,4 +1,4 @@
+-import type { ItemSchema, MapSchema, Never } from '~/schema/index.js'
++import type { ItemSchema, MapSchema, Never, RequiredIfProp, SchemaProps } from '~/schema/index.js'
+ import type { OmitKeys } from '~/types/omitKeys.js'
+ 
+ export type RequiredProperties<SCHEMA extends MapSchema | ItemSchema> = ItemSchema extends SCHEMA
+@@ -11,3 +11,70 @@ export type RequiredProperties<SCHEMA extends MapSchema | ItemSchema> = ItemSche
+           { props: { hidden: true } }
+         >]: SCHEMA['attributes'][KEY]['props'] extends { required: Never } ? never : KEY
+       }[OmitKeys<SCHEMA['attributes'], { props: { hidden: true } }>]
++
++export type ConditionalRequirementsJSONSchema<SCHEMA extends MapSchema | ItemSchema> =
++  true extends {
++    [KEY in keyof SCHEMA['attributes']]: SCHEMA['attributes'][KEY]['props'] extends {
++      requiredIf: RequiredIfProp[]
++    }
++      ? true
++      : false
++  }[keyof SCHEMA['attributes']]
++    ? { allOf: RequiredIfJSONSchema[] }
++    : {}
++
++/**
++ * JSON Schema equivalent of a conditional requirement (`requiredIf`)
++ */
++export interface RequiredIfJSONSchema {
++  if: {
++    properties: Record<string, { enum: unknown[] }>
++    required: string[]
++  }
++  then: { required: string[] }
++}
++
++/**
++ * Builds the JSON Schema equivalents of the conditional requirements (`requiredIf`) of a
++ * `map` or `item` schema
++ *
++ * @param attributes Attributes of the schema
++ * @param displayedAttributeNames Names of the displayed (i.e. not hidden) attributes
++ */
++export const getRequiredIfJSONSchemas = (
++  attributes: Record<string, { props: SchemaProps }>,
++  displayedAttributeNames: Iterable<string>
++): RequiredIfJSONSchema[] | undefined => {
++  const displayedAttributes = new Set(displayedAttributeNames)
++  const requiredIfJSONSchemas: RequiredIfJSONSchema[] = []
++
++  for (const [attributeName, attribute] of Object.entries(attributes)) {
++    const { requiredIf } = attribute.props
++
++    if (requiredIf === undefined || requiredIf.length === 0) {
++      continue
++    }
++
++    if (!displayedAttributes.has(attributeName)) {
++      continue
++    }
++
++    const conditionalJSONSchemas: RequiredIfJSONSchema[] = requiredIf.map(
++      ({ attributeName: controllingAttributeName, values }) => ({
++        if: {
++          properties: { [controllingAttributeName]: { enum: values } },
++          required: [controllingAttributeName]
++        },
++        then: { required: [attributeName] }
++      })
++    )
++
++    requiredIfJSONSchemas.push(
++      ...(conditionalJSONSchemas.length === 1
++        ? conditionalJSONSchemas
++        : [{ anyOf: conditionalJSONSchemas } as unknown as RequiredIfJSONSchema])
++    )
++  }
++
++  return requiredIfJSONSchemas.length > 0 ? requiredIfJSONSchemas : undefined
++}
+diff --git a/src/schema/actions/parse/item.ts b/src/schema/actions/parse/item.ts
+index 73e25f80..e1a2012b 100644
+--- a/src/schema/actions/parse/item.ts
++++ b/src/schema/actions/parse/item.ts
+@@ -6,6 +6,7 @@ import { isObject } from '~/utils/validation/isObject.js'
+ import type { ParseValueOptions } from './options.js'
+ import type { ParserReturn, ParserYield } from './parser.js'
+ import { schemaParser } from './schema.js'
++import { applyRequiredIfValidation } from './utils.js'
+ 
+ export function* itemParser<SCHEMA extends ItemSchema, OPTIONS extends ParseValueOptions = {}>(
+   schema: SCHEMA,
+@@ -85,6 +86,8 @@ export function* itemParser<SCHEMA extends ItemSchema, OPTIONS extends ParseValu
+       .filter(([, attrValue]) => attrValue !== undefined)
+   )
+ 
++  applyRequiredIfValidation(schema, parsedValue, options)
++
+   if (transform) {
+     yield parsedValue
+   } else {
+diff --git a/src/schema/actions/parse/map.ts b/src/schema/actions/parse/map.ts
+index f400eebb..91c0a76b 100644
+--- a/src/schema/actions/parse/map.ts
++++ b/src/schema/actions/parse/map.ts
+@@ -7,7 +7,7 @@ import { isObject } from '~/utils/validation/isObject.js'
+ import type { ParseAttrValueOptions } from './options.js'
+ import type { ParserReturn, ParserYield } from './parser.js'
+ import { schemaParser } from './schema.js'
+-import { applyCustomValidation } from './utils.js'
++import { applyCustomValidation, applyRequiredIfValidation } from './utils.js'
+ 
+ export function* mapSchemaParser<OPTIONS extends ParseAttrValueOptions = {}>(
+   schema: MapSchema,
+@@ -87,6 +87,8 @@ export function* mapSchemaParser<OPTIONS extends ParseAttrValueOptions = {}>(
+     applyCustomValidation(schema, parsedValue, options)
+   }
+ 
++  applyRequiredIfValidation(schema, parsedValue, options)
++
+   if (transform) {
+     yield parsedValue
+   } else {
+diff --git a/src/schema/actions/parse/utils.ts b/src/schema/actions/parse/utils.ts
+index 9ad5bdd0..e328d302 100644
+--- a/src/schema/actions/parse/utils.ts
++++ b/src/schema/actions/parse/utils.ts
+@@ -1,6 +1,14 @@
+ import { DynamoDBToolboxError } from '~/errors/index.js'
+ import { formatArrayPath } from '~/schema/actions/utils/formatArrayPath.js'
+-import type { ExtensionParser, Schema, SchemaUnextendedValue, WriteMode } from '~/schema/index.js'
++import type {
++  ExtensionParser,
++  ItemSchema,
++  MapSchema,
++  Schema,
++  SchemaUnextendedValue,
++  WriteMode
++} from '~/schema/index.js'
++import { isRequiredIfMet } from '~/schema/utils/requiredIf.js'
+ import { isString } from '~/utils/validation/isString.js'
+ 
+ import type { ParseAttrValueOptions } from './options.js'
+@@ -59,3 +67,51 @@ export const applyCustomValidation = (
+     }
+   }
+ }
++
++/**
++ * Enforces conditional requirements (`requiredIf`) of `map` and `item` schemas
++ *
++ * **Note**: Conditional requirements are only enforced in PUT commands (in UPDATE commands,
++ * `attribute_exists` conditions are added instead)
++ *
++ * @param schema Map or Item schema
++ * @param parsedValue Parsed (i.e. defaulted & filled) value of the schema
++ * @param options ParseAttrValueOptions
++ */
++export const applyRequiredIfValidation = (
++  schema: MapSchema | ItemSchema,
++  parsedValue: Record<string, unknown>,
++  options: ParseAttrValueOptions = {}
++): void => {
++  const { mode = 'put', valuePath } = options
++
++  if (mode !== 'put') {
++    return
++  }
++
++  for (const [attributeName, attribute] of Object.entries(schema.attributes)) {
++    const { requiredIf } = attribute.props
++
++    if (requiredIf === undefined || parsedValue[attributeName] !== undefined) {
++      continue
++    }
++
++    const metRequiredIf = requiredIf.find(requiredIfProp =>
++      isRequiredIfMet(requiredIfProp, parsedValue)
++    )
++
++    if (metRequiredIf === undefined) {
++      continue
++    }
++
++    const path =
++      valuePath !== undefined
++        ? formatArrayPath([...valuePath, attributeName])
++        : formatArrayPath([attributeName])
++
++    throw new DynamoDBToolboxError('parsing.attributeRequired', {
++      message: `Attribute '${path}' is required when attribute '${metRequiredIf.attributeName}' is set to one of the expected values.`,
++      path
++    })
++  }
++}
+diff --git a/src/schema/actions/zodSchemer/formatter/item.ts b/src/schema/actions/zodSchemer/formatter/item.ts
+index 7b1d3a9d..cb05d3ec 100644
+--- a/src/schema/actions/zodSchemer/formatter/item.ts
++++ b/src/schema/actions/zodSchemer/formatter/item.ts
+@@ -4,6 +4,7 @@ import type { ItemSchema } from '~/schema/index.js'
+ import type { OmitKeys } from '~/types/omitKeys.js'
+ import type { Overwrite } from '~/types/overwrite.js'
+ 
++import { withRequiredIf } from '../utils.js'
+ import type { SchemaZodFormatter } from './schema.js'
+ import { schemaZodFormatter } from './schema.js'
+ import type { ZodFormatterOptions } from './types.js'
+@@ -47,13 +48,20 @@ export const itemZodFormatter = <
+   return withAttributeNameDecoding(
+     schema,
+     options,
+-    z.object(
+-      Object.fromEntries(
+-        displayedAttrEntries.map(([attributeName, attribute]) => [
+-          attributeName,
+-          schemaZodFormatter(attribute, { ...options, defined: false })
+-        ])
+-      )
++    withRequiredIf(
++      schema,
++      z.object(
++        Object.fromEntries(
++          displayedAttrEntries.map(([attributeName, attribute]) => [
++            attributeName,
++            schemaZodFormatter(attribute, { ...options, defined: false })
++          ])
++        )
++      ),
++      {
++        displayedAttributeNames: displayedAttrEntries.map(([attributeName]) => attributeName),
++        enforce: options.partial !== true
++      }
+     )
+   ) as ItemZodFormatter<SCHEMA, OPTIONS>
+ }
+diff --git a/src/schema/actions/zodSchemer/formatter/map.ts b/src/schema/actions/zodSchemer/formatter/map.ts
+index 2ca01cfd..a5013732 100644
+--- a/src/schema/actions/zodSchemer/formatter/map.ts
++++ b/src/schema/actions/zodSchemer/formatter/map.ts
+@@ -5,7 +5,7 @@ import type { OmitKeys } from '~/types/omitKeys.js'
+ import type { Overwrite } from '~/types/overwrite.js'
+ 
+ import type { WithValidate } from '../utils.js'
+-import { withValidate } from '../utils.js'
++import { withRequiredIf, withValidate } from '../utils.js'
+ import type { SchemaZodFormatter } from './schema.js'
+ import { schemaZodFormatter } from './schema.js'
+ import type { ZodFormatterOptions } from './types.js'
+@@ -58,13 +58,20 @@ export const mapZodFormatter = (
+       options,
+       withValidate(
+         schema,
+-        z.object(
+-          Object.fromEntries(
+-            displayedAttrEntries.map(([attributeName, attribute]) => [
+-              attributeName,
+-              schemaZodFormatter(attribute, { ...options, defined: false })
+-            ])
+-          )
++        withRequiredIf(
++          schema,
++          z.object(
++            Object.fromEntries(
++              displayedAttrEntries.map(([attributeName, attribute]) => [
++                attributeName,
++                schemaZodFormatter(attribute, { ...options, defined: false })
++              ])
++            )
++          ),
++          {
++            displayedAttributeNames: displayedAttrEntries.map(([attributeName]) => attributeName),
++            enforce: options.partial !== true
++          }
+         )
+       )
+     )
+diff --git a/src/schema/actions/zodSchemer/parser/item.ts b/src/schema/actions/zodSchemer/parser/item.ts
+index 14b26500..d1750dd4 100644
+--- a/src/schema/actions/zodSchemer/parser/item.ts
++++ b/src/schema/actions/zodSchemer/parser/item.ts
+@@ -4,6 +4,7 @@ import type { ItemSchema } from '~/schema/index.js'
+ import type { Overwrite } from '~/types/overwrite.js'
+ import type { SelectKeys } from '~/types/selectKeys.js'
+ 
++import { withRequiredIf } from '../utils.js'
+ import type { SchemaZodParser } from './schema.js'
+ import { schemaZodParser } from './schema.js'
+ import type { ZodParserOptions } from './types.js'
+@@ -45,13 +46,17 @@ export const itemZodParser = <SCHEMA extends ItemSchema, OPTIONS extends ZodPars
+   return withAttributeNameEncoding(
+     schema,
+     options,
+-    z.object(
+-      Object.fromEntries(
+-        displayedAttrEntries.map(([attributeName, attribute]) => [
+-          attributeName,
+-          schemaZodParser(attribute, { ...options, defined: false })
+-        ])
+-      )
++    withRequiredIf(
++      schema,
++      z.object(
++        Object.fromEntries(
++          displayedAttrEntries.map(([attributeName, attribute]) => [
++            attributeName,
++            schemaZodParser(attribute, { ...options, defined: false })
++          ])
++        )
++      ),
++      { displayedAttributeNames: displayedAttrEntries.map(([attributeName]) => attributeName) }
+     )
+   ) as ItemZodParser<SCHEMA, OPTIONS>
+ }
+diff --git a/src/schema/actions/zodSchemer/parser/map.ts b/src/schema/actions/zodSchemer/parser/map.ts
+index e0919d07..5999b0ec 100644
+--- a/src/schema/actions/zodSchemer/parser/map.ts
++++ b/src/schema/actions/zodSchemer/parser/map.ts
+@@ -5,7 +5,7 @@ import type { Overwrite } from '~/types/overwrite.js'
+ import type { SelectKeys } from '~/types/selectKeys.js'
+ 
+ import type { WithValidate } from '../utils.js'
+-import { withValidate } from '../utils.js'
++import { withRequiredIf, withValidate } from '../utils.js'
+ import type { SchemaZodParser } from './schema.js'
+ import { schemaZodParser } from './schema.js'
+ import type { ZodParserOptions } from './types.js'
+@@ -63,13 +63,19 @@ export const mapZodParser = (schema: MapSchema, options: ZodParserOptions = {}):
+         options,
+         withValidate(
+           schema,
+-          z.object(
+-            Object.fromEntries(
+-              displayedAttrEntries.map(([attributeName, attribute]) => [
+-                attributeName,
+-                schemaZodParser(attribute, { ...options, defined: false })
+-              ])
+-            )
++          withRequiredIf(
++            schema,
++            z.object(
++              Object.fromEntries(
++                displayedAttrEntries.map(([attributeName, attribute]) => [
++                  attributeName,
++                  schemaZodParser(attribute, { ...options, defined: false })
++                ])
++              )
++            ),
++            {
++              displayedAttributeNames: displayedAttrEntries.map(([attributeName]) => attributeName)
++            }
+           )
+         )
+       )
+diff --git a/src/schema/actions/zodSchemer/requiredIf.unit.test.ts b/src/schema/actions/zodSchemer/requiredIf.unit.test.ts
+new file mode 100644
+index 00000000..d99094d1
+--- /dev/null
++++ b/src/schema/actions/zodSchemer/requiredIf.unit.test.ts
+@@ -0,0 +1,51 @@
++import { ZodSchemer } from '~/schema/actions/zodSchemer/index.js'
++import { item, map, number, string } from '~/schema/index.js'
++
++const buildSchema = () =>
++  item({
++    pokemonClass: string().optional().savedAs('pc'),
++    ability: string().optional().requiredIf('pokemonClass', 'Pokemon'),
++    nested: map({
++      kind: string().optional(),
++      dep: number().optional().requiredIf('kind', 'deep')
++    }).optional()
++  })
++
++describe('requiredIf - zodSchemer', () => {
++  describe('parser', () => {
++    const zodSchema = buildSchema().build(ZodSchemer).parser()
++
++    test('rejects missing dependents', () => {
++      expect(zodSchema.safeParse({ pokemonClass: 'Pokemon' }).success).toBe(false)
++      expect(zodSchema.safeParse({ nested: { kind: 'deep' } }).success).toBe(false)
++    })
++
++    test('accepts valid values', () => {
++      expect(zodSchema.safeParse({}).success).toBe(true)
++      expect(zodSchema.safeParse({ pokemonClass: 'Trainer' }).success).toBe(true)
++      expect(zodSchema.safeParse({ pokemonClass: 'Pokemon', ability: 'fly' }).success).toBe(true)
++      expect(zodSchema.safeParse({ nested: { kind: 'shallow' } }).success).toBe(true)
++      expect(zodSchema.safeParse({ nested: { kind: 'deep', dep: 42 } }).success).toBe(true)
++    })
++  })
++
++  describe('formatter', () => {
++    const zodSchema = buildSchema().build(ZodSchemer).formatter()
++
++    test('rejects missing dependents', () => {
++      expect(zodSchema.safeParse({ pc: 'Pokemon' }).success).toBe(false)
++    })
++
++    test('accepts valid values', () => {
++      expect(zodSchema.safeParse({ pc: 'Trainer' }).success).toBe(true)
++      expect(zodSchema.safeParse({ pc: 'Pokemon', ability: 'fly' }).success).toBe(true)
++      expect(zodSchema.safeParse({}).success).toBe(true)
++    })
++
++    test('accepts partial values', () => {
++      const partialZodSchema = buildSchema().build(ZodSchemer).formatter({ partial: true })
++
++      expect(partialZodSchema.safeParse({ pc: 'Pokemon' }).success).toBe(true)
++    })
++  })
++})
+diff --git a/src/schema/actions/zodSchemer/utils.ts b/src/schema/actions/zodSchemer/utils.ts
+index b7419963..6f9ac516 100644
+--- a/src/schema/actions/zodSchemer/utils.ts
++++ b/src/schema/actions/zodSchemer/utils.ts
+@@ -1,6 +1,7 @@
+-import type { z } from 'zod'
++import { z } from 'zod'
+ 
+ import type { ItemSchema, MapSchema, Schema, Validator } from '~/schema/index.js'
++import { areAnyRequiredIfMet } from '~/schema/utils/requiredIf.js'
+ import type { Extends, If, Or } from '~/types/index.js'
+ 
+ export type SavedAsAttributes<SCHEMA extends MapSchema | ItemSchema> = {
+@@ -33,3 +34,59 @@ export const withValidate = (schema: Schema, zodSchema: z.ZodTypeAny): z.ZodType
+ 
+   return zodSchema
+ }
++
++/**
++ * Enforces the conditional requirements (`requiredIf`) of a `map` or `item` schema
++ *
++ * @param schema Map or Item schema
++ * @param zodSchema Zod schema of the `map` or `item` schema
++ * @param displayedAttributeNames Names of the attributes which are present in the zod schema
++ * _(optional)_
++ * @param enforce Whether conditional requirements should be enforced _(optional, `true` by default)_
++ */
++export const withRequiredIf = (
++  schema: MapSchema | ItemSchema,
++  zodSchema: z.ZodTypeAny,
++  {
++    displayedAttributeNames,
++    enforce = true
++  }: { displayedAttributeNames?: Iterable<string>; enforce?: boolean } = {}
++): z.ZodTypeAny => {
++  if (!enforce) {
++    return zodSchema
++  }
++
++  const displayedAttributes =
++    displayedAttributeNames !== undefined ? new Set(displayedAttributeNames) : undefined
++
++  const requiredIfEntries = Object.entries(schema.attributes).filter(
++    ([attributeName, attribute]) =>
++      attribute.props.requiredIf !== undefined &&
++      attribute.props.requiredIf.length > 0 &&
++      (displayedAttributes === undefined || displayedAttributes.has(attributeName))
++  )
++
++  if (requiredIfEntries.length === 0) {
++    return zodSchema
++  }
++
++  return zodSchema.superRefine((value, ctx) => {
++    if (typeof value !== 'object' || value === null) {
++      return
++    }
++
++    for (const [attributeName, attribute] of requiredIfEntries) {
++      const requiredIf = attribute.props.requiredIf ?? []
++
++      if (value[attributeName] !== undefined || !areAnyRequiredIfMet(requiredIf, value)) {
++        continue
++      }
++
++      ctx.addIssue({
++        code: z.ZodIssueCode.custom,
++        path: [attributeName],
++        message: `Attribute '${attributeName}' is required when a sibling attribute matches its conditional requirement.`
++      })
++    }
++  })
++}
+diff --git a/src/schema/any/schema_.ts b/src/schema/any/schema_.ts
+index d6f7b9d6..365f465f 100644
+--- a/src/schema/any/schema_.ts
++++ b/src/schema/any/schema_.ts
+@@ -12,10 +12,12 @@ import type {
+   Always,
+   AtLeastOnce,
+   Never,
++  RequiredIfProp,
+   Schema,
+   SchemaRequiredProp,
+   Validator
+ } from '../types/index.js'
++import { appendRequiredIf } from '../utils/requiredIf.js'
+ import type { ResolveAnySchema } from './resolve.js'
+ import { AnySchema } from './schema.js'
+ import type { AnySchemaProps } from './types.js'
+@@ -85,6 +87,30 @@ export class AnySchema_<PROPS extends AnySchemaProps = AnySchemaProps> extends A
+     return new AnySchema_(overwrite(this.props, { savedAs: nextSavedAs }))
+   }
+ 
++  /**
++   * Tag attribute as required if a sibling attribute is set to one of the provided values
++   *
++   * Can be used multiple times (conditional requirements are joined with **OR** semantics)
++   *
++   * @param attributeName Name of the sibling attribute
++   * @param values Values of the sibling attribute which make this attribute required
++   * @example
++   * map({
++   *   pokemonClass: string().enum('Pokemon', 'Trainer'),
++   *   ability: string().optional().requiredIf('pokemonClass', 'Pokemon')
++   * })
++   */
++  requiredIf(
++    attributeName: string,
++    ...values: unknown[]
++  ): AnySchema_<Overwrite<PROPS, { requiredIf: RequiredIfProp[] }>> {
++    return new AnySchema_(
++      overwrite(this.props, {
++        requiredIf: appendRequiredIf(this.props.requiredIf, attributeName, values)
++      })
++    )
++  }
++
+   /**
+    * Cast attribute TS type
+    */
+diff --git a/src/schema/anyOf/schema_.ts b/src/schema/anyOf/schema_.ts
+index c6cbc45f..579b7b29 100644
+--- a/src/schema/anyOf/schema_.ts
++++ b/src/schema/anyOf/schema_.ts
+@@ -11,12 +11,14 @@ import type {
+   Always,
+   AtLeastOnce,
+   Never,
++  RequiredIfProp,
+   Schema,
+   SchemaRequiredProp,
+   Validator
+ } from '../types/index.js'
+ import type { LightTuple } from '../utils/light.js'
+ import { lightTuple } from '../utils/light.js'
++import { appendRequiredIf } from '../utils/requiredIf.js'
+ import { AnyOfSchema } from './schema.js'
+ import type { AnyOfElementSchema, AnyOfSchemaProps, Discriminator } from './types.js'
+ 
+@@ -88,6 +90,26 @@ export class AnyOfSchema_<
+     return new AnyOfSchema_(this.elements, overwrite(this.props, { savedAs: nextSavedAs }))
+   }
+ 
++  /**
++   * Tag attribute as required if a sibling attribute is set to one of the provided values
++   *
++   * Can be used multiple times (conditional requirements are joined with **OR** semantics)
++   *
++   * @param attributeName Name of the sibling attribute
++   * @param values Values of the sibling attribute which make this attribute required
++   */
++  requiredIf(
++    attributeName: string,
++    ...values: unknown[]
++  ): AnyOfSchema_<ELEMENTS, Overwrite<PROPS, { requiredIf: RequiredIfProp[] }>> {
++    return new AnyOfSchema_(
++      this.elements,
++      overwrite(this.props, {
++        requiredIf: appendRequiredIf(this.props.requiredIf, attributeName, values)
++      })
++    )
++  }
++
+   /**
+    * Discriminates the union with a shared string attribute with enum
+    */
+diff --git a/src/schema/binary/schema_.ts b/src/schema/binary/schema_.ts
+index bc804c47..8cfe4625 100644
+--- a/src/schema/binary/schema_.ts
++++ b/src/schema/binary/schema_.ts
+@@ -13,10 +13,12 @@ import type {
+   Always,
+   AtLeastOnce,
+   Never,
++  RequiredIfProp,
+   Schema,
+   SchemaRequiredProp,
+   Validator
+ } from '../types/index.js'
++import { appendRequiredIf } from '../utils/requiredIf.js'
+ import type { ResolveBinarySchema, ResolvedBinarySchema } from './resolve.js'
+ import { BinarySchema } from './schema.js'
+ import type { BinarySchemaProps } from './types.js'
+@@ -88,6 +90,30 @@ export class BinarySchema_<
+     return new BinarySchema_(overwrite(this.props, { savedAs: nextSavedAs }))
+   }
+ 
++  /**
++   * Tag attribute as required if a sibling attribute is set to one of the provided values
++   *
++   * Can be used multiple times (conditional requirements are joined with **OR** semantics)
++   *
++   * @param attributeName Name of the sibling attribute
++   * @param values Values of the sibling attribute which make this attribute required
++   * @example
++   * map({
++   *   pokemonClass: string().enum('Pokemon', 'Trainer'),
++   *   ability: string().optional().requiredIf('pokemonClass', 'Pokemon')
++   * })
++   */
++  requiredIf(
++    attributeName: string,
++    ...values: unknown[]
++  ): BinarySchema_<Overwrite<PROPS, { requiredIf: RequiredIfProp[] }>> {
++    return new BinarySchema_(
++      overwrite(this.props, {
++        requiredIf: appendRequiredIf(this.props.requiredIf, attributeName, values)
++      })
++    )
++  }
++
+   /**
+    * Provide a finite list of possible values for attribute
+    * (For typing reasons, enums are only available as attribute methods, not as input props)
+diff --git a/src/schema/boolean/schema_.ts b/src/schema/boolean/schema_.ts
+index 32a1b807..ff2b0d77 100644
+--- a/src/schema/boolean/schema_.ts
++++ b/src/schema/boolean/schema_.ts
+@@ -13,10 +13,12 @@ import type {
+   Always,
+   AtLeastOnce,
+   Never,
++  RequiredIfProp,
+   Schema,
+   SchemaRequiredProp,
+   Validator
+ } from '../types/index.js'
++import { appendRequiredIf } from '../utils/requiredIf.js'
+ import type { ResolveBooleanSchema, ResolvedBooleanSchema } from './resolve.js'
+ import { BooleanSchema } from './schema.js'
+ import type { BooleanSchemaProps } from './types.js'
+@@ -88,6 +90,30 @@ export class BooleanSchema_<
+     return new BooleanSchema_(overwrite(this.props, { savedAs: nextSavedAs }))
+   }
+ 
++  /**
++   * Tag attribute as required if a sibling attribute is set to one of the provided values
++   *
++   * Can be used multiple times (conditional requirements are joined with **OR** semantics)
++   *
++   * @param attributeName Name of the sibling attribute
++   * @param values Values of the sibling attribute which make this attribute required
++   * @example
++   * map({
++   *   pokemonClass: string().enum('Pokemon', 'Trainer'),
++   *   ability: string().optional().requiredIf('pokemonClass', 'Pokemon')
++   * })
++   */
++  requiredIf(
++    attributeName: string,
++    ...values: unknown[]
++  ): BooleanSchema_<Overwrite<PROPS, { requiredIf: RequiredIfProp[] }>> {
++    return new BooleanSchema_(
++      overwrite(this.props, {
++        requiredIf: appendRequiredIf(this.props.requiredIf, attributeName, values)
++      })
++    )
++  }
++
+   /**
+    * Provide a finite list of possible values for attribute
+    * (For typing reasons, enums are only available as attribute methods, not as input props)
+diff --git a/src/schema/item/schema.ts b/src/schema/item/schema.ts
+index cfd9381c..ea82828d 100644
+--- a/src/schema/item/schema.ts
++++ b/src/schema/item/schema.ts
+@@ -2,6 +2,7 @@ import { DynamoDBToolboxError } from '~/errors/index.js'
+ 
+ import type { SchemaProps, SchemaRequiredProp } from '../types/index.js'
+ import { checkSchemaProps } from '../utils/checkSchemaProps.js'
++import { checkRequiredIfProps } from '../utils/requiredIf.js'
+ import type { ItemAttributes } from './types.js'
+ 
+ export class ItemSchema<ATTRIBUTES extends ItemAttributes = ItemAttributes> {
+@@ -80,6 +81,12 @@ export class ItemSchema<ATTRIBUTES extends ItemAttributes = ItemAttributes> {
+       }
+ 
+       requiredAttributeNames[attributeRequired].add(attributeName)
++
++      checkRequiredIfProps(
++        this.attributes,
++        attributeName,
++        [path, attributeName].filter(Boolean).join('.')
++      )
+     }
+ 
+     for (const [attributeName, attribute] of Object.entries(this.attributes)) {
+diff --git a/src/schema/list/schema_.ts b/src/schema/list/schema_.ts
+index 98061b1b..a6d7062d 100644
+--- a/src/schema/list/schema_.ts
++++ b/src/schema/list/schema_.ts
+@@ -11,6 +11,7 @@ import type {
+   Always,
+   AtLeastOnce,
+   Never,
++  RequiredIfProp,
+   Schema,
+   SchemaProps,
+   SchemaRequiredProp,
+@@ -18,6 +19,7 @@ import type {
+ } from '../types/index.js'
+ import type { Light } from '../utils/light.js'
+ import { light } from '../utils/light.js'
++import { appendRequiredIf } from '../utils/requiredIf.js'
+ import { ListSchema } from './schema.js'
+ import type { ListElementSchema } from './types.js'
+ 
+@@ -103,6 +105,26 @@ export class ListSchema_<
+     return new ListSchema_(this.elements, overwrite(this.props, { savedAs: nextSavedAs }))
+   }
+ 
++  /**
++   * Tag attribute as required if a sibling attribute is set to one of the provided values
++   *
++   * Can be used multiple times (conditional requirements are joined with **OR** semantics)
++   *
++   * @param attributeName Name of the sibling attribute
++   * @param values Values of the sibling attribute which make this attribute required
++   */
++  requiredIf(
++    attributeName: string,
++    ...values: unknown[]
++  ): ListSchema_<ELEMENTS, Overwrite<PROPS, { requiredIf: RequiredIfProp[] }>> {
++    return new ListSchema_(
++      this.elements,
++      overwrite(this.props, {
++        requiredIf: appendRequiredIf(this.props.requiredIf, attributeName, values)
++      })
++    )
++  }
++
+   /**
+    * Provide a default value for attribute in Primary Key computing
+    *
+diff --git a/src/schema/map/schema.ts b/src/schema/map/schema.ts
+index 71e7a7b2..d22cfde9 100644
+--- a/src/schema/map/schema.ts
++++ b/src/schema/map/schema.ts
+@@ -2,6 +2,7 @@ import { DynamoDBToolboxError } from '~/errors/index.js'
+ 
+ import type { SchemaProps, SchemaRequiredProp } from '../types/index.js'
+ import { checkSchemaProps } from '../utils/checkSchemaProps.js'
++import { checkRequiredIfProps } from '../utils/requiredIf.js'
+ import type { MapAttributes } from './types.js'
+ 
+ export class MapSchema<
+@@ -83,6 +84,12 @@ export class MapSchema<
+       }
+ 
+       requiredAttributeNames[attributeRequired].add(attributeName)
++
++      checkRequiredIfProps(
++        this.attributes,
++        attributeName,
++        [path, attributeName].filter(Boolean).join('.')
++      )
+     }
+ 
+     for (const [attributeName, attribute] of Object.entries(this.attributes)) {
+diff --git a/src/schema/map/schema_.ts b/src/schema/map/schema_.ts
+index c915f250..62154d69 100644
+--- a/src/schema/map/schema_.ts
++++ b/src/schema/map/schema_.ts
+@@ -13,6 +13,7 @@ import type {
+   Always,
+   AtLeastOnce,
+   Never,
++  RequiredIfProp,
+   Schema,
+   SchemaProps,
+   SchemaRequiredProp,
+@@ -20,6 +21,7 @@ import type {
+ } from '../types/index.js'
+ import type { Light, LightObj } from '../utils/light.js'
+ import { lightObj } from '../utils/light.js'
++import { appendRequiredIf } from '../utils/requiredIf.js'
+ import { MapSchema } from './schema.js'
+ import type { MapAttributes } from './types.js'
+ 
+@@ -97,6 +99,26 @@ export class MapSchema_<
+     return new MapSchema_(this.attributes, overwrite(this.props, { savedAs: nextSavedAs }))
+   }
+ 
++  /**
++   * Tag attribute as required if a sibling attribute is set to one of the provided values
++   *
++   * Can be used multiple times (conditional requirements are joined with **OR** semantics)
++   *
++   * @param attributeName Name of the sibling attribute
++   * @param values Values of the sibling attribute which make this attribute required
++   */
++  requiredIf(
++    attributeName: string,
++    ...values: unknown[]
++  ): MapSchema_<ATTRIBUTES, Overwrite<PROPS, { requiredIf: RequiredIfProp[] }>> {
++    return new MapSchema_(
++      this.attributes,
++      overwrite(this.props, {
++        requiredIf: appendRequiredIf(this.props.requiredIf, attributeName, values)
++      })
++    )
++  }
++
+   /**
+    * Provide a default value during Primary Key computing
+    *
+diff --git a/src/schema/null/schema_.ts b/src/schema/null/schema_.ts
+index 0362d2a7..6599bf5d 100644
+--- a/src/schema/null/schema_.ts
++++ b/src/schema/null/schema_.ts
+@@ -13,11 +13,13 @@ import type {
+   Always,
+   AtLeastOnce,
+   Never,
++  RequiredIfProp,
+   Schema,
+   SchemaProps,
+   SchemaRequiredProp,
+   Validator
+ } from '../types/index.js'
++import { appendRequiredIf } from '../utils/requiredIf.js'
+ import type { ResolvedNullSchema } from './resolve.js'
+ import { NullSchema } from './schema.js'
+ import type { NullSchemaProps } from './types.js'
+@@ -89,6 +91,30 @@ export class NullSchema_<
+     return new NullSchema_(overwrite(this.props, { savedAs: nextSavedAs }))
+   }
+ 
++  /**
++   * Tag attribute as required if a sibling attribute is set to one of the provided values
++   *
++   * Can be used multiple times (conditional requirements are joined with **OR** semantics)
++   *
++   * @param attributeName Name of the sibling attribute
++   * @param values Values of the sibling attribute which make this attribute required
++   * @example
++   * map({
++   *   pokemonClass: string().enum('Pokemon', 'Trainer'),
++   *   ability: string().optional().requiredIf('pokemonClass', 'Pokemon')
++   * })
++   */
++  requiredIf(
++    attributeName: string,
++    ...values: unknown[]
++  ): NullSchema_<Overwrite<PROPS, { requiredIf: RequiredIfProp[] }>> {
++    return new NullSchema_(
++      overwrite(this.props, {
++        requiredIf: appendRequiredIf(this.props.requiredIf, attributeName, values)
++      })
++    )
++  }
++
+   /**
+    * Provide a finite list of possible values for attribute
+    * (For typing reasons, enums are only available as attribute methods, not as input props)
+diff --git a/src/schema/number/schema_.ts b/src/schema/number/schema_.ts
+index fa9364ff..6b3f4d28 100644
+--- a/src/schema/number/schema_.ts
++++ b/src/schema/number/schema_.ts
+@@ -13,10 +13,12 @@ import type {
+   Always,
+   AtLeastOnce,
+   Never,
++  RequiredIfProp,
+   Schema,
+   SchemaRequiredProp,
+   Validator
+ } from '../types/index.js'
++import { appendRequiredIf } from '../utils/requiredIf.js'
+ import type { ResolveNumberSchema, ResolvedNumberSchema } from './resolve.js'
+ import { NumberSchema } from './schema.js'
+ import type { NumberSchemaProps } from './types.js'
+@@ -88,6 +90,30 @@ export class NumberSchema_<
+     return new NumberSchema_(overwrite(this.props, { savedAs: nextSavedAs }))
+   }
+ 
++  /**
++   * Tag attribute as required if a sibling attribute is set to one of the provided values
++   *
++   * Can be used multiple times (conditional requirements are joined with **OR** semantics)
++   *
++   * @param attributeName Name of the sibling attribute
++   * @param values Values of the sibling attribute which make this attribute required
++   * @example
++   * map({
++   *   pokemonClass: string().enum('Pokemon', 'Trainer'),
++   *   ability: string().optional().requiredIf('pokemonClass', 'Pokemon')
++   * })
++   */
++  requiredIf(
++    attributeName: string,
++    ...values: unknown[]
++  ): NumberSchema_<Overwrite<PROPS, { requiredIf: RequiredIfProp[] }>> {
++    return new NumberSchema_(
++      overwrite(this.props, {
++        requiredIf: appendRequiredIf(this.props.requiredIf, attributeName, values)
++      })
++    )
++  }
++
+   /**
+    * Provide a finite list of possible values for attribute
+    * (For typing reasons, enums are only available as attribute methods, not as input props)
+diff --git a/src/schema/record/schema_.ts b/src/schema/record/schema_.ts
+index 2b5aa73c..0a4e1e8a 100644
+--- a/src/schema/record/schema_.ts
++++ b/src/schema/record/schema_.ts
+@@ -12,12 +12,14 @@ import type {
+   Always,
+   AtLeastOnce,
+   Never,
++  RequiredIfProp,
+   Schema,
+   SchemaRequiredProp,
+   Validator
+ } from '../types/index.js'
+ import type { Light } from '../utils/light.js'
+ import { light } from '../utils/light.js'
++import { appendRequiredIf } from '../utils/requiredIf.js'
+ import { RecordSchema } from './schema.js'
+ import type { RecordElementSchema, RecordKeySchema, RecordSchemaProps } from './types.js'
+ 
+@@ -126,6 +128,27 @@ export class RecordSchema_<
+     )
+   }
+ 
++  /**
++   * Tag attribute as required if a sibling attribute is set to one of the provided values
++   *
++   * Can be used multiple times (conditional requirements are joined with **OR** semantics)
++   *
++   * @param attributeName Name of the sibling attribute
++   * @param values Values of the sibling attribute which make this attribute required
++   */
++  requiredIf(
++    attributeName: string,
++    ...values: unknown[]
++  ): RecordSchema_<KEYS, ELEMENTS, Overwrite<PROPS, { requiredIf: RequiredIfProp[] }>> {
++    return new RecordSchema_(
++      this.keys,
++      this.elements,
++      overwrite(this.props, {
++        requiredIf: appendRequiredIf(this.props.requiredIf, attributeName, values)
++      })
++    )
++  }
++
+   /**
+    * Tag record as partial
+    */
+diff --git a/src/schema/set/schema_.ts b/src/schema/set/schema_.ts
+index 25b40bf0..89852e5f 100644
+--- a/src/schema/set/schema_.ts
++++ b/src/schema/set/schema_.ts
+@@ -11,6 +11,7 @@ import type {
+   Always,
+   AtLeastOnce,
+   Never,
++  RequiredIfProp,
+   Schema,
+   SchemaProps,
+   SchemaRequiredProp,
+@@ -18,6 +19,7 @@ import type {
+ } from '../types/index.js'
+ import type { Light } from '../utils/light.js'
+ import { light } from '../utils/light.js'
++import { appendRequiredIf } from '../utils/requiredIf.js'
+ import { SetSchema } from './schema.js'
+ import type { SetElementSchema } from './types.js'
+ 
+@@ -100,6 +102,26 @@ export class SetSchema_<
+     return new SetSchema_(this.elements, overwrite(this.props, { savedAs: nextSavedAs }))
+   }
+ 
++  /**
++   * Tag attribute as required if a sibling attribute is set to one of the provided values
++   *
++   * Can be used multiple times (conditional requirements are joined with **OR** semantics)
++   *
++   * @param attributeName Name of the sibling attribute
++   * @param values Values of the sibling attribute which make this attribute required
++   */
++  requiredIf(
++    attributeName: string,
++    ...values: unknown[]
++  ): SetSchema_<ELEMENTS, Overwrite<PROPS, { requiredIf: RequiredIfProp[] }>> {
++    return new SetSchema_(
++      this.elements,
++      overwrite(this.props, {
++        requiredIf: appendRequiredIf(this.props.requiredIf, attributeName, values)
++      })
++    )
++  }
++
+   /**
+    * Provide a default value for attribute in Primary Key computing
+    *
+diff --git a/src/schema/string/schema_.ts b/src/schema/string/schema_.ts
+index 4e7e500f..79abfd14 100644
+--- a/src/schema/string/schema_.ts
++++ b/src/schema/string/schema_.ts
+@@ -13,10 +13,12 @@ import type {
+   Always,
+   AtLeastOnce,
+   Never,
++  RequiredIfProp,
+   Schema,
+   SchemaRequiredProp,
+   Validator
+ } from '../types/index.js'
++import { appendRequiredIf } from '../utils/requiredIf.js'
+ import type { ResolveStringSchema, ResolvedStringSchema } from './resolve.js'
+ import { StringSchema } from './schema.js'
+ import type { StringSchemaProps } from './types.js'
+@@ -88,6 +90,30 @@ export class StringSchema_<
+     return new StringSchema_(overwrite(this.props, { savedAs: nextSavedAs }))
+   }
+ 
++  /**
++   * Tag attribute as required if a sibling attribute is set to one of the provided values
++   *
++   * Can be used multiple times (conditional requirements are joined with **OR** semantics)
++   *
++   * @param attributeName Name of the sibling attribute
++   * @param values Values of the sibling attribute which make this attribute required
++   * @example
++   * map({
++   *   pokemonClass: string().enum('Pokemon', 'Trainer'),
++   *   ability: string().optional().requiredIf('pokemonClass', 'Pokemon')
++   * })
++   */
++  requiredIf(
++    attributeName: string,
++    ...values: unknown[]
++  ): StringSchema_<Overwrite<PROPS, { requiredIf: RequiredIfProp[] }>> {
++    return new StringSchema_(
++      overwrite(this.props, {
++        requiredIf: appendRequiredIf(this.props.requiredIf, attributeName, values)
++      })
++    )
++  }
++
+   /**
+    * Provide a finite list of possible values for attribute
+    * (For typing reasons, enums are only available as attribute methods, not as input props)
+diff --git a/src/schema/types/index.ts b/src/schema/types/index.ts
+index 1836a678..5a1014c5 100644
+--- a/src/schema/types/index.ts
++++ b/src/schema/types/index.ts
+@@ -14,4 +14,11 @@ export type { Paths, SchemaPaths, ItemSchemaPaths, StringToEscape, AppendKey } f
+ export * from './schema.js'
+ export * from './attribute.js'
+ export type { Validator } from './validator.js'
+-export type { SchemaProps, AtLeastOnce, Always, Never, SchemaRequiredProp } from './schemaProps.js'
++export type {
++  SchemaProps,
++  AtLeastOnce,
++  Always,
++  Never,
++  SchemaRequiredProp,
++  RequiredIfProp
++} from './schemaProps.js'
+diff --git a/src/schema/types/schemaProps.ts b/src/schema/types/schemaProps.ts
+index d84b6f99..08f059bf 100644
+--- a/src/schema/types/schemaProps.ts
++++ b/src/schema/types/schemaProps.ts
+@@ -20,8 +20,20 @@ export type Always = 'always'
+  */
+ export type SchemaRequiredProp = Never | AtLeastOnce | Always
+ 
++/**
++ * Conditional requirement: Tags an attribute as required if the value of the
++ * `attributeName` attribute (a sibling attribute) matches one of the `values`
++ *
++ * Multiple conditional requirements are joined with **OR** semantics
++ */
++export interface RequiredIfProp {
++  attributeName: string
++  values: unknown[]
++}
++
+ export interface SchemaProps {
+   required?: SchemaRequiredProp
++  requiredIf?: RequiredIfProp[]
+   hidden?: boolean
+   key?: boolean
+   savedAs?: string
+diff --git a/src/schema/utils/checkSchemaProps.ts b/src/schema/utils/checkSchemaProps.ts
+index 6461c0cc..8088605a 100644
+--- a/src/schema/utils/checkSchemaProps.ts
++++ b/src/schema/utils/checkSchemaProps.ts
+@@ -3,6 +3,7 @@ import { isBoolean } from '~/utils/validation/isBoolean.js'
+ import { isString } from '~/utils/validation/isString.js'
+ 
+ import type { SchemaProps, SchemaRequiredProp } from '../types/index.js'
++import { isValidRequiredIf } from './requiredIf.js'
+ 
+ export const schemaRequiredPropSet = new Set<SchemaRequiredProp>(['never', 'atLeastOnce', 'always'])
+ 
+@@ -14,7 +15,7 @@ export const schemaRequiredPropSet = new Set<SchemaRequiredProp>(['never', 'atLe
+  * @return void
+  */
+ export const checkSchemaProps = (props: SchemaProps, path?: string): void => {
+-  const { required, hidden, key, savedAs } = props
++  const { required, requiredIf, hidden, key, savedAs } = props
+ 
+   if (required !== undefined && !schemaRequiredPropSet.has(required)) {
+     throw new DynamoDBToolboxError('schema.invalidProp', {
+@@ -32,6 +33,22 @@ export const checkSchemaProps = (props: SchemaProps, path?: string): void => {
+     })
+   }
+ 
++  if (requiredIf !== undefined && !isValidRequiredIf(requiredIf)) {
++    throw new DynamoDBToolboxError('schema.invalidProp', {
++      message: `Invalid prop type${
++        path !== undefined ? ` at path '${path}'` : ''
++      }. Property: 'requiredIf'. Expected: Array<{ attributeName: string; values: unknown[] }>. Received: ${String(
++        requiredIf
++      )}.`,
++      path,
++      payload: {
++        propName: 'requiredIf',
++        expected: 'Array<{ attributeName: string; values: unknown[] }>',
++        received: requiredIf
++      }
++    })
++  }
++
+   if (hidden !== undefined && !isBoolean(hidden)) {
+     throw new DynamoDBToolboxError('schema.invalidProp', {
+       message: `Invalid prop type${
+diff --git a/src/schema/utils/requiredIf.ts b/src/schema/utils/requiredIf.ts
+new file mode 100644
+index 00000000..e531cd96
+--- /dev/null
++++ b/src/schema/utils/requiredIf.ts
+@@ -0,0 +1,172 @@
++import { DynamoDBToolboxError } from '~/errors/index.js'
++import { isArray } from '~/utils/validation/isArray.js'
++import { isBinary } from '~/utils/validation/isBinary.js'
++import { isObject } from '~/utils/validation/isObject.js'
++import { isString } from '~/utils/validation/isString.js'
++
++import type { RequiredIfProp, Schema } from '../types/index.js'
++
++/**
++ * Deeply compares two attribute values (used to match `requiredIf` trigger values)
++ *
++ * @param valueA unknown
++ * @param valueB unknown
++ */
++export const areValuesEqual = (valueA: unknown, valueB: unknown): boolean => {
++  if (valueA === valueB) {
++    return true
++  }
++
++  if (isBinary(valueA) && isBinary(valueB)) {
++    return valueA.length === valueB.length && valueA.every((byte, index) => byte === valueB[index])
++  }
++
++  if (Array.isArray(valueA) && Array.isArray(valueB)) {
++    return (
++      valueA.length === valueB.length &&
++      valueA.every((element, index) => areValuesEqual(element, valueB[index]))
++    )
++  }
++
++  if (isObject(valueA) && isObject(valueB)) {
++    const keysA = Object.keys(valueA)
++    const keysB = Object.keys(valueB)
++
++    return (
++      keysA.length === keysB.length &&
++      keysA.every(
++        key =>
++          key in valueB &&
++          areValuesEqual(valueA[key as keyof typeof valueA], valueB[key as keyof typeof valueB])
++      )
++    )
++  }
++
++  return false
++}
++
++/**
++ * Appends a conditional requirement to a list of conditional requirements
++ * (Conditional requirements are joined with **OR** semantics)
++ *
++ * @param requiredIfProp _(optional)_ Existing conditional requirements
++ * @param attributeName Name of the sibling attribute
++ * @param values Values of the sibling attribute which make the attribute required
++ */
++export const appendRequiredIf = (
++  requiredIfProp: RequiredIfProp[] | undefined,
++  attributeName: string,
++  values: unknown[]
++): RequiredIfProp[] => [...(requiredIfProp ?? []), { attributeName, values }]
++
++/**
++ * Whether a conditional requirement is met (i.e. if the sibling attribute is set to one of the trigger values)
++ *
++ * **Note**: Absent sibling attributes never meet conditional requirements
++ *
++ * @param requiredIfProp RequiredIfProp
++ * @param siblingValues Formatted values of the sibling attributes
++ */
++export const isRequiredIfMet = (
++  requiredIfProp: RequiredIfProp,
++  siblingValues: Record<string, unknown>
++): boolean => {
++  const controllingValue = siblingValues[requiredIfProp.attributeName]
++
++  if (controllingValue === undefined) {
++    return false
++  }
++
++  return requiredIfProp.values.some(value => areValuesEqual(value, controllingValue))
++}
++
++/**
++ * Whether a conditional requirement is met (i.e. if any of the conditional requirements is met)
++ *
++ * @param requiredIfProp _(optional)_ Conditional requirements
++ * @param siblingValues Formatted values of the sibling attributes
++ */
++export const areAnyRequiredIfMet = (
++  requiredIfProp: RequiredIfProp[] | undefined,
++  siblingValues: Record<string, unknown>
++): boolean =>
++  requiredIfProp !== undefined &&
++  requiredIfProp.some(condition => isRequiredIfMet(condition, siblingValues))
++
++/**
++ * Whether a value is a valid list of conditional requirements
++ *
++ * @param value unknown
++ */
++export const isValidRequiredIf = (value: unknown): value is RequiredIfProp[] =>
++  isArray(value) &&
++  value.every((condition: unknown) => {
++    if (!isObject(condition)) {
++      return false
++    }
++
++    const { attributeName, values } = condition as unknown as RequiredIfProp
++
++    return isString(attributeName) && attributeName !== '' && isArray(values) && values.length > 0
++  })
++
++/**
++ * Validates the conditional requirements of an attribute (i.e. its sibling attributes exist,
++ * it does not reference itself and it is not a key attribute)
++ *
++ * @param attributes Sibling attributes
++ * @param attributeName Name of the conditionally required attribute
++ * @param path Path of the attribute in the parent schema (string)
++ */
++export const checkRequiredIfProps = (
++  attributes: Record<string, Schema>,
++  attributeName: string,
++  path?: string
++): void => {
++  const attributeProps = (attributes[attributeName] as Schema | undefined)?.props
++  const { requiredIf, key } = attributeProps ?? {}
++
++  if (requiredIf === undefined) {
++    return
++  }
++
++  const formattedPath = path !== undefined ? ` at path '${path}'` : ''
++
++  if (key === true) {
++    throw new DynamoDBToolboxError('schema.invalidProp', {
++      message: `Invalid prop${formattedPath}. Property: 'requiredIf'. Key attributes are always required: Attribute '${attributeName}' cannot be conditionally required.`,
++      path,
++      payload: {
++        propName: 'requiredIf',
++        expected: 'Non-key attribute',
++        received: attributeName
++      }
++    })
++  }
++
++  for (const { attributeName: controllingAttributeName } of requiredIf) {
++    if (controllingAttributeName === attributeName) {
++      throw new DynamoDBToolboxError('schema.invalidProp', {
++        message: `Invalid prop${formattedPath}. Property: 'requiredIf'. Attribute '${attributeName}' cannot be conditionally required by itself.`,
++        path,
++        payload: {
++          propName: 'requiredIf',
++          expected: 'Sibling attribute',
++          received: controllingAttributeName
++        }
++      })
++    }
++
++    if (attributes[controllingAttributeName] === undefined) {
++      throw new DynamoDBToolboxError('schema.invalidProp', {
++        message: `Invalid prop${formattedPath}. Property: 'requiredIf'. Attribute '${attributeName}' is conditionally required by attribute '${controllingAttributeName}' which does not exist in the parent schema.`,
++        path,
++        payload: {
++          propName: 'requiredIf',
++          expected: 'Sibling attribute',
++          received: controllingAttributeName
++        }
++      })
++    }
++  }
++}
+diff --git a/src/schema/utils/requiredIf.unit.test.ts b/src/schema/utils/requiredIf.unit.test.ts
+new file mode 100644
+index 00000000..5d9b8ab1
+--- /dev/null
++++ b/src/schema/utils/requiredIf.unit.test.ts
+@@ -0,0 +1,148 @@
++import { DynamoDBToolboxError } from '~/errors/index.js'
++import { Parser } from '~/schema/actions/parse/index.js'
++import { defaultParseExtension } from '~/schema/actions/parse/utils.js'
++import { anyOf, boolean, item, list, map, number, record, set, string } from '~/schema/index.js'
++
++describe('requiredIf', () => {
++  describe('builder', () => {
++    test('appends conditional requirements with OR semantics', () => {
++      const schema = item({
++        foo: string().optional(),
++        bar: number().optional(),
++        baz: boolean().optional().requiredIf('foo', 'foo value').requiredIf('bar', 42)
++      })
++
++      expect(schema.attributes.baz?.props.requiredIf).toStrictEqual([
++        { attributeName: 'foo', values: ['foo value'] },
++        { attributeName: 'bar', values: [42] }
++      ])
++    })
++
++    test('is available on all schema types', () => {
++      const buildSchema = () =>
++        item({
++          foo: string().optional(),
++          anyAttr: anyOf(string(), number()).optional().requiredIf('foo', 'foo value'),
++          listAttr: list(string()).optional().requiredIf('foo', 'foo value'),
++          mapAttr: map({ bar: string() }).optional().requiredIf('foo', 'foo value'),
++          recordAttr: record(string(), string()).optional().requiredIf('foo', 'foo value'),
++          setAttr: set(string()).optional().requiredIf('foo', 'foo value'),
++          nestedAttr: map({
++            foo: string().optional(),
++            bar: string().optional().requiredIf('foo', 'foo value')
++          }).optional()
++        })
++
++      expect(() => buildSchema().check()).not.toThrow()
++
++      const parser = new Parser(buildSchema())
++
++      expect(() => parser.parse({ foo: 'foo value' })).toThrow(DynamoDBToolboxError)
++    })
++  })
++
++  describe('check', () => {
++    test('rejects unknown controlling attributes', () => {
++      expect(() =>
++        item({ foo: string().optional().requiredIf('bar', 'bar value') }).check()
++      ).toThrow(DynamoDBToolboxError)
++    })
++
++    test('rejects self-references', () => {
++      expect(() =>
++        item({ foo: string().optional().requiredIf('foo', 'foo value') }).check()
++      ).toThrow(DynamoDBToolboxError)
++    })
++
++    test('rejects key attributes', () => {
++      expect(() =>
++        item({
++          pk: string().key().requiredIf('foo', 'foo value'),
++          foo: string().optional()
++        }).check()
++      ).toThrow(DynamoDBToolboxError)
++    })
++
++    test('accepts valid conditional requirements', () => {
++      expect(() =>
++        map({
++          foo: string().optional(),
++          bar: string().optional().requiredIf('foo', 'foo value'),
++          nested: map({ baz: number().optional(), qux: number().optional().requiredIf('baz', 42) })
++        }).check()
++      ).not.toThrow()
++    })
++  })
++
++  describe('parsing', () => {
++    const buildSchema = () =>
++      item({
++        pokemonClass: string().optional(),
++        ability: string().optional().requiredIf('pokemonClass', 'Pokemon'),
++        badge: string().optional().requiredIf('pokemonClass', 'Trainer', 'Gym'),
++        nested: map({
++          kind: string().optional(),
++          dep: number().optional().requiredIf('kind', 'deep')
++        }).optional()
++      })
++
++    test('throws if a conditional requirement is met and the attribute is absent', () => {
++      const parser = new Parser(buildSchema())
++
++      expect(() => parser.parse({ pokemonClass: 'Pokemon' })).toThrowError(DynamoDBToolboxError)
++      expect(() => parser.parse({ pokemonClass: 'Gym' })).toThrowError(DynamoDBToolboxError)
++      expect(() => parser.parse({ nested: { kind: 'deep' } })).toThrowError(DynamoDBToolboxError)
++
++      try {
++        parser.parse({ pokemonClass: 'Pokemon' })
++      } catch (error) {
++        expect(DynamoDBToolboxError.match(error, 'parsing.attributeRequired')).toBe(true)
++      }
++    })
++
++    test('does not throw if the conditional requirement is not met', () => {
++      const parser = new Parser(buildSchema())
++
++      expect(() => parser.parse({})).not.toThrow()
++      expect(() => parser.parse({ pokemonClass: 'Rookie' })).not.toThrow()
++      expect(() => parser.parse({ nested: { kind: 'shallow' } })).not.toThrow()
++    })
++
++    test('does not throw if the attribute is provided', () => {
++      const parser = new Parser(buildSchema())
++
++      expect(() =>
++        parser.parse({ pokemonClass: 'Pokemon', ability: 'fly', nested: { kind: 'deep', dep: 42 } })
++      ).not.toThrow()
++    })
++
++    test('defaults satisfy conditional requirements', () => {
++      const schema = item({
++        pokemonClass: string().optional(),
++        ability: string().optional().requiredIf('pokemonClass', 'Pokemon').putDefault('fly')
++      })
++
++      expect(() => new Parser(schema).parse({ pokemonClass: 'Pokemon' })).not.toThrow()
++    })
++
++    test('statically required attributes take precedence', () => {
++      const schema = item({
++        pokemonClass: string().optional(),
++        ability: string().required('always').requiredIf('pokemonClass', 'Pokemon')
++      })
++
++      expect(() => new Parser(schema).parse({})).toThrow(DynamoDBToolboxError)
++    })
++
++    test('update modes are not validated at parsing time', () => {
++      const parser = new Parser(buildSchema())
++
++      expect(() =>
++        parser.parse(
++          { pokemonClass: 'Pokemon' },
++          { mode: 'update', parseExtension: defaultParseExtension }
++        )
++      ).not.toThrow()
++    })
++  })
++})

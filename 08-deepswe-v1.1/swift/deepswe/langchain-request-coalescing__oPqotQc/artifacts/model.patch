@@ -1,0 +1,1922 @@
+diff --git a/libs/core/langchain_core/runnables/__init__.py b/libs/core/langchain_core/runnables/__init__.py
+index 70306d891..264cd7cec 100644
+--- a/libs/core/langchain_core/runnables/__init__.py
++++ b/libs/core/langchain_core/runnables/__init__.py
+@@ -35,6 +35,11 @@ if TYPE_CHECKING:
+         chain,
+     )
+     from langchain_core.runnables.branch import RunnableBranch
++    from langchain_core.runnables.coalesce import (
++        CoalesceBackend,
++        CoalesceStats,
++        InMemoryCoalesceBackend,
++    )
+     from langchain_core.runnables.config import (
+         RunnableConfig,
+         ensure_config,
+@@ -62,10 +67,13 @@ if TYPE_CHECKING:
+ 
+ __all__ = (
+     "AddableDict",
++    "CoalesceBackend",
++    "CoalesceStats",
+     "ConfigurableField",
+     "ConfigurableFieldMultiOption",
+     "ConfigurableFieldSingleOption",
+     "ConfigurableFieldSpec",
++    "InMemoryCoalesceBackend",
+     "RouterInput",
+     "RouterRunnable",
+     "Runnable",
+@@ -94,6 +102,9 @@ __all__ = (
+ 
+ _dynamic_imports = {
+     "chain": "base",
++    "CoalesceBackend": "coalesce",
++    "CoalesceStats": "coalesce",
++    "InMemoryCoalesceBackend": "coalesce",
+     "Runnable": "base",
+     "RunnableBinding": "base",
+     "RunnableGenerator": "base",
+diff --git a/libs/core/langchain_core/runnables/base.py b/libs/core/langchain_core/runnables/base.py
+index 29a7d8ed7..74b65a48b 100644
+--- a/libs/core/langchain_core/runnables/base.py
++++ b/libs/core/langchain_core/runnables/base.py
+@@ -104,6 +104,10 @@ if TYPE_CHECKING:
+         CallbackManagerForChainRun,
+     )
+     from langchain_core.prompts.base import BasePromptTemplate
++    from langchain_core.runnables.coalesce import (
++        CoalesceBackend,
++        RunnableCoalesce as RunnableCoalesceT,
++    )
+     from langchain_core.runnables.fallbacks import (
+         RunnableWithFallbacks as RunnableWithFallbacksT,
+     )
+@@ -2022,6 +2026,75 @@ class Runnable(ABC, Generic[Input, Output]):
+             exception_key=exception_key,
+         )
+ 
++    def with_coalesce(
++        self,
++        *,
++        backend: CoalesceBackend | None = None,
++    ) -> RunnableCoalesceT[Input, Output]:
++        """Coalesce concurrent duplicate requests, returning a new `Runnable`.
++
++        When several callers request the same input at the same time, the
++        underlying `Runnable` is executed once and every caller receives the
++        result of that single execution. Callers that arrive once the input is no
++        longer in flight trigger a fresh execution.
++
++        Coalescing covers `invoke`, `ainvoke`, `stream`, `astream`, `batch`,
++        `abatch` and their `*_as_completed` variants, all sharing one backend.
++        `transform`, `atransform` and event streaming are passed through.
++
++        Only the input value contributes to the coalescing key, so `config`,
++        `kwargs` and dictionary key ordering never split a single execution.
++
++        Args:
++            backend: Backend coordinating the in-flight requests. Callers sharing
++                a backend also share their in-flight state, which lets, e.g., an
++                async caller join a request started by a sync one. Defaults to a
++                new `InMemoryCoalesceBackend`, meaning separate wrappers
++                coalesce independently.
++
++        Returns:
++            A new `Runnable` that coalesces duplicate concurrent requests.
++
++        Example:
++            ```python
++            import time
++            from concurrent.futures import ThreadPoolExecutor
++
++            from langchain_core.runnables import RunnableLambda
++
++            calls = 0
++
++
++            def slow(x: int) -> int:
++                global calls
++                calls += 1
++                time.sleep(0.1)
++                return x + 1
++
++
++            runnable = RunnableLambda(slow).with_coalesce()
++
++            with ThreadPoolExecutor() as executor:
++                results = list(executor.map(runnable.invoke, [1, 1, 1]))
++
++            print(results)  # [2, 2, 2]
++            print(calls)  # 1
++            print(runnable.coalesce_info().coalesced)  # 2
++            ```
++        """
++        # Import locally to prevent circular import
++        from langchain_core.runnables.coalesce import (  # noqa: PLC0415
++            InMemoryCoalesceBackend,
++            RunnableCoalesce,
++        )
++
++        return RunnableCoalesce(
++            bound=self,
++            backend=backend if backend is not None else InMemoryCoalesceBackend(),
++            kwargs={},
++            config={},
++        )
++
+     """ --- Helper methods for Subclasses --- """
+ 
+     def _call_with_config(
+@@ -5951,6 +6024,7 @@ class RunnableBinding(RunnableBindingBase[Input, Output]):  # type: ignore[no-re
+         `Runnable`.
+     - `with_retry`: Bind a retry policy to the underlying `Runnable`.
+     - `with_fallbacks`: Bind a fallback policy to the underlying `Runnable`.
++    - `with_coalesce`: Share one execution between duplicate concurrent callers.
+ 
+     Example:
+     `bind`: Bind kwargs to pass to the underlying `Runnable` when running it.
+diff --git a/libs/core/langchain_core/runnables/coalesce.py b/libs/core/langchain_core/runnables/coalesce.py
+new file mode 100644
+index 000000000..26322918b
+--- /dev/null
++++ b/libs/core/langchain_core/runnables/coalesce.py
+@@ -0,0 +1,1001 @@
++"""Request coalescing (single flight) for `Runnable` objects.
++
++Coalescing makes sure that a burst of concurrent callers asking for the *same*
++input results in a single execution of the underlying `Runnable`. Every caller
++still gets its own result and its own callbacks, which makes this a cheap way to
++absorb duplicate work such as cache stampedes or retries from impatient clients.
++
++Use `Runnable.with_coalesce` to wrap a `Runnable`:
++
++```python
++from langchain_core.runnables import RunnableLambda
++
++slow = RunnableLambda(expensive_lookup)
++coalesced = slow.with_coalesce()
++
++# Two of these three calls join the first one.
++results = coalesced.batch(["question", "question", "question"])
++```
++"""
++
++from __future__ import annotations
++
++import asyncio
++import threading
++from abc import ABC, abstractmethod
++from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
++from concurrent.futures import FIRST_COMPLETED, wait
++from dataclasses import dataclass
++from typing import TYPE_CHECKING, Any, Literal, cast, overload
++
++from pydantic import BaseModel, Field
++from typing_extensions import override
++
++from langchain_core.runnables.base import RunnableBindingBase
++from langchain_core.runnables.config import (
++    RunnableConfig,
++    get_config_list,
++    get_executor_for_config,
++)
++from langchain_core.runnables.utils import (
++    Input,
++    Output,
++    gather_with_concurrency,
++)
++
++if TYPE_CHECKING:
++    from langchain_core.runnables.base import Runnable
++
++
++__all__ = [
++    "CoalesceBackend",
++    "CoalesceStats",
++    "InMemoryCoalesceBackend",
++]
++
++
++@dataclass
++class CoalesceStats:
++    """Counters describing what a `CoalesceBackend` has absorbed."""
++
++    active: int = 0
++    """Number of executions currently in flight."""
++
++    coalesced: int = 0
++    """Number of calls that joined an already in-flight execution."""
++
++    total: int = 0
++    """Total number of calls handed to the backend."""
++
++
++def _canonicalize(value: Any) -> Any:
++    """Return a hashable, key-order independent version of `value`.
++
++    Args:
++        value: Input value coming from a caller.
++
++    Returns:
++        Hashable representation that only depends on the *value* of the input.
++    """
++    if isinstance(value, Mapping):
++        items = sorted(
++            ((_canonicalize(k), _canonicalize(v)) for k, v in value.items()),
++            key=repr,
++        )
++        return ("map", tuple(items))
++    if isinstance(value, (list, tuple)):
++        return ("seq", tuple(_canonicalize(item) for item in value))
++    if isinstance(value, (set, frozenset)):
++        members = (_canonicalize(item) for item in value)
++        return ("set", tuple(sorted(members, key=repr)))
++    if isinstance(value, BaseModel):
++        try:
++            dumped = value.model_dump()
++        except Exception:
++            # Exotic models cannot be dumped, fall back to identity below.
++            dumped = None
++        if dumped is not None:
++            return ("model", type(value).__qualname__, _canonicalize(dumped))
++    try:
++        hash(value)
++    except TypeError:
++        return ("repr", type(value).__qualname__, repr(value))
++    return value
++
++
++def _coalesce_key(value: Any) -> tuple[str, Any]:
++    """Build the coalescing key of an input value.
++
++    Only the input value contributes to the key, so config, kwargs and dictionary
++    key ordering never split what should be a single execution.
++
++    Args:
++        value: Input value coming from a caller.
++
++    Returns:
++        Hashable key that can be used as a dictionary key.
++    """
++    return ("input", _canonicalize(value))
++
++
++class _CoalesceEntry:
++    """Bookkeeping for a single coalesced request."""
++
++    __slots__ = ("done", "error", "event", "futures", "result")
++
++    def __init__(self) -> None:
++        self.done = False
++        self.result: Any = None
++        self.error: BaseException | None = None
++        self.event = threading.Event()
++        self.futures: list[asyncio.Future] = []
++
++
++async def _asingle(value: Input) -> AsyncIterator[Input]:
++    """Yield a single value as an async iterator.
++
++    Args:
++        value: The only value to yield.
++
++    Yields:
++        The single value.
++    """
++    yield value
++
++
++def _set_future(
++    future: asyncio.Future, result: Any, error: BaseException | None
++) -> None:
++    """Resolve an `asyncio.Future` with a result or an error, from any thread.
++
++    Args:
++        future: Future to resolve.
++        result: Result to hand over.
++        error: Error to hand over.
++    """
++    if future.done():
++        return
++
++    def _apply() -> None:
++        if future.done():
++            return
++        if error is not None:
++            future.set_exception(error)
++        else:
++            future.set_result(result)
++
++    loop = future.get_loop()
++    try:
++        running = asyncio.get_running_loop()
++    except RuntimeError:
++        running = None
++    if running is loop:
++        _apply()
++    else:
++        loop.call_soon_threadsafe(_apply)
++
++
++def _finish(
++    entry: _CoalesceEntry, *, result: Any = None, error: BaseException | None = None
++) -> None:
++    """Mark an entry as done and hand its outcome to every waiter.
++
++    Args:
++        entry: Entry to finalize.
++        result: Result produced by the owning caller.
++        error: Exception raised by the owning caller.
++    """
++    entry.result = result
++    entry.error = error
++    entry.done = True
++    for future in list(entry.futures):
++        _set_future(future, result, error)
++    entry.event.set()
++
++
++def _outcome(entry: _CoalesceEntry) -> Any:
++    """Return the outcome stored in `entry`, re-raising its error if there is one.
++
++    Args:
++        entry: Finished entry.
++
++    Returns:
++        The result of the entry.
++    """
++    if entry.error is not None:
++        raise entry.error
++    return entry.result
++
++
++class _ChunkList(list):
++    """Chunks emitted by a coalesced stream.
++
++    Tagging the chunk list lets a joiner tell chunks apart from a plain result,
++    which matters because a single backend is shared by every method: a stream
++    caller may well join an execution started by `invoke`.
++    """
++
++
++def _aggregate(chunks: _ChunkList) -> Any:
++    """Reduce streamed chunks into a single value, mirroring `Runnable` behavior.
++
++    Args:
++        chunks: Chunks emitted by a coalesced stream.
++
++    Returns:
++        The accumulated value, or the last chunk when chunks are not addable.
++    """
++    if not chunks:
++        return None
++    output: Any = chunks[0]
++    for chunk in chunks[1:]:
++        try:
++            output = output + chunk
++        except TypeError:
++            output = chunk
++    return output
++
++
++class CoalesceBackend(ABC):
++    """Coordinates duplicate in-flight requests.
++
++    A backend tracks which requests are currently executing and lets late callers
++    wait for the ongoing execution instead of starting a duplicate one.
++
++    Implementations should be safe to use from multiple threads and from multiple
++    event loops.
++    """
++
++    @abstractmethod
++    def register(self, key: Any) -> bool:
++        """Try to become the owner of `key`.
++
++        Args:
++            key: Coalescing key of the request.
++
++        Returns:
++            `True` if the caller must execute the request, `False` if another
++            caller is already executing it and `join` should be used instead.
++        """
++
++    @abstractmethod
++    def join(self, key: Any) -> Any:
++        """Wait for the in-flight execution of `key` and return its result.
++
++        Args:
++            key: Coalescing key of the request.
++
++        Returns:
++            The result produced by the owning caller.
++
++        Raises:
++            KeyError: If no request is known for `key`.
++        """
++
++    @abstractmethod
++    def complete(
++        self,
++        key: Any,
++        *,
++        result: Any = None,
++        error: BaseException | None = None,
++    ) -> None:
++        """Record the outcome of `key` and wake up everyone waiting on it.
++
++        Args:
++            key: Coalescing key of the request.
++            result: Result produced by the owning caller.
++            error: Exception raised by the owning caller.
++        """
++
++    @abstractmethod
++    def is_active(self, key: Any) -> bool:
++        """Report whether `key` is currently being executed.
++
++        Args:
++            key: Coalescing key of the request.
++
++        Returns:
++            `True` if an execution for `key` is in flight.
++        """
++
++    @property
++    @abstractmethod
++    def stats(self) -> CoalesceStats:
++        """Counters describing what the backend has absorbed."""
++
++    async def aregister(self, key: Any) -> bool:
++        """Async counterpart of `register`.
++
++        Args:
++            key: Coalescing key of the request.
++
++        Returns:
++            `True` if the caller must execute the request, `False` otherwise.
++        """
++        return self.register(key)
++
++    async def ajoin(self, key: Any) -> Any:
++        """Async counterpart of `join`, off the event loop.
++
++        Args:
++            key: Coalescing key of the request.
++
++        Returns:
++            The result produced by the owning caller.
++        """
++        return await asyncio.to_thread(self.join, key)
++
++    async def acomplete(
++        self,
++        key: Any,
++        *,
++        result: Any = None,
++        error: BaseException | None = None,
++    ) -> None:
++        """Async counterpart of `complete`.
++
++        Args:
++            key: Coalescing key of the request.
++            result: Result produced by the owning caller.
++            error: Exception raised by the owning caller.
++        """
++        self.complete(key, result=result, error=error)
++
++    async def ais_active(self, key: Any) -> bool:
++        """Async counterpart of `is_active`.
++
++        Args:
++            key: Coalescing key of the request.
++
++        Returns:
++            `True` if an execution for `key` is in flight.
++        """
++        return self.is_active(key)
++
++
++class InMemoryCoalesceBackend(CoalesceBackend):
++    """Thread-safe, in-process `CoalesceBackend`.
++
++    Requests are tracked in a dictionary keyed by the coalescing key. A finished
++    request is kept around until the key is registered again so that a caller
++    which arrived while the request was still running can always collect its
++    outcome.
++    """
++
++    _max_tracked = 1024
++    """Number of finished requests kept around for late joiners."""
++
++    def __init__(self) -> None:
++        """Create an empty backend."""
++        self._lock = threading.Lock()
++        self._entries: dict[Any, _CoalesceEntry] = {}
++        self._active = 0
++        self._coalesced = 0
++        self._total = 0
++
++    @override
++    def register(self, key: Any) -> bool:
++        with self._lock:
++            self._total += 1
++            entry = self._entries.get(key)
++            if entry is not None and not entry.done:
++                self._coalesced += 1
++                return False
++            if entry is None and len(self._entries) >= self._max_tracked:
++                self._prune()
++            self._entries[key] = _CoalesceEntry()
++            self._active += 1
++            return True
++
++    @override
++    def join(self, key: Any) -> Any:
++        entry = self._entry(key)
++        entry.event.wait()
++        return _outcome(entry)
++
++    @override
++    def complete(
++        self,
++        key: Any,
++        *,
++        result: Any = None,
++        error: BaseException | None = None,
++    ) -> None:
++        with self._lock:
++            entry = self._entries.get(key)
++            if entry is None or entry.done:
++                return
++            self._active -= 1
++        _finish(entry, result=result, error=error)
++
++    @override
++    def is_active(self, key: Any) -> bool:
++        with self._lock:
++            entry = self._entries.get(key)
++            return entry is not None and not entry.done
++
++    @property
++    @override
++    def stats(self) -> CoalesceStats:
++        with self._lock:
++            return CoalesceStats(
++                active=self._active,
++                coalesced=self._coalesced,
++                total=self._total,
++            )
++
++    @override
++    async def aregister(self, key: Any) -> bool:
++        return self.register(key)
++
++    @override
++    async def ajoin(self, key: Any) -> Any:
++        entry = self._entry(key)
++        if entry.done:
++            return _outcome(entry)
++        future = asyncio.get_running_loop().create_future()
++        with self._lock:
++            entry.futures.append(future)
++        try:
++            return await future
++        finally:
++            with self._lock:
++                if future in entry.futures:
++                    entry.futures.remove(future)
++
++    @override
++    async def acomplete(
++        self,
++        key: Any,
++        *,
++        result: Any = None,
++        error: BaseException | None = None,
++    ) -> None:
++        self.complete(key, result=result, error=error)
++
++    @override
++    async def ais_active(self, key: Any) -> bool:
++        return self.is_active(key)
++
++    def clear(self) -> None:
++        """Cancel everyone waiting and reset the counters.
++
++        Waiters are woken up with `asyncio.CancelledError` so a stuck request can
++        never wedge callers forever.
++        """
++        with self._lock:
++            entries = list(self._entries.values())
++            self._entries.clear()
++            self._active = 0
++            self._coalesced = 0
++            self._total = 0
++        for entry in entries:
++            _finish(entry, error=asyncio.CancelledError("Coalesced request cancelled."))
++
++    def _entry(self, key: Any) -> _CoalesceEntry:
++        """Return the entry tracked for `key`.
++
++        Args:
++            key: Coalescing key of the request.
++
++        Returns:
++            The tracked entry.
++
++        Raises:
++            KeyError: If no request is known for `key`.
++        """
++        with self._lock:
++            entry = self._entries.get(key)
++        if entry is None:
++            msg = f"No in-flight request for key {key!r}."
++            raise KeyError(msg)
++        return entry
++
++    def _prune(self) -> None:
++        """Drop finished entries so tracking does not grow without bound.
++
++        Must be called while holding the lock.
++        """
++        for key in [key for key, entry in self._entries.items() if entry.done]:
++            del self._entries[key]
++
++
++class RunnableCoalesce(RunnableBindingBase[Input, Output]):
++    """`Runnable` sharing one execution between duplicate concurrent callers.
++
++    The easiest way to use it is `Runnable.with_coalesce`. Callers that arrive
++    while the same input is already running wait for the ongoing execution and
++    receive its outcome, callers that arrive afterwards trigger a fresh
++    execution.
++    """
++
++    backend: Any = Field(default_factory=InMemoryCoalesceBackend)
++    """Backend coordinating in-flight requests. See `CoalesceBackend`."""
++
++    def __init__(
++        self,
++        *,
++        bound: Runnable[Input, Output],
++        backend: CoalesceBackend | None = None,
++        **other_kwargs: Any,
++    ) -> None:
++        """Create a coalescing wrapper around a `Runnable`.
++
++        Args:
++            bound: The `Runnable` to coalesce calls to.
++            backend: Backend tracking in-flight requests. Callers sharing a
++                backend also share their in-flight state. Defaults to a new
++                `InMemoryCoalesceBackend`.
++            **other_kwargs: Unpacked into the base class.
++        """
++        super().__init__(
++            bound=bound,
++            backend=backend if backend is not None else InMemoryCoalesceBackend(),
++            **other_kwargs,
++        )
++
++    # -- introspection -----------------------------------------------------
++
++    def coalesce_info(self) -> CoalesceStats:
++        """Return statistics of the backing `CoalesceBackend`.
++
++        Returns:
++            Current `CoalesceStats`.
++        """
++        return cast("CoalesceBackend", self.backend).stats
++
++    def coalesce_clear(self) -> None:
++        """Cancel in-flight waiters and reset the backend counters."""
++        clear = getattr(self.backend, "clear", None)
++        if callable(clear):
++            clear()
++
++    # -- shared helpers ----------------------------------------------------
++
++    def _invoke_bound(
++        self, input_: Input, config: RunnableConfig | None, kwargs: dict[str, Any]
++    ) -> Output:
++        """Run the wrapped `Runnable`, callbacks come from it."""
++        return self.bound.invoke(
++            input_, self._merge_configs(config), **{**self.kwargs, **kwargs}
++        )
++
++    async def _ainvoke_bound(
++        self, input_: Input, config: RunnableConfig | None, kwargs: dict[str, Any]
++    ) -> Output:
++        """Run the wrapped `Runnable`, callbacks come from it."""
++        return await self.bound.ainvoke(
++            input_, self._merge_configs(config), **{**self.kwargs, **kwargs}
++        )
++
++    def _join(self, key: Any, input_: Input, config: RunnableConfig | None) -> Output:
++        """Collect the outcome of an in-flight execution, firing callbacks."""
++
++        def collect(_input: Input) -> Any:
++            value = cast("CoalesceBackend", self.backend).join(key)
++            # The joined execution may have streamed, collapse it back down.
++            return _aggregate(value) if isinstance(value, _ChunkList) else value
++
++        return cast("Output", self._call_with_config(collect, input_, config))
++
++    async def _ajoin(
++        self, key: Any, input_: Input, config: RunnableConfig | None
++    ) -> Output:
++        """Collect the outcome of an in-flight execution, firing callbacks."""
++
++        async def collect(_input: Input) -> Any:
++            value = await cast("CoalesceBackend", self.backend).ajoin(key)
++            # The joined execution may have streamed, collapse it back down.
++            return _aggregate(value) if isinstance(value, _ChunkList) else value
++
++        return cast("Output", await self._acall_with_config(collect, input_, config))
++
++    def _replay(
++        self, input_: Input, config: RunnableConfig | None, result: Any
++    ) -> Any:
++        """Fire callbacks for a caller served from an already known outcome."""
++        return self._call_with_config(lambda _input: result, input_, config)
++
++    async def _areplay(
++        self, input_: Input, config: RunnableConfig | None, result: Any
++    ) -> Any:
++        """Fire callbacks for a caller served from an already known outcome."""
++
++        async def _resolved(_input: Input) -> Any:
++            return result
++
++        return await self._acall_with_config(_resolved, input_, config)
++
++    @staticmethod
++    def _group_inputs(inputs: Sequence[Input]) -> dict[Any, list[int]]:
++        """Map coalescing keys to the positions of the inputs sharing that key.
++
++        Args:
++            inputs: Inputs of a batch.
++
++        Returns:
++            Mapping of key to input positions, in order of first appearance.
++        """
++        groups: dict[Any, list[int]] = {}
++        for index, input_ in enumerate(inputs):
++            groups.setdefault(_coalesce_key(input_), []).append(index)
++        return groups
++
++    def _expand(
++        self,
++        inputs: Sequence[Input],
++        configs: Sequence[RunnableConfig],
++        groups: dict[Any, list[int]],
++        keys: Sequence[Any],
++        outcomes: Sequence[Any],
++    ) -> list[Any]:
++        """Spread one outcome per key back onto the original positions."""
++        results: list[Any] = [None] * len(inputs)
++        for key, outcome in zip(keys, outcomes, strict=True):
++            for index, value in self._emit(inputs, configs, groups, key, outcome):
++                results[index] = value
++        return results
++
++    async def _aexpand(
++        self,
++        inputs: Sequence[Input],
++        configs: Sequence[RunnableConfig],
++        groups: dict[Any, list[int]],
++        keys: Sequence[Any],
++        outcomes: Sequence[Any],
++    ) -> list[Any]:
++        """Spread one outcome per key back onto the original positions."""
++        results: list[Any] = [None] * len(inputs)
++        for key, outcome in zip(keys, outcomes, strict=True):
++            async for index, value in self._aemit(
++                inputs, configs, groups, key, outcome
++            ):
++                results[index] = value
++        return results
++
++    def _emit(
++        self,
++        inputs: Sequence[Input],
++        configs: Sequence[RunnableConfig],
++        groups: dict[Any, list[int]],
++        key: Any,
++        outcome: Any,
++    ) -> Iterator[tuple[int, Any]]:
++        """Yield one entry per input sharing `key`, in input order.
++
++        Coalesced duplicates are served from the first outcome, firing callbacks
++        for each of them so that every caller sees its own chain events.
++        """
++        for offset, index in enumerate(groups[key]):
++            value = outcome
++            if offset and not isinstance(outcome, BaseException):
++                value = self._replay(inputs[index], configs[index], outcome)
++            yield index, value
++
++    async def _aemit(
++        self,
++        inputs: Sequence[Input],
++        configs: Sequence[RunnableConfig],
++        groups: dict[Any, list[int]],
++        key: Any,
++        outcome: Any,
++    ) -> AsyncIterator[tuple[int, Any]]:
++        """Yield one entry per input sharing `key`, in input order.
++
++        Coalesced duplicates are served from the first outcome, firing callbacks
++        for each of them so that every caller sees its own chain events.
++        """
++        for offset, index in enumerate(groups[key]):
++            value = outcome
++            if offset and not isinstance(outcome, BaseException):
++                value = await self._areplay(inputs[index], configs[index], outcome)
++            yield index, value
++
++    # -- single value ------------------------------------------------------
++
++    @override
++    def invoke(
++        self,
++        input: Input,
++        config: RunnableConfig | None = None,
++        **kwargs: Any | None,
++    ) -> Output:
++        key = _coalesce_key(input)
++        backend = cast("CoalesceBackend", self.backend)
++        if not backend.register(key):
++            return self._join(key, input, config)
++        try:
++            result = self._invoke_bound(input, config, kwargs)
++        except BaseException as e:
++            backend.complete(key, error=e)
++            raise
++        backend.complete(key, result=result)
++        return result
++
++    @override
++    async def ainvoke(
++        self,
++        input: Input,
++        config: RunnableConfig | None = None,
++        **kwargs: Any | None,
++    ) -> Output:
++        key = _coalesce_key(input)
++        backend = cast("CoalesceBackend", self.backend)
++        if not await backend.aregister(key):
++            return await self._ajoin(key, input, config)
++        try:
++            # Let concurrent callers with the same input register before starting,
++            # otherwise a synchronous Runnable would finish too early.
++            await asyncio.sleep(0)
++            result = await self._ainvoke_bound(input, config, kwargs)
++        except BaseException as e:
++            await backend.acomplete(key, error=e)
++            raise
++        await backend.acomplete(key, result=result)
++        return result
++
++    # -- streaming ---------------------------------------------------------
++
++    @override
++    def stream(
++        self,
++        input: Input,
++        config: RunnableConfig | None = None,
++        **kwargs: Any | None,
++    ) -> Iterator[Output]:
++        key = _coalesce_key(input)
++        backend = cast("CoalesceBackend", self.backend)
++        if not backend.register(key):
++            yield from self._replay_stream(input, config, key)
++            return
++        chunks: _ChunkList = _ChunkList()
++        try:
++            stream = self.bound.stream(
++                input, self._merge_configs(config), **{**self.kwargs, **kwargs}
++            )
++            for chunk in stream:
++                chunks.append(chunk)
++                yield chunk
++        except BaseException as e:
++            backend.complete(key, error=e)
++            raise
++        backend.complete(key, result=chunks)
++
++    def _replay_stream(
++        self, input_: Input, config: RunnableConfig | None, key: Any
++    ) -> Iterator[Output]:
++        """Replay every chunk of an in-flight execution, firing callbacks."""
++
++        def transformer(_inputs: Iterator[Input]) -> Iterator[Output]:
++            value = cast("CoalesceBackend", self.backend).join(key)
++            if isinstance(value, _ChunkList):
++                yield from cast("Iterator[Output]", value)
++            else:
++                # The joined execution did not stream, replay it as one chunk.
++                yield cast("Output", value)
++
++        yield from self._transform_stream_with_config(
++            iter([input_]), transformer, config
++        )
++
++    async def _areplay_stream(
++        self, input_: Input, config: RunnableConfig | None, key: Any
++    ) -> AsyncIterator[Output]:
++        """Replay every chunk of an in-flight execution, firing callbacks."""
++
++        async def transformer(_inputs: AsyncIterator[Input]) -> AsyncIterator[Output]:
++            value = await cast("CoalesceBackend", self.backend).ajoin(key)
++            if isinstance(value, _ChunkList):
++                for chunk in cast("AsyncIterator[Output]", value):
++                    yield chunk
++            else:
++                # The joined execution did not stream, replay it as one chunk.
++                yield cast("Output", value)
++
++        async for chunk in self._atransform_stream_with_config(
++            _asingle(input_), transformer, config
++        ):
++            yield chunk
++
++    @override
++    async def astream(
++        self,
++        input: Input,
++        config: RunnableConfig | None = None,
++        **kwargs: Any | None,
++    ) -> AsyncIterator[Output]:
++        key = _coalesce_key(input)
++        backend = cast("CoalesceBackend", self.backend)
++        if not await backend.aregister(key):
++            async for chunk in self._areplay_stream(input, config, key):
++                yield chunk
++            return
++        chunks: _ChunkList = _ChunkList()
++        try:
++            await asyncio.sleep(0)
++            stream = self.bound.astream(
++                input, self._merge_configs(config), **{**self.kwargs, **kwargs}
++            )
++            async for chunk in stream:
++                chunks.append(chunk)
++                yield chunk
++        except BaseException as e:
++            await backend.acomplete(key, error=e)
++            raise
++        await backend.acomplete(key, result=chunks)
++
++    # -- batch -------------------------------------------------------------
++
++    @override
++    def batch(
++        self,
++        inputs: list[Input],
++        config: RunnableConfig | list[RunnableConfig] | None = None,
++        *,
++        return_exceptions: bool = False,
++        **kwargs: Any | None,
++    ) -> list[Output]:
++        if not inputs:
++            return []
++        configs = get_config_list(config, len(inputs))
++        groups = self._group_inputs(inputs)
++        keys = list(groups)
++
++        def run(index: int) -> Any:
++            try:
++                return self.invoke(inputs[index], configs[index], **kwargs)
++            except Exception as e:
++                if return_exceptions:
++                    return e
++                raise
++
++        with get_executor_for_config(configs[0]) as executor:
++            outcomes = list(executor.map(run, [groups[key][0] for key in keys]))
++        return cast(
++            "list[Output]", self._expand(inputs, configs, groups, keys, outcomes)
++        )
++
++    @override
++    async def abatch(
++        self,
++        inputs: list[Input],
++        config: RunnableConfig | list[RunnableConfig] | None = None,
++        *,
++        return_exceptions: bool = False,
++        **kwargs: Any | None,
++    ) -> list[Output]:
++        if not inputs:
++            return []
++        configs = get_config_list(config, len(inputs))
++        groups = self._group_inputs(inputs)
++        keys = list(groups)
++
++        async def run(index: int) -> Any:
++            try:
++                return await self.ainvoke(inputs[index], configs[index], **kwargs)
++            except Exception as e:
++                if return_exceptions:
++                    return e
++                raise
++
++        outcomes = await gather_with_concurrency(
++            configs[0].get("max_concurrency"),
++            *(run(groups[key][0]) for key in keys),
++        )
++        return cast(
++            "list[Output]",
++            await self._aexpand(inputs, configs, groups, keys, outcomes),
++        )
++
++    @overload
++    def batch_as_completed(
++        self,
++        inputs: Sequence[Input],
++        config: RunnableConfig | Sequence[RunnableConfig] | None = None,
++        *,
++        return_exceptions: Literal[False] = False,
++        **kwargs: Any | None,
++    ) -> Iterator[tuple[int, Output]]: ...
++
++    @overload
++    def batch_as_completed(
++        self,
++        inputs: Sequence[Input],
++        config: RunnableConfig | Sequence[RunnableConfig] | None = None,
++        *,
++        return_exceptions: Literal[True],
++        **kwargs: Any | None,
++    ) -> Iterator[tuple[int, Output | Exception]]: ...
++
++    @override
++    def batch_as_completed(
++        self,
++        inputs: Sequence[Input],
++        config: RunnableConfig | Sequence[RunnableConfig] | None = None,
++        *,
++        return_exceptions: bool = False,
++        **kwargs: Any | None,
++    ) -> Iterator[tuple[int, Output | Exception]]:
++        if not inputs:
++            return
++        configs = get_config_list(config, len(inputs))
++        groups = self._group_inputs(inputs)
++        keys = list(groups)
++
++        def run(index: int) -> Any:
++            try:
++                return self.invoke(inputs[index], configs[index], **kwargs)
++            except Exception as e:
++                if return_exceptions:
++                    return e
++                raise
++
++        with get_executor_for_config(configs[0]) as executor:
++            owners = {executor.submit(run, groups[key][0]): key for key in keys}
++            pending = set(owners)
++            try:
++                while pending:
++                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
++                    for future in done:
++                        key = owners[future]
++                        outcome = future.result()
++                        yield from self._emit(
++                            inputs, configs, groups, key, outcome
++                        )
++            finally:
++                for future in pending:
++                    future.cancel()
++
++    @overload
++    def abatch_as_completed(
++        self,
++        inputs: Sequence[Input],
++        config: RunnableConfig | Sequence[RunnableConfig] | None = None,
++        *,
++        return_exceptions: Literal[False] = False,
++        **kwargs: Any | None,
++    ) -> AsyncIterator[tuple[int, Output]]: ...
++
++    @overload
++    def abatch_as_completed(
++        self,
++        inputs: Sequence[Input],
++        config: RunnableConfig | Sequence[RunnableConfig] | None = None,
++        *,
++        return_exceptions: Literal[True],
++        **kwargs: Any | None,
++    ) -> AsyncIterator[tuple[int, Output | Exception]]: ...
++
++    @override
++    async def abatch_as_completed(
++        self,
++        inputs: Sequence[Input],
++        config: RunnableConfig | Sequence[RunnableConfig] | None = None,
++        *,
++        return_exceptions: bool = False,
++        **kwargs: Any | None,
++    ) -> AsyncIterator[tuple[int, Output | Exception]]:
++        if not inputs:
++            return
++        configs = get_config_list(config, len(inputs))
++        groups = self._group_inputs(inputs)
++        keys = list(groups)
++
++        async def run(key: Any) -> tuple[Any, Any]:
++            try:
++                outcome = await self.ainvoke(
++                    inputs[groups[key][0]], configs[groups[key][0]], **kwargs
++                )
++            except Exception as e:
++                if not return_exceptions:
++                    raise
++                outcome = e
++            return key, outcome
++
++        for task in asyncio.as_completed([run(key) for key in keys]):
++            key, outcome = await task
++            async for index, value in self._aemit(
++                inputs, configs, groups, key, outcome
++            ):
++                yield index, value
+diff --git a/libs/core/tests/unit_tests/runnables/test_coalesce.py b/libs/core/tests/unit_tests/runnables/test_coalesce.py
+new file mode 100644
+index 000000000..d15824545
+--- /dev/null
++++ b/libs/core/tests/unit_tests/runnables/test_coalesce.py
+@@ -0,0 +1,756 @@
++"""Tests for request coalescing via `Runnable.with_coalesce`."""
++
++import asyncio
++import threading
++import time
++from collections.abc import AsyncIterator, Callable, Iterator
++from concurrent.futures import ThreadPoolExecutor
++from typing import Any
++
++import pytest
++
++from langchain_core.callbacks import BaseCallbackHandler
++from langchain_core.runnables import (
++    CoalesceBackend,
++    CoalesceStats,
++    InMemoryCoalesceBackend,
++    RunnableLambda,
++)
++from langchain_core.runnables.coalesce import RunnableCoalesce
++
++TIMEOUT = 5.0
++
++
++def _wait_until(predicate: Callable[[], bool], message: str) -> None:
++    """Busy-wait until `predicate` is true."""
++    deadline = time.monotonic() + TIMEOUT
++    while not predicate():
++        if time.monotonic() > deadline:
++            raise AssertionError(message)
++        time.sleep(0.002)
++
++
++async def _await_until(predicate: Callable[[], bool], message: str) -> None:
++    """Await until `predicate` is true."""
++    deadline = time.monotonic() + TIMEOUT
++    while not predicate():
++        if time.monotonic() > deadline:
++            raise AssertionError(message)
++        await asyncio.sleep(0.002)
++
++
++class Tracker:
++    """Count executions and hold the first one until duplicates joined."""
++
++    def __init__(self, joiners: int = 0) -> None:
++        self.lock = threading.Lock()
++        self.count = 0
++        self.joiners = joiners
++        self.wrapper: RunnableCoalesce | None = None
++
++    def _joined(self) -> bool:
++        return self.wrapper is not None and (
++            self.wrapper.coalesce_info().coalesced >= self.joiners
++        )
++
++    def enter(self) -> None:
++        """Record an execution, then wait for the expected duplicates."""
++        with self.lock:
++            self.count += 1
++        if not self.joiners:
++            return
++        _wait_until(self._joined, "Callers never joined the in-flight execution.")
++
++    async def aenter(self) -> None:
++        """Record an execution, then wait for the expected duplicates."""
++        with self.lock:
++            self.count += 1
++        if not self.joiners:
++            return
++        await _await_until(
++            self._joined, "Callers never joined the in-flight execution."
++        )
++
++
++class Gate:
++    """Hold an execution until `ready` reports the expected duplicates."""
++
++    def __init__(self, ready: Callable[[], bool]) -> None:
++        self.ready = ready
++
++    def wait(self) -> None:
++        """Wait until the gate opens."""
++        _wait_until(self.ready, "Callers never joined the in-flight execution.")
++
++    async def await_wait(self) -> None:
++        """Wait until the gate opens."""
++        await _await_until(
++            self.ready, "Callers never joined the in-flight execution."
++        )
++
++
++class Recorder(BaseCallbackHandler):
++    """Collect chain lifecycle events."""
++
++    def __init__(self) -> None:
++        self.events: list[str] = []
++
++    def on_chain_start(self, serialized: Any, inputs: Any, **kwargs: Any) -> None:
++        self.events.append("start")
++
++    def on_chain_end(self, outputs: Any, **kwargs: Any) -> None:
++        self.events.append("end")
++
++    def on_chain_error(self, error: BaseException, **kwargs: Any) -> None:
++        self.events.append("error")
++
++
++def slow_lambda(tracker: Tracker, gate: Gate | None = None) -> RunnableLambda:
++    """Build a `RunnableLambda` that stalls until duplicates have joined."""
++
++    def func(x: str) -> str:
++        if gate is not None:
++            gate.wait()
++        else:
++            tracker.enter()
++        return f"out:{x}"
++
++    return RunnableLambda(func)
++
++
++async def aslow_lambda(tracker: Tracker, gate: Gate | None = None) -> RunnableLambda:
++    """Build an async `RunnableLambda` that stalls until duplicates joined."""
++
++    async def func(x: str) -> str:
++        if gate is not None:
++            await gate.await_wait()
++        else:
++            await tracker.aenter()
++        return f"out:{x}"
++
++    return RunnableLambda(func)
++
++
++def test_default_backend_is_in_memory() -> None:
++    wrapper = RunnableLambda(lambda x: x).with_coalesce()
++    assert isinstance(wrapper.backend, InMemoryCoalesceBackend)
++    assert wrapper.coalesce_info() == CoalesceStats()
++
++
++def test_backend_is_shared_when_provided() -> None:
++    backend = InMemoryCoalesceBackend()
++    wrapper = RunnableLambda(lambda x: x).with_coalesce(backend=backend)
++    assert wrapper.backend is backend
++    assert wrapper.coalesce_info() == CoalesceStats()
++
++
++def test_coalesces_sync_invoke() -> None:
++    tracker = Tracker(joiners=2)
++    wrapper = slow_lambda(tracker).with_coalesce()
++    tracker.wrapper = wrapper
++    with ThreadPoolExecutor(max_workers=3) as executor:
++        futures = [executor.submit(wrapper.invoke, "a") for _ in range(3)]
++        results = [future.result() for future in futures]
++    assert results == ["out:a"] * 3
++    assert tracker.count == 1
++    assert wrapper.coalesce_info() == CoalesceStats(active=0, coalesced=2, total=3)
++
++
++def test_sequential_calls_run_fresh() -> None:
++    tracker = Tracker()
++    wrapper = slow_lambda(tracker).with_coalesce()
++    assert wrapper.invoke("a") == "out:a"
++    assert wrapper.invoke("a") == "out:a"
++    assert tracker.count == 2
++    assert wrapper.coalesce_info() == CoalesceStats(active=0, coalesced=0, total=2)
++
++
++async def test_coalesces_async_invoke() -> None:
++    tracker = Tracker(joiners=2)
++    wrapper = (await aslow_lambda(tracker)).with_coalesce()
++    tracker.wrapper = wrapper
++    results = await asyncio.gather(*[wrapper.ainvoke("a") for _ in range(3)])
++    assert results == ["out:a"] * 3
++    assert tracker.count == 1
++    assert wrapper.coalesce_info() == CoalesceStats(active=0, coalesced=2, total=3)
++
++
++async def test_sync_and_async_callers_share_backend() -> None:
++    backend = InMemoryCoalesceBackend()
++    tracker = Tracker(joiners=1)
++    wrapper = slow_lambda(tracker).with_coalesce(backend=backend)
++    tracker.wrapper = wrapper
++
++    async def call_sync() -> str:
++        return await asyncio.to_thread(wrapper.invoke, "a")
++
++    async def call_async() -> str:
++        return await wrapper.ainvoke("a")
++
++    results = await asyncio.gather(call_sync(), call_async())
++    assert results == ["out:a", "out:a"]
++    assert tracker.count == 1
++    assert backend.stats == CoalesceStats(active=0, coalesced=1, total=2)
++
++
++def test_stream_joiner_replays_every_chunk() -> None:
++    tracker = Tracker(joiners=1)
++
++    def func(x: str) -> Iterator[str]:
++        tracker.enter()
++        for chunk in "abc":
++            time.sleep(0.002)
++            yield chunk
++
++    wrapper = RunnableLambda(func).with_coalesce()
++    tracker.wrapper = wrapper
++    with ThreadPoolExecutor(max_workers=2) as executor:
++        streams = [
++            executor.submit(lambda: list(wrapper.stream("a"))) for _ in range(2)
++        ]
++        results = [stream.result() for stream in streams]
++    assert results == [["a", "b", "c"], ["a", "b", "c"]]
++    assert tracker.count == 1
++
++
++async def test_astream_joiner_replays_every_chunk() -> None:
++    calls = 0
++
++    async def func(x: str) -> AsyncIterator[str]:
++        nonlocal calls
++        calls += 1
++        for chunk in "abc":
++            await asyncio.sleep(0.005)
++            yield chunk
++
++    wrapper = RunnableLambda(func).with_coalesce()
++
++    async def collect() -> list[str]:
++        return [chunk async for chunk in wrapper.astream("a")]
++
++    results = await asyncio.gather(collect(), collect())
++    assert results == [["a", "b", "c"], ["a", "b", "c"]]
++    assert calls == 1
++
++
++async def test_astream_events_still_work() -> None:
++    wrapper = RunnableLambda(lambda x: f"out:{x}").with_coalesce()
++    events = [event async for event in wrapper.astream_events("a", version="v2")]
++    names = [event["event"] for event in events]
++    assert "on_chain_start" in names
++    assert "on_chain_end" in names
++
++
++def test_transform_is_transparent() -> None:
++    tracker = Tracker()
++    wrapper = slow_lambda(tracker).with_coalesce()
++    assert list(wrapper.transform(iter(["a"]))) == ["out:a"]
++    assert list(wrapper.transform(iter(["a"]))) == ["out:a"]
++    assert tracker.count == 2
++
++
++async def test_atransform_is_transparent() -> None:
++    tracker = Tracker()
++    wrapper = slow_lambda(tracker).with_coalesce()
++
++    async def input_aiter() -> AsyncIterator[str]:
++        yield "a"
++
++    outputs = [output async for output in wrapper.atransform(input_aiter())]
++    assert outputs == ["out:a"]
++    assert tracker.count == 1
++
++
++def test_invoke_joins_a_streaming_execution() -> None:
++    started = threading.Event()
++    release = threading.Event()
++
++    def func(x: str) -> Iterator[str]:
++        started.set()
++        release.wait(timeout=TIMEOUT)
++        yield "a"
++        yield "b"
++
++    wrapper = RunnableLambda(func).with_coalesce()
++    with ThreadPoolExecutor(max_workers=2) as executor:
++        leader = executor.submit(lambda: list(wrapper.stream("a")))
++        started.wait(timeout=TIMEOUT)
++        joiner = executor.submit(wrapper.invoke, "a")
++        _wait_until(
++            lambda: wrapper.coalesce_info().coalesced >= 1, "Joiner never joined."
++        )
++        release.set()
++        assert leader.result() == ["a", "b"]
++        assert joiner.result() == "ab"
++
++
++async def test_astream_joins_an_invoke_execution() -> None:
++    started = asyncio.Event()
++    release = asyncio.Event()
++
++    async def func(x: str) -> str:
++        started.set()
++        await release.wait()
++        return "result"
++
++    wrapper = RunnableLambda(func).with_coalesce()
++    leader = asyncio.create_task(wrapper.ainvoke("a"))
++    await started.wait()
++
++    async def collect() -> list[str]:
++        return [chunk async for chunk in wrapper.astream("a")]
++
++    joiner = asyncio.create_task(collect())
++    await _await_until(
++        lambda: wrapper.coalesce_info().coalesced >= 1, "Joiner never joined."
++    )
++    release.set()
++    assert await leader == "result"
++    assert await joiner == ["result"]
++
++
++def test_batch_coalesces_per_item_and_keeps_order() -> None:
++    tracker = Tracker()
++    wrapper = slow_lambda(tracker).with_coalesce()
++    assert wrapper.batch(["a", "b", "a", "c", "b"]) == [
++        "out:a",
++        "out:b",
++        "out:a",
++        "out:c",
++        "out:b",
++    ]
++    assert tracker.count == 3
++
++
++async def test_abatch_coalesces_per_item_and_keeps_order() -> None:
++    tracker = Tracker()
++    wrapper = (await aslow_lambda(tracker)).with_coalesce()
++    assert await wrapper.abatch(["a", "b", "a"]) == ["out:a", "out:b", "out:a"]
++    assert tracker.count == 2
++
++
++def test_batch_joins_in_flight_requests() -> None:
++    calls: list[str] = []
++    results: list[list[str]] = []
++    release = threading.Event()
++    started = threading.Event()
++
++    def func(x: str) -> str:
++        calls.append(x)
++        started.set()
++        release.wait(timeout=TIMEOUT)
++        return f"out:{x}"
++
++    wrapper = RunnableLambda(func).with_coalesce()
++    leader = threading.Thread(target=wrapper.invoke, args=("a",))
++    leader.start()
++    started.wait(timeout=TIMEOUT)
++    _wait_until(
++        lambda: wrapper.coalesce_info().active == 1, "Leader never started."
++    )
++    batcher = threading.Thread(
++        target=lambda: results.append(wrapper.batch(["a"])),
++    )
++    batcher.start()
++    _wait_until(
++        lambda: wrapper.coalesce_info().coalesced >= 1, "Batch never joined."
++    )
++    release.set()
++    batcher.join(timeout=TIMEOUT)
++    leader.join(timeout=TIMEOUT)
++    assert results == [["out:a"]]
++    assert calls == ["a"]
++
++
++def test_batch_return_exceptions() -> None:
++    def func(x: str) -> str:
++        if x == "boom":
++            msg = "boom"
++            raise ValueError(msg)
++        return f"out:{x}"
++
++    wrapper = RunnableLambda(func).with_coalesce()
++    results = wrapper.batch(["a", "boom", "boom"], return_exceptions=True)
++    assert results[0] == "out:a"
++    assert all(isinstance(result, ValueError) for result in results[1:])
++    assert len({id(result) for result in results[1:]}) == 1
++
++
++def test_batch_raises_by_default() -> None:
++    def func(x: str) -> str:
++        msg = "boom"
++        raise ValueError(msg)
++
++    wrapper = RunnableLambda(func).with_coalesce()
++    with pytest.raises(ValueError, match="boom"):
++        wrapper.batch(["a", "a"])
++
++
++def test_batch_empty() -> None:
++    wrapper = RunnableLambda(lambda x: x).with_coalesce()
++    assert wrapper.batch([]) == []
++    assert list(wrapper.batch_as_completed([])) == []
++
++
++async def test_abatch_empty() -> None:
++    wrapper = RunnableLambda(lambda x: x).with_coalesce()
++    assert await wrapper.abatch([]) == []
++    assert [item async for item in wrapper.abatch_as_completed([])] == []
++
++
++def test_batch_as_completed_yields_duplicates_consecutively() -> None:
++    tracker = Tracker()
++    wrapper = slow_lambda(tracker).with_coalesce()
++    results = list(wrapper.batch_as_completed(["a", "b", "a"]))
++    assert sorted(results) == [(0, "out:a"), (1, "out:b"), (2, "out:a")]
++    duplicates = [index for index, (position, _) in enumerate(results) if position != 1]
++    assert duplicates[1] == duplicates[0] + 1
++    assert tracker.count == 2
++
++
++async def test_abatch_as_completed_yields_duplicates_consecutively() -> None:
++    tracker = Tracker()
++    wrapper = (await aslow_lambda(tracker)).with_coalesce()
++    results = [item async for item in wrapper.abatch_as_completed(["a", "b", "a"])]
++    assert sorted(results) == [(0, "out:a"), (1, "out:b"), (2, "out:a")]
++    duplicates = [index for index, (position, _) in enumerate(results) if position != 1]
++    assert duplicates[1] == duplicates[0] + 1
++    assert tracker.count == 2
++
++
++def test_key_ignores_config_and_kwargs() -> None:
++    tracker = Tracker(joiners=2)
++    wrapper = slow_lambda(tracker).with_coalesce()
++    tracker.wrapper = wrapper
++    with ThreadPoolExecutor(max_workers=3) as executor:
++        futures = [
++            executor.submit(wrapper.invoke, "a", {"tags": ["one"]}),
++            executor.submit(wrapper.invoke, "a", {"tags": ["two"]}),
++            executor.submit(wrapper.invoke, "a", {"metadata": {"k": "v"}}),
++        ]
++        results = [future.result() for future in futures]
++    assert results == ["out:a"] * 3
++    assert tracker.count == 1
++
++
++def test_key_ignores_dict_order() -> None:
++    tracker = Tracker(joiners=1)
++    wrapper = slow_lambda(tracker).with_coalesce()
++    tracker.wrapper = wrapper
++    with ThreadPoolExecutor(max_workers=2) as executor:
++        futures = [
++            executor.submit(wrapper.invoke, {"a": 1, "b": 2}),
++            executor.submit(wrapper.invoke, {"b": 2, "a": 1}),
++        ]
++        results = [future.result() for future in futures]
++    assert results == ["out:{'a': 1, 'b': 2}"] * 2
++    assert tracker.count == 1
++
++
++def test_joined_callers_fire_callbacks() -> None:
++    tracker = Tracker(joiners=1)
++    wrapper = slow_lambda(tracker).with_coalesce()
++    tracker.wrapper = wrapper
++    recorder = Recorder()
++    with ThreadPoolExecutor(max_workers=2) as executor:
++        futures = [
++            executor.submit(wrapper.invoke, "a", {"callbacks": [recorder]})
++            for _ in range(2)
++        ]
++        [future.result() for future in futures]
++    assert sorted(recorder.events) == ["end", "end", "start", "start"]
++
++
++async def test_joined_async_callers_fire_callbacks() -> None:
++    tracker = Tracker(joiners=1)
++    wrapper = (await aslow_lambda(tracker)).with_coalesce()
++    tracker.wrapper = wrapper
++    recorder = Recorder()
++    await asyncio.gather(
++        wrapper.ainvoke("a", {"callbacks": [recorder]}),
++        wrapper.ainvoke("a", {"callbacks": [recorder]}),
++    )
++    assert sorted(recorder.events) == ["end", "end", "start", "start"]
++
++
++def test_joined_stream_callers_fire_callbacks() -> None:
++    tracker = Tracker(joiners=1)
++
++    def func(x: str) -> Iterator[str]:
++        tracker.enter()
++        yield "a"
++
++    wrapper = RunnableLambda(func).with_coalesce()
++    tracker.wrapper = wrapper
++    recorder = Recorder()
++    with ThreadPoolExecutor(max_workers=2) as executor:
++        streams = [
++            executor.submit(
++                lambda: list(wrapper.stream("a", {"callbacks": [recorder]}))
++            )
++            for _ in range(2)
++        ]
++        [stream.result() for stream in streams]
++    assert sorted(recorder.events) == ["end", "end", "start", "start"]
++
++
++def test_error_reaches_joiners_and_next_call_runs_fresh() -> None:
++    gate = threading.Event()
++
++    def func(x: str) -> str:
++        gate.wait(timeout=TIMEOUT)
++        msg = "boom"
++        raise ValueError(msg)
++
++    wrapper = RunnableLambda(func).with_coalesce()
++    with ThreadPoolExecutor(max_workers=2) as executor:
++        futures = [executor.submit(wrapper.invoke, "a") for _ in range(2)]
++        gate.set()
++        for _ in futures:
++            with pytest.raises(ValueError, match="boom"):
++                futures[0].result()
++    assert wrapper.coalesce_info().active == 0
++    with pytest.raises(ValueError, match="boom"):
++        wrapper.invoke("a")
++
++
++async def test_stats_and_is_active() -> None:
++    keys: list[Any] = []
++
++    class Spy(InMemoryCoalesceBackend):
++        def register(self, key: Any) -> bool:
++            keys.append(key)
++            return super().register(key)
++
++    backend = Spy()
++    gate = threading.Event()
++
++    def func(x: str) -> str:
++        gate.wait(timeout=TIMEOUT)
++        return f"out:{x}"
++
++    wrapper = RunnableLambda(func).with_coalesce(backend=backend)
++    leader = asyncio.create_task(asyncio.to_thread(wrapper.invoke, "a"))
++    await _await_until(
++        lambda: wrapper.coalesce_info().active == 1, "Leader never started."
++    )
++    assert backend.is_active(keys[0])
++    assert backend.stats == CoalesceStats(active=1, coalesced=0, total=1)
++    joined = asyncio.create_task(wrapper.ainvoke("a"))
++    await _await_until(
++        lambda: backend.stats.coalesced == 1, "Follower never joined."
++    )
++    gate.set()
++    assert await leader == "out:a"
++    assert await joined == "out:a"
++    assert backend.is_active(keys[0]) is False
++    assert backend.stats == CoalesceStats(active=0, coalesced=1, total=2)
++
++
++async def test_coalesce_clear_cancels_waiters() -> None:
++    started = asyncio.Event()
++    release = asyncio.Event()
++
++    async def func(x: str) -> str:
++        started.set()
++        await release.wait()
++        return f"out:{x}"
++
++    wrapper = RunnableLambda(func).with_coalesce()
++    leader = asyncio.create_task(wrapper.ainvoke("a"))
++    await started.wait()
++    follower = asyncio.create_task(wrapper.ainvoke("a"))
++    await _await_until(
++        lambda: wrapper.coalesce_info().active == 1, "Leader never started."
++    )
++    await _await_until(
++        lambda: wrapper.coalesce_info().coalesced == 1, "Follower never joined."
++    )
++
++    wrapper.coalesce_clear()
++    with pytest.raises(asyncio.CancelledError):
++        await follower
++    assert wrapper.coalesce_info() == CoalesceStats()
++
++    release.set()
++    assert await leader == "out:a"
++
++
++def test_coalesce_clear_cancels_sync_waiters() -> None:
++    gate = threading.Event()
++
++    def func(x: str) -> str:
++        gate.wait(timeout=TIMEOUT)
++        return f"out:{x}"
++
++    wrapper = RunnableLambda(func).with_coalesce()
++    with ThreadPoolExecutor(max_workers=2) as executor:
++        leader = executor.submit(wrapper.invoke, "a")
++        _wait_until(
++            lambda: wrapper.coalesce_info().active == 1, "Leader never started."
++        )
++        follower = executor.submit(wrapper.invoke, "a")
++        _wait_until(
++            lambda: wrapper.coalesce_info().coalesced == 1, "Follower never joined."
++        )
++        wrapper.coalesce_clear()
++        gate.set()
++        assert leader.result() == "out:a"
++        with pytest.raises(asyncio.CancelledError):
++            follower.result()
++
++
++def test_graph_is_transparent() -> None:
++    runnable = RunnableLambda(lambda x: x, name="base")
++    wrapper = runnable.with_coalesce()
++
++    def strip(graph: Any) -> dict[str, Any]:
++        data = graph.to_json()
++        for node in data["nodes"]:
++            node.pop("metadata", None)
++        return data
++
++    reference = runnable.with_config(tags=["t"])
++    assert strip(wrapper.get_graph()) == strip(reference.get_graph())
++    assert wrapper.get_name() == runnable.get_name()
++    assert wrapper.get_input_schema() == runnable.get_input_schema()
++    assert wrapper.config_specs == runnable.config_specs
++
++
++def test_separate_wrappers_coalesce_independently() -> None:
++    backend_one, backend_two = InMemoryCoalesceBackend(), InMemoryCoalesceBackend()
++    counts = {"one": 0, "two": 0}
++    lock = threading.Lock()
++    gate = Gate(
++        lambda: backend_one.stats.coalesced >= 1 and backend_two.stats.coalesced >= 1
++    )
++
++    def build(name: str) -> RunnableLambda:
++        def func(x: str) -> str:
++            with lock:
++                counts[name] += 1
++            gate.wait()
++            return f"out:{x}"
++
++        return RunnableLambda(func)
++
++    wrapper_one = build("one").with_coalesce(backend=backend_one)
++    wrapper_two = build("two").with_coalesce(backend=backend_two)
++    with ThreadPoolExecutor(max_workers=4) as executor:
++        futures = [executor.submit(wrapper_one.invoke, "a") for _ in range(2)]
++        futures += [executor.submit(wrapper_two.invoke, "a") for _ in range(2)]
++        [future.result() for future in futures]
++    assert counts == {"one": 1, "two": 1}
++    assert wrapper_one.coalesce_info().coalesced == 1
++    assert wrapper_two.coalesce_info().coalesced == 1
++
++
++def test_shared_backend_coalesces_across_wrappers() -> None:
++    backend = InMemoryCoalesceBackend()
++    gate = Gate(lambda: backend.stats.coalesced >= 3)
++    wrapper_one = slow_lambda(Tracker(), gate=gate).with_coalesce(backend=backend)
++    wrapper_two = slow_lambda(Tracker(), gate=gate).with_coalesce(backend=backend)
++    with ThreadPoolExecutor(max_workers=4) as executor:
++        futures = [executor.submit(wrapper_one.invoke, "a") for _ in range(2)]
++        futures += [executor.submit(wrapper_two.invoke, "a") for _ in range(2)]
++        [future.result() for future in futures]
++    assert backend.stats == CoalesceStats(active=0, coalesced=3, total=4)
++
++
++def test_backend_round_trip() -> None:
++    backend = InMemoryCoalesceBackend()
++    assert backend.register("k") is True
++    assert backend.register("k") is False
++    assert backend.is_active("k") is True
++    backend.complete("k", result=42)
++    assert backend.is_active("k") is False
++    assert backend.join("k") == 42
++    assert backend.stats == CoalesceStats(active=0, coalesced=1, total=2)
++    # a finished request does not block the next caller
++    assert backend.register("k") is True
++    backend.complete("k", error=ValueError("boom"))
++    with pytest.raises(ValueError, match="boom"):
++        backend.join("k")
++    with pytest.raises(KeyError):
++        backend.join("missing")
++
++
++async def test_backend_async_api() -> None:
++    backend = InMemoryCoalesceBackend()
++    assert await backend.aregister("k") is True
++    assert await backend.aregister("k") is False
++    assert await backend.ais_active("k") is True
++    waiter = asyncio.create_task(backend.ajoin("k"))
++    await asyncio.sleep(0)
++    await backend.acomplete("k", result="done")
++    assert await waiter == "done"
++
++    class SyncOnly(CoalesceBackend):
++        def register(self, key: Any) -> bool:
++            return True
++
++        def join(self, key: Any) -> Any:
++            return key
++
++        def complete(
++            self,
++            key: Any,
++            *,
++            result: Any = None,
++            error: BaseException | None = None,
++        ) -> None:
++            return None
++
++        def is_active(self, key: Any) -> bool:
++            return False
++
++        @property
++        def stats(self) -> CoalesceStats:
++            return CoalesceStats()
++
++    assert await SyncOnly().aregister("k") is True
++    assert await SyncOnly().ajoin("k") == "k"
++    assert await SyncOnly().ais_active("k") is False
++    await SyncOnly().acomplete("k")
++
++
++def test_in_memory_backend_is_thread_safe() -> None:
++    backend = InMemoryCoalesceBackend()
++    keys = list(range(4))
++    events: dict[int, threading.Event] = {}
++    lock = threading.Lock()
++    errors: list[BaseException] = []
++
++    def worker(index: int) -> None:
++        key = keys[index % len(keys)]
++        try:
++            if backend.register(key):
++                with lock:
++                    event = events.setdefault(key, threading.Event())
++                event.wait(timeout=TIMEOUT)
++                backend.complete(key, result=f"result:{key}")
++            else:
++                assert backend.join(key) == f"result:{key}"
++        except BaseException as e:
++            with lock:
++                errors.append(e)
++
++    with ThreadPoolExecutor(max_workers=8) as executor:
++        futures = [executor.submit(worker, index) for index in range(16)]
++        _wait_until(lambda: len(events) == len(keys), "Leaders never started.")
++        for event in list(events.values()):
++            event.set()
++        [future.result(timeout=TIMEOUT) for future in futures]
++
++    assert not errors, errors
++    stats = backend.stats
++    assert stats.active == 0
++    assert stats.total == 16
++    assert stats.coalesced >= 4
++
++
++def test_wrapper_can_be_composed() -> None:
++    wrapper = RunnableLambda(lambda x: x + 1).with_coalesce()
++    assert (wrapper | RunnableLambda(lambda x: x * 2)).invoke(1) == 4
++    assert wrapper.bind().invoke(1) == 2
++    assert wrapper.with_config(tags=["t"]).invoke(1) == 2
+diff --git a/libs/core/tests/unit_tests/runnables/test_imports.py b/libs/core/tests/unit_tests/runnables/test_imports.py
+index e40ffc1fa..ab26d8565 100644
+--- a/libs/core/tests/unit_tests/runnables/test_imports.py
++++ b/libs/core/tests/unit_tests/runnables/test_imports.py
+@@ -3,6 +3,9 @@ from langchain_core.runnables import __all__
+ EXPECTED_ALL = [
+     "chain",
+     "AddableDict",
++    "CoalesceBackend",
++    "CoalesceStats",
++    "InMemoryCoalesceBackend",
+     "ConfigurableField",
+     "ConfigurableFieldSingleOption",
+     "ConfigurableFieldMultiOption",

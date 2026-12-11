@@ -1,0 +1,1960 @@
+diff --git a/README.md b/README.md
+index f0494e8..01896ac 100644
+--- a/README.md
++++ b/README.md
+@@ -20,6 +20,7 @@ Onedump is a database administration tool that streamlines backup and restore ta
+ * MySQL slow log parser.
+ * Resumable and concurrent SFTP file transfers.
+ * Loads configuration from S3 bucket.
++* AES-256-GCM encryption of the dump files (encrypted at rest).
+ * Slack notification.
+ * Maintained docker image that contains all dependencies.
+ 
+@@ -188,6 +189,38 @@ jobs:
+   ...
+ ```
+ 
++#### Encrypted dump files
++
++Every job can encrypt its dump file with AES-256-GCM before it is sent to the storages. The encrypted dump
++files end with the `.enc` extension (after the `.gz` extension when `gzip` is on).
++
++```
++jobs:
++- name: local-dump
++  dbdriver: mysql
++  dbdsn: root@tcp(127.0.0.1)/test_local
++  gzip: true
++  encryption:
++    enabled: true
++    keysource: env # where the encryption key comes from, one of env, file, literal and derive.
++    keyenvvar: ONEDUMP_ENCRYPTION_KEY # the environment variable holding the base64 encoded 32 bytes key.
++  storage:
++    local:
++      - path: /Users/jack/Desktop/mydb.sql
++```
++
++The `encryption` block supports 4 key sources:
++
++| keysource | required field | description |
++| --- | --- | --- |
++| `env` | `keyenvvar` | the name of the environment variable holding the base64 encoded 32 bytes key. |
++| `file` | `keyfile` | the path of a file holding the base64 encoded 32 bytes key. |
++| `literal` | `key` | the base64 encoded 32 bytes key inline in the configuration file. |
++| `derive` | `passphrase` and `salt` | a deterministic 32 bytes key derived (PBKDF2-HMAC-SHA256) from the passphrase and the base64 encoded salt (at least 16 bytes). |
++
++The fields of the other key sources are mutually exclusive, for example the `env` key source only accepts
++the `keyenvvar` field. The key source is case insensitive.
++
+ #### Slack notification
+ 
+ ```
+diff --git a/config/closer.go b/config/closer.go
+index 4b533ae..b54af54 100644
+--- a/config/closer.go
++++ b/config/closer.go
+@@ -12,7 +12,7 @@ type MultiCloser struct {
+ func NewMultiCloser(closers []io.Closer) *MultiCloser {
+ 	return &MultiCloser{
+ 		closers: closers,
+-	}	
++	}
+ }
+ 
+ func (m *MultiCloser) Close() error {
+diff --git a/config/job.go b/config/job.go
+index 5cbeec1..003b4b7 100644
+--- a/config/job.go
++++ b/config/job.go
+@@ -5,6 +5,7 @@ import (
+ 	"fmt"
+ 	"strings"
+ 
++	"github.com/liweiyi88/onedump/encryption"
+ 	"github.com/liweiyi88/onedump/notifier/slack"
+ 	"github.com/liweiyi88/onedump/storage/dropbox"
+ 	"github.com/liweiyi88/onedump/storage/gdrive"
+@@ -39,7 +40,7 @@ func (dump *Dump) Validate() error {
+ 	}
+ 
+ 	for _, job := range dump.Jobs {
+-		err := job.validate()
++		err := job.Validate()
+ 		if err != nil {
+ 			errs = errors.Join(errs, err)
+ 		}
+@@ -49,16 +50,17 @@ func (dump *Dump) Validate() error {
+ }
+ 
+ type Job struct {
+-	Name         string   `yaml:"name"`
+-	DBDriver     string   `yaml:"dbdriver"`
+-	DBDriverPath string   `yaml:"driverpath"`
+-	DBDsn        string   `yaml:"dbdsn"`
+-	Gzip         bool     `yaml:"gzip"`
+-	Unique       bool     `yaml:"unique"`
+-	SshHost      string   `yaml:"sshhost"`
+-	SshUser      string   `yaml:"sshuser"`
+-	SshKey       string   `yaml:"sshkey"`
+-	DumpOptions  []string `yaml:"options"`
++	Name         string            `yaml:"name"`
++	DBDriver     string            `yaml:"dbdriver"`
++	DBDriverPath string            `yaml:"driverpath"`
++	DBDsn        string            `yaml:"dbdsn"`
++	Gzip         bool              `yaml:"gzip"`
++	Unique       bool              `yaml:"unique"`
++	SshHost      string            `yaml:"sshhost"`
++	SshUser      string            `yaml:"sshuser"`
++	SshKey       string            `yaml:"sshkey"`
++	DumpOptions  []string          `yaml:"options"`
++	Encryption   encryption.Config `yaml:"encryption"`
+ 	Storage      struct {
+ 		Local   []*local.Local     `yaml:"local"`
+ 		S3      []*s3.S3           `yaml:"s3"`
+@@ -88,6 +90,12 @@ func WithGzip(gzip bool) Option {
+ 	}
+ }
+ 
++func WithEncryption(encryptionConfig encryption.Config) Option {
++	return func(job *Job) {
++		job.Encryption = encryptionConfig
++	}
++}
++
+ func WithDumpOptions(dumpOptions ...string) Option {
+ 	return func(job *Job) {
+ 		job.DumpOptions = dumpOptions
+@@ -114,7 +122,8 @@ func NewJob(name, driver, dbDsn string, opts ...Option) *Job {
+ 	return job
+ }
+ 
+-func (job Job) validate() error {
++// Validate checks the job configuration, the encryption configuration is validated as well.
++func (job *Job) Validate() error {
+ 	if strings.TrimSpace(job.Name) == "" {
+ 		return ErrMissingJobName
+ 	}
+@@ -127,7 +136,12 @@ func (job Job) validate() error {
+ 		return ErrMissingDBDriver
+ 	}
+ 
+-	return nil
++	return job.Encryption.Validate()
++}
++
++// Encrypted tells whether the dump file of the job is encrypted.
++func (job *Job) Encrypted() bool {
++	return job.Encryption.Enabled
+ }
+ 
+ func (job *Job) ViaSsh() bool {
+diff --git a/config/job_test.go b/config/job_test.go
+index 5bfa793..7f9f331 100644
+--- a/config/job_test.go
++++ b/config/job_test.go
+@@ -5,6 +5,10 @@ import (
+ 	"testing"
+ 	"time"
+ 
++	"gopkg.in/yaml.v3"
++
++	"github.com/liweiyi88/onedump/encryption"
++
+ 	"github.com/liweiyi88/onedump/jobresult"
+ 	"github.com/stretchr/testify/assert"
+ )
+@@ -103,3 +107,63 @@ func TestViaSsh(t *testing.T) {
+ 
+ 	assert.True(job.ViaSsh())
+ }
++
++func TestJobEncryption(t *testing.T) {
++	assert := assert.New(t)
++
++	job := NewJob("job", "mysql", testDBDsn)
++	assert.False(job.Encrypted())
++	assert.Nil(job.Validate())
++
++	job.Encryption = encryption.Config{
++		Enabled:   true,
++		KeySource: encryption.KeySourceEnv,
++		KeyEnvVar: "ONEDUMP_KEY",
++	}
++
++	assert.True(job.Encrypted())
++	assert.Nil(job.Validate())
++
++	job.Encryption.KeySource = "unsupported"
++	assert.Error(job.Validate())
++
++	dump := Dump{MaxJobs: DefaultMaxConcurrentJobs, Jobs: []*Job{job}}
++	err := dump.Validate()
++	assert.Error(err)
++	assert.ErrorContains(err, "unsupported")
++}
++
++func TestJobWithEncryptionOption(t *testing.T) {
++	assert := assert.New(t)
++
++	cfg := encryption.Config{Enabled: true, KeySource: encryption.KeySourceLiteral, Key: "a2V5"}
++	job := NewJob("job", "mysql", testDBDsn, WithEncryption(cfg))
++
++	assert.Equal(cfg, job.Encryption)
++	assert.True(job.Encrypted())
++}
++
++func TestJobEncryptionYaml(t *testing.T) {
++	assert := assert.New(t)
++
++	content := []byte(`
++maxjobs: 1
++jobs:
++- name: job
++  dbdriver: mysql
++  dbdsn: root@tcp(127.0.0.1:3306)/dump_test
++  encryption:
++    enabled: true
++    keysource: env
++    keyenvvar: ONEDUMP_KEY
++`)
++
++	var dump Dump
++	err := yaml.Unmarshal(content, &dump)
++	assert.Nil(err)
++	assert.Len(dump.Jobs, 1)
++	assert.True(dump.Jobs[0].Encrypted())
++	assert.Equal("env", dump.Jobs[0].Encryption.KeySource)
++	assert.Equal("ONEDUMP_KEY", dump.Jobs[0].Encryption.KeyEnvVar)
++	assert.Nil(dump.Validate())
++}
+diff --git a/docs/CONFIG_REF.md b/docs/CONFIG_REF.md
+index 77571cd..53c7053 100644
+--- a/docs/CONFIG_REF.md
++++ b/docs/CONFIG_REF.md
+@@ -22,6 +22,14 @@ jobs:
+   dbdsn: user:password@tcp(127.0.0.1:3306)/dbname # dbdsn is required. you should replace, <user>, <password>, <127.0.0.1:3306> and <dbname> with your real db credentials
+   gzip: true #optional, false by default
+   unique: true #optional, false by default
++  encryption: #optional, encrypt the dump file with AES-256-GCM before saving it to the storages.
++    enabled: true #optional, false by default
++    keysource: env #required when enabled, one of env, file, literal and derive (case insensitive).
++    keyenvvar: ONEDUMP_ENCRYPTION_KEY #required by the env key source, the name of the environment variable holding the base64 encoded 32 bytes key.
++    # keyfile: /etc/onedump/key #required by the file key source, the path of the file holding the base64 encoded 32 bytes key.
++    # key: <base64 encoded 32 bytes key> #required by the literal key source.
++    # passphrase: my passphrase #required by the derive key source.
++    # salt: <base64 encoded salt, at least 16 bytes> #required by the derive key source.
+   options: #optional, database dump options, depends on different drivers.
+   - --skip-comments
+   - --no-create-info
+diff --git a/encryption/config.go b/encryption/config.go
+new file mode 100644
+index 0000000..ceeede6
+--- /dev/null
++++ b/encryption/config.go
+@@ -0,0 +1,261 @@
++package encryption
++
++import (
++	"crypto/pbkdf2"
++	"crypto/sha256"
++	"encoding/base64"
++	"errors"
++	"fmt"
++	"os"
++	"sort"
++	"strings"
++)
++
++const (
++	// KeySourceEnv loads the base64 encoded key from an environment variable.
++	KeySourceEnv = "env"
++	// KeySourceFile loads the base64 encoded key from a file.
++	KeySourceFile = "file"
++	// KeySourceLiteral uses the inline base64 encoded key.
++	KeySourceLiteral = "literal"
++	// KeySourceDerive derives the key from a passphrase and a salt.
++	KeySourceDerive = "derive"
++
++	// MinSaltSize is the minimum salt size in bytes for the key derivation.
++	MinSaltSize = 16
++
++	// DeriveIterations is the number of PBKDF2-HMAC-SHA256 iterations used to derive a key.
++	DeriveIterations = 100000
++)
++
++// ErrMutuallyExclusive is returned when the encryption config mixes up the fields of different
++// key sources.
++var ErrMutuallyExclusive = errors.New("the encryption key source is mutually exclusive with other encryption key fields")
++
++// Config is the encryption configuration of a job.
++type Config struct {
++	// Enabled turns the dump file encryption on or off.
++	Enabled bool `yaml:"enabled"`
++	// KeySource is where the encryption key comes from, it is one of: env, file, literal, derive.
++	KeySource string `yaml:"keysource"`
++	// KeyEnvVar is the name of the environment variable holding the base64 encoded key,
++	// it is required by the env key source.
++	KeyEnvVar string `yaml:"keyenvvar"`
++	// KeyFile is the path of the file holding the base64 encoded key,
++	// it is required by the file key source.
++	KeyFile string `yaml:"keyfile"`
++	// Key is the inline base64 encoded key, it is required by the literal key source.
++	Key string `yaml:"key"`
++	// Passphrase is the passphrase used to derive the key,
++	// it is required by the derive key source.
++	Passphrase string `yaml:"passphrase"`
++	// Salt is the base64 encoded salt used to derive the key,
++	// it is required by the derive key source.
++	Salt string `yaml:"salt"`
++}
++
++// SupportedKeySources returns all supported key sources.
++func SupportedKeySources() []string {
++	return []string{KeySourceEnv, KeySourceFile, KeySourceLiteral, KeySourceDerive}
++}
++
++// Encrypted tells whether the dump files should be encrypted.
++func (c Config) Encrypted() bool {
++	return c.Enabled
++}
++
++// Validate checks the encryption configuration. A disabled configuration is always valid.
++func (c Config) Validate() error {
++	if !c.Enabled {
++		return nil
++	}
++
++	source := NormalizeKeySource(c.KeySource)
++
++	if source == "" {
++		return fmt.Errorf("unsupported encryption key source %q, a key source is required, supported key sources: %s", c.KeySource, strings.Join(SupportedKeySources(), ", "))
++	}
++
++	// A key source only accepts its own fields.
++	if err := c.rejectForeignFields(source); err != nil {
++		return err
++	}
++
++	switch source {
++	case KeySourceEnv:
++		if strings.TrimSpace(c.KeyEnvVar) == "" {
++			return fmt.Errorf("encryption key source %q requires the %q field to be set", source, "keyenvvar")
++		}
++	case KeySourceFile:
++		if strings.TrimSpace(c.KeyFile) == "" {
++			return fmt.Errorf("encryption key source %q requires the %q field to be set", source, "keyfile")
++		}
++	case KeySourceLiteral:
++		if strings.TrimSpace(c.Key) == "" {
++			return fmt.Errorf("encryption key source %q requires the %q field to be set", source, "key")
++		}
++	case KeySourceDerive:
++		if strings.TrimSpace(c.Passphrase) == "" {
++			return fmt.Errorf("encryption key source %q requires the %q field to be set", source, "passphrase")
++		}
++
++		if strings.TrimSpace(c.Salt) == "" {
++			return fmt.Errorf("encryption key source %q requires the %q field to be set", source, "salt")
++		}
++	default:
++		return fmt.Errorf("unsupported encryption key source %q, supported key sources: %s", c.KeySource, strings.Join(SupportedKeySources(), ", "))
++	}
++
++	return nil
++}
++
++// rejectForeignFields makes sure the fields of the other key sources are not set.
++func (c Config) rejectForeignFields(source string) error {
++	allowed := c.allowedFields(source)
++
++	var foreign []string
++
++	for name, set := range c.fields() {
++		if set && !allowed[name] {
++			foreign = append(foreign, name)
++		}
++	}
++
++	if len(foreign) == 0 {
++		return nil
++	}
++
++	sort.Strings(foreign)
++
++	return fmt.Errorf("%w: the %q key source does not accept the %s field(s)", ErrMutuallyExclusive, source, strings.Join(foreign, ", "))
++}
++
++// fields returns every key field and whether it is set.
++func (c Config) fields() map[string]bool {
++	return map[string]bool{
++		"keyenvvar":  strings.TrimSpace(c.KeyEnvVar) != "",
++		"keyfile":    strings.TrimSpace(c.KeyFile) != "",
++		"key":        strings.TrimSpace(c.Key) != "",
++		"passphrase": strings.TrimSpace(c.Passphrase) != "",
++		"salt":       strings.TrimSpace(c.Salt) != "",
++	}
++}
++
++// allowedFields returns the key fields belonging to the given key source.
++func (c Config) allowedFields(source string) map[string]bool {
++	allowed := map[string]bool{}
++
++	switch source {
++	case KeySourceEnv:
++		allowed["keyenvvar"] = true
++	case KeySourceFile:
++		allowed["keyfile"] = true
++	case KeySourceLiteral:
++		allowed["key"] = true
++	case KeySourceDerive:
++		allowed["passphrase"] = true
++		allowed["salt"] = true
++	}
++
++	return allowed
++}
++
++// NormalizeKeySource returns the lowercase version of the given key source.
++func NormalizeKeySource(source string) string {
++	return strings.ToLower(strings.TrimSpace(source))
++}
++
++// LoadKey loads the 32 bytes encryption key described by the configuration.
++func LoadKey(cfg Config) ([]byte, error) {
++	if err := cfg.Validate(); err != nil {
++		return nil, err
++	}
++
++	switch NormalizeKeySource(cfg.KeySource) {
++	case KeySourceEnv:
++		name := strings.TrimSpace(cfg.KeyEnvVar)
++
++		value, ok := os.LookupEnv(name)
++		if !ok {
++			return nil, fmt.Errorf("failed to load the encryption key: the key environment variable %q is not set", name)
++		}
++
++		return decodeKey(value, fmt.Sprintf("the key environment variable %q", name))
++	case KeySourceFile:
++		path := strings.TrimSpace(cfg.KeyFile)
++
++		content, err := os.ReadFile(path)
++		if err != nil {
++			return nil, fmt.Errorf("failed to load the encryption key: unable to read the key file %q: %w", path, err)
++		}
++
++		return decodeKey(string(content), fmt.Sprintf("the key file %q", path))
++	case KeySourceLiteral:
++		return decodeKey(cfg.Key, "the inline encryption key")
++	case KeySourceDerive:
++		return deriveKey(cfg)
++	default:
++		return nil, fmt.Errorf("unsupported encryption key source %q, supported key sources: %s", cfg.KeySource, strings.Join(SupportedKeySources(), ", "))
++	}
++}
++
++// decodeKey decodes a base64 encoded key.
++func decodeKey(value, origin string) ([]byte, error) {
++	decoded, err := decodeBase64(strings.TrimSpace(value))
++	if err != nil {
++		return nil, fmt.Errorf("failed to load the encryption key: %s is not a base64 encoded key: %w", origin, err)
++	}
++
++	if len(decoded) != KeySize {
++		return nil, fmt.Errorf("%w, %s is %d bytes long", ErrInvalidKey, origin, len(decoded))
++	}
++
++	return decoded, nil
++}
++
++// deriveKey derives a deterministic 32 bytes key from the passphrase and the salt.
++func deriveKey(cfg Config) ([]byte, error) {
++	passphrase := cfg.Passphrase
++	if strings.TrimSpace(passphrase) == "" {
++		return nil, fmt.Errorf("failed to derive the encryption key: the passphrase is required")
++	}
++
++	salt, err := decodeBase64(strings.TrimSpace(cfg.Salt))
++	if err != nil {
++		return nil, fmt.Errorf("failed to load the encryption key: the salt is not base64 encoded: %w", err)
++	}
++
++	if len(salt) < MinSaltSize {
++		return nil, fmt.Errorf("failed to derive the encryption key: the salt must be at least %d bytes, got %d bytes", MinSaltSize, len(salt))
++	}
++
++	key, err := pbkdf2.Key(sha256.New, passphrase, salt, DeriveIterations, KeySize)
++	if err != nil {
++		return nil, fmt.Errorf("failed to derive the encryption key: %w", err)
++	}
++
++	return key, nil
++}
++
++// decodeBase64 decodes a base64 encoded string, it accepts both the padded and unpadded forms.
++func decodeBase64(value string) ([]byte, error) {
++	encodings := []*base64.Encoding{
++		base64.StdEncoding,
++		base64.RawStdEncoding,
++		base64.URLEncoding,
++		base64.RawURLEncoding,
++	}
++
++	var errs error
++
++	for _, encoding := range encodings {
++		decoded, err := encoding.DecodeString(value)
++		if err == nil {
++			return decoded, nil
++		}
++
++		errs = errors.Join(errs, err)
++	}
++
++	return nil, errs
++}
+diff --git a/encryption/decrypt.go b/encryption/decrypt.go
+new file mode 100644
+index 0000000..29084dd
+--- /dev/null
++++ b/encryption/decrypt.go
+@@ -0,0 +1,187 @@
++package encryption
++
++import (
++	"crypto/cipher"
++	"crypto/hmac"
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"hash"
++	"io"
++)
++
++// decryptReader implements io.Reader over an encrypted stream.
++type decryptReader struct {
++	src io.Reader
++	gcm cipher.AEAD
++	mac hash.Hash
++
++	plain    []byte // the decrypted content of the current chunk.
++	plainBuf []byte // the buffer receiving the decrypted chunk.
++	buf      []byte // the buffer holding the current encrypted chunk.
++
++	headerRead bool
++	done       bool
++	err        error
++}
++
++func (dr *decryptReader) Read(p []byte) (int, error) {
++	if dr.err != nil {
++		return 0, dr.err
++	}
++
++	if dr.done {
++		return 0, io.EOF
++	}
++
++	if len(p) == 0 {
++		return 0, nil
++	}
++
++	if !dr.headerRead {
++		if err := dr.readHeader(); err != nil {
++			dr.err = err
++			return 0, err
++		}
++	}
++
++	for len(dr.plain) == 0 {
++		if dr.done {
++			return 0, io.EOF
++		}
++
++		if err := dr.readChunk(); err != nil {
++			if errors.Is(err, io.EOF) {
++				if dr.done {
++					// The sentinel has been found and the checksum verified.
++					return 0, io.EOF
++				}
++
++				// A stream without the terminator is truncated.
++				err = fmt.Errorf("%w: the encrypted stream is truncated", ErrIntegrity)
++			}
++
++			dr.err = err
++			return 0, err
++		}
++	}
++
++	n := copy(p, dr.plain)
++	dr.plain = dr.plain[n:]
++
++	return n, nil
++}
++
++// readHeader validates the 3 bytes stream header.
++func (dr *decryptReader) readHeader() error {
++	if dr.headerRead {
++		return nil
++	}
++
++	header := make([]byte, HeaderSize)
++
++	if _, err := io.ReadFull(dr.src, header); err != nil {
++		if errors.Is(err, io.EOF) {
++			return fmt.Errorf("%w: the stream is empty", ErrInvalidHeader)
++		}
++
++		return fmt.Errorf("%w: %v", ErrInvalidHeader, err)
++	}
++
++	if header[0] != magic[0] || header[1] != magic[1] {
++		return fmt.Errorf("%w: unexpected magic bytes %x", ErrInvalidHeader, header[:2])
++	}
++
++	if header[2] != Version {
++		return fmt.Errorf("%w: %d, only version %d is supported", ErrUnsupportedVersion, header[2], Version)
++	}
++
++	dr.headerRead = true
++
++	return nil
++}
++
++// readChunk reads and decrypts the next chunk, the zero length sentinel terminates the chunks.
++func (dr *decryptReader) readChunk() error {
++	var length [4]byte
++
++	if _, err := io.ReadFull(dr.src, length[:]); err != nil {
++		return err
++	}
++
++	if isZero(length) {
++		return dr.readMAC()
++	}
++
++	size := binary.BigEndian.Uint32(length[:])
++
++	if size < NonceSize+TagSize {
++		return fmt.Errorf("%w: invalid chunk length %d", ErrInvalidHeader, size)
++	}
++
++	if uint64(size) > uint64(maxChunkSize) {
++		return fmt.Errorf("%w: chunk length %d is too large", ErrInvalidHeader, size)
++	}
++
++	if int(size) > cap(dr.buf) {
++		dr.buf = make([]byte, size)
++	}
++
++	chunk := dr.buf[:size]
++
++	if cap(dr.plainBuf) < int(size) {
++		dr.plainBuf = make([]byte, size)
++	}
++
++	if _, err := io.ReadFull(dr.src, chunk); err != nil {
++		if errors.Is(err, io.EOF) {
++			return fmt.Errorf("%w: the chunk is truncated", ErrIntegrity)
++		}
++
++		return err
++	}
++
++	// AEAD.Open appends to dst, an empty slice with enough capacity is used so the plaintext
++	// is written into the reusable buffer.
++	plain, err := dr.gcm.Open(dr.plainBuf[:0], chunk[:NonceSize], chunk[NonceSize:], nil)
++	if err != nil {
++		return fmt.Errorf("%w: failed to decrypt a chunk: %v", ErrIntegrity, err)
++	}
++
++	// The checksum covers the chunk framing as well.
++	dr.mac.Write(length[:])
++	dr.mac.Write(chunk)
++
++	dr.plain = plain
++
++	return nil
++}
++
++// readMAC verifies the trailing HMAC-SHA256 of the stream.
++func (dr *decryptReader) readMAC() error {
++	if dr.done {
++		return io.EOF
++	}
++
++	mac := make([]byte, MACSize)
++
++	if _, err := io.ReadFull(dr.src, mac); err != nil {
++		if errors.Is(err, io.EOF) {
++			return fmt.Errorf("%w: the stream is missing its checksum", ErrIntegrity)
++		}
++
++		return err
++	}
++
++	if !hmac.Equal(mac, dr.mac.Sum(nil)) {
++		return fmt.Errorf("%w: the checksum does not match the content", ErrIntegrity)
++	}
++
++	dr.done = true
++
++	return io.EOF
++}
++
++func isZero(b [4]byte) bool {
++	return b == sentinel
++}
+diff --git a/encryption/encryption.go b/encryption/encryption.go
+new file mode 100644
+index 0000000..8d1fa4e
+--- /dev/null
++++ b/encryption/encryption.go
+@@ -0,0 +1,332 @@
++// Package encryption provides streaming AES-256-GCM encryption for database dump files.
++//
++// The wire format is a small self describing container:
++//
++//	+--------+---------------------+-------------+-----------+
++//	| header | chunks...           | sentinel    | mac       |
++//	+--------+---------------------+-------------+-----------+
++//
++// The header is 3 bytes long, the 2 magic bytes (0x4F 0x44) followed by the format version (0x01).
++//
++// Every chunk is framed with a 4 bytes big endian length prefix, the length covers the 12 bytes
++// nonce, the ciphertext and the 16 bytes GCM tag. A zero length prefix (4 zero bytes) is the
++// sentinel marking the end of the chunks, it is followed by the 32 bytes HMAC-SHA256 digest of
++// everything between the header and the sentinel.
++package encryption
++
++import (
++	"crypto/aes"
++	"crypto/cipher"
++	"crypto/hmac"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"hash"
++	"io"
++)
++
++const (
++	// KeySize is the required encryption key size in bytes (AES-256).
++	KeySize = 32
++	// NonceSize is the AES-GCM nonce size in bytes.
++	NonceSize = 12
++	// TagSize is the AES-GCM tag size in bytes.
++	TagSize = 16
++	// ChunkSize is the maximum plaintext size of a single chunk.
++	ChunkSize = 64 * 1024
++	// HeaderSize is the size of the stream header in bytes.
++	HeaderSize = 3
++	// MACSize is the size of the trailing HMAC-SHA256 digest in bytes.
++	MACSize = sha256.Size
++	// Version is the current stream format version.
++	Version = 0x01
++
++	// maxChunkSize protects the reader against bogus chunk length prefixes.
++	maxChunkSize = ChunkSize + NonceSize + TagSize
++)
++
++var (
++	// ErrInvalidKey is returned when the encryption key is not a 32 bytes key.
++	ErrInvalidKey = errors.New("invalid key: the encryption key must be 32 bytes long")
++	// ErrInvalidHeader is returned when the stream does not start with the expected magic bytes.
++	ErrInvalidHeader = errors.New("invalid header: the content is not a valid onedump encrypted stream")
++	// ErrUnsupportedVersion is returned when the stream format version is not supported.
++	ErrUnsupportedVersion = errors.New("unsupported version: the encrypted stream version is not supported")
++	// ErrIntegrity is returned when the content does not match its authentication data.
++	ErrIntegrity = errors.New("integrity check failed: the content is corrupted or the encryption key is wrong")
++)
++
++var (
++	magic    = [2]byte{0x4F, 0x44}
++	sentinel = [4]byte{}
++)
++
++// Encryptor encrypts content with AES-256-GCM.
++type Encryptor struct {
++	key []byte
++}
++
++// NewEncryptor creates a new Encryptor for the given key. The key must be exactly 32 bytes long
++// (AES-256), anything else is rejected with an error wrapping ErrInvalidKey.
++func NewEncryptor(key []byte) (*Encryptor, error) {
++	if len(key) != KeySize {
++		return nil, fmt.Errorf("%w, got %d bytes", ErrInvalidKey, len(key))
++	}
++
++	k := make([]byte, KeySize)
++	copy(k, key)
++
++	return &Encryptor{key: k}, nil
++}
++
++// Key returns a copy of the encryption key.
++func (e *Encryptor) Key() []byte {
++	if e == nil {
++		return nil
++	}
++
++	key := make([]byte, len(e.key))
++	copy(key, e.key)
++
++	return key
++}
++
++// EncryptWriter returns a streaming AES-256-GCM writer. The content is split into chunks of at
++// most 64KB and every chunk is protected with its own unique nonce.
++//
++// The returned writer is not safe for concurrent use.
++func (e *Encryptor) EncryptWriter(w io.Writer) io.WriteCloser {
++	if w == nil {
++		// Never panic, report the problem on Write and Close instead.
++		w = failWriter{}
++	}
++
++	return &encryptWriter{
++		dst: w,
++		buf: make([]byte, 0, ChunkSize),
++		gcm: newAEAD(e.key),
++		mac: hmac.New(sha256.New, e.key),
++	}
++}
++
++// DecryptReader returns a reader decrypting an encrypted stream created by EncryptWriter.
++//
++// The stream is not inspected until the first Read call, therefore every error (invalid header,
++// unsupported version, integrity failure etc) is reported by Read.
++func DecryptReader(r io.Reader, key []byte) (io.Reader, error) {
++	if r == nil {
++		return nil, errors.New("encryption: nil reader")
++	}
++
++	if len(key) != KeySize {
++		return nil, fmt.Errorf("%w, got %d bytes", ErrInvalidKey, len(key))
++	}
++
++	k := make([]byte, KeySize)
++	copy(k, key)
++
++	gcm := newAEAD(k)
++	if gcm == nil {
++		return nil, fmt.Errorf("%w: failed to create the AES-GCM cipher", ErrInvalidKey)
++	}
++
++	return &decryptReader{
++		src: r,
++		gcm: gcm,
++		mac: hmac.New(sha256.New, k),
++	}, nil
++}
++
++// newAEAD creates the AES-GCM cipher, it returns nil only when the cipher can not be created.
++func newAEAD(key []byte) cipher.AEAD {
++	block, err := aes.NewCipher(key)
++	if err != nil {
++		return nil
++	}
++
++	gcm, err := cipher.NewGCM(block)
++	if err != nil {
++		return nil
++	}
++
++	return gcm
++}
++
++// failWriter always fails, it is used when there is no destination to write to.
++type failWriter struct{}
++
++func (failWriter) Write([]byte) (int, error) {
++	return 0, errors.New("encryption: no destination to write the encrypted content to")
++}
++
++// encryptWriter implements io.WriteCloser, buffering the plaintext into encrypted chunks.
++type encryptWriter struct {
++	dst    io.Writer
++	buf    []byte
++	record []byte
++	nonce  [NonceSize]byte
++	mac    hash.Hash
++	gcm    cipher.AEAD
++
++	headerWritten bool
++	closed        bool
++	chunks        uint64
++	err           error
++}
++
++func (ew *encryptWriter) Write(p []byte) (int, error) {
++	if ew.closed {
++		return 0, errors.New("encryption: write to a closed writer")
++	}
++
++	if ew.err != nil {
++		return 0, ew.err
++	}
++
++	written := len(p)
++
++	for len(p) > 0 {
++		space := ChunkSize - len(ew.buf)
++		if len(p) < space {
++			space = len(p)
++		}
++
++		ew.buf = append(ew.buf, p[:space]...)
++		p = p[space:]
++
++		if len(ew.buf) == ChunkSize {
++			if err := ew.flush(); err != nil {
++				ew.err = err
++				return written - len(p), err
++			}
++		}
++	}
++
++	return written, nil
++}
++
++// Close flushes the pending content, terminates the chunks and appends the stream MAC.
++// It is idempotent.
++func (ew *encryptWriter) Close() error {
++	if ew.closed {
++		return ew.err
++	}
++
++	ew.closed = true
++
++	if ew.err != nil {
++		return ew.err
++	}
++
++	if err := ew.flush(); err != nil {
++		ew.err = err
++		return err
++	}
++
++	if !ew.headerWritten {
++		// A stream always starts with the header, even when nothing has been written.
++		if err := ew.writeHeader(); err != nil {
++			ew.err = err
++			return err
++		}
++	}
++
++	// The zero length sentinel terminating the chunks.
++	if _, err := ew.dst.Write(sentinel[:]); err != nil {
++		ew.err = err
++		return err
++	}
++
++	// The HMAC-SHA256 of everything between the header and the sentinel.
++	if _, err := ew.dst.Write(ew.mac.Sum(nil)); err != nil {
++		ew.err = err
++		return err
++	}
++
++	return nil
++}
++
++func (ew *encryptWriter) writeHeader() error {
++	if ew.headerWritten {
++		return nil
++	}
++
++	header := []byte{magic[0], magic[1], Version}
++
++	if _, err := ew.dst.Write(header); err != nil {
++		return err
++	}
++
++	ew.headerWritten = true
++
++	return nil
++}
++
++// nextNonce creates the unique nonce of the next chunk.
++func (ew *encryptWriter) nextNonce() error {
++	if ew.chunks == 0 {
++		// A random prefix makes the nonces of 2 different streams unique, the counter makes the
++		// nonces of the chunks of the same stream unique.
++		if _, err := rand.Read(ew.nonce[:4]); err != nil {
++			return fmt.Errorf("failed to generate the encryption nonce: %w", err)
++		}
++	}
++
++	ew.chunks++
++	binary.BigEndian.PutUint64(ew.nonce[NonceSize-8:], ew.chunks)
++
++	return nil
++}
++
++// flush encrypts the buffered plaintext and writes the chunk to the destination.
++func (ew *encryptWriter) flush() error {
++	if len(ew.buf) == 0 {
++		return nil
++	}
++
++	if ew.gcm == nil {
++		ew.err = errors.New("encryption: the AES-GCM cipher is not available")
++		return ew.err
++	}
++
++	if err := ew.writeHeader(); err != nil {
++		ew.err = err
++		return err
++	}
++
++	if err := ew.nextNonce(); err != nil {
++		ew.err = err
++		return err
++	}
++
++	size := 4 + NonceSize + len(ew.buf) + TagSize
++	if len(ew.record) < size {
++		ew.record = make([]byte, size)
++	}
++
++	record := ew.record[:size]
++	body := record[4:]
++
++	binary.BigEndian.PutUint32(record[:4], uint32(size-4))
++	copy(body[:NonceSize], ew.nonce[:])
++
++	// AEAD.Seal appends to dst, an empty slice with enough capacity is used so the
++	// ciphertext lands right after the nonce of the record.
++	dst := body[NonceSize : NonceSize+len(ew.buf)+TagSize]
++	sealed := ew.gcm.Seal(dst[:0], ew.nonce[:], ew.buf, nil)
++
++	copy(body[NonceSize:], sealed)
++
++	ew.mac.Write(record)
++
++	if _, err := ew.dst.Write(record); err != nil {
++		ew.err = err
++		return err
++	}
++
++	ew.buf = ew.buf[:0]
++
++	return nil
++}
+diff --git a/encryption/encryption_test.go b/encryption/encryption_test.go
+new file mode 100644
+index 0000000..19a774a
+--- /dev/null
++++ b/encryption/encryption_test.go
+@@ -0,0 +1,416 @@
++package encryption
++
++import (
++	"bytes"
++	"crypto/hmac"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/binary"
++	"io"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++)
++
++func testKey(t *testing.T) []byte {
++	t.Helper()
++
++	key := make([]byte, KeySize)
++	_, err := rand.Read(key)
++	assert.Nil(t, err)
++
++	return key
++}
++
++func encrypt(t *testing.T, key []byte, plaintext []byte) []byte {
++	t.Helper()
++
++	e, err := NewEncryptor(key)
++	assert.Nil(t, err)
++
++	var buf bytes.Buffer
++
++	w := e.EncryptWriter(&buf)
++	_, err = w.Write(plaintext)
++	assert.Nil(t, err)
++	assert.Nil(t, w.Close())
++
++	return buf.Bytes()
++}
++
++func base64Encode(b []byte) string {
++	return base64.StdEncoding.EncodeToString(b)
++}
++
++func TestNewEncryptorInvalidKey(t *testing.T) {
++	assert := assert.New(t)
++
++	for _, size := range []int{0, 1, 16, 31, 33, 64} {
++		e, err := NewEncryptor(make([]byte, size))
++		assert.Nil(e)
++		assert.Error(err)
++		assert.ErrorIs(err, ErrInvalidKey)
++	}
++
++	e, err := NewEncryptor(make([]byte, KeySize))
++	assert.NotNil(e)
++	assert.Nil(err)
++}
++
++func TestEncryptDecryptRoundTrip(t *testing.T) {
++	assert := assert.New(t)
++
++	key := testKey(t)
++
++	for _, size := range []int{0, 1, 10, 1024, ChunkSize - 1, ChunkSize, ChunkSize + 1, 3*ChunkSize + 7} {
++		plaintext := make([]byte, size)
++		_, err := rand.Read(plaintext)
++		assert.Nil(err)
++
++		content := encrypt(t, key, plaintext)
++
++		r, err := DecryptReader(bytes.NewReader(content), key)
++		assert.Nil(err)
++
++		got, err := io.ReadAll(r)
++		assert.Nil(err)
++		assert.Equal(plaintext, got, "unexpected plaintext for the size %d", size)
++	}
++}
++
++func TestEncryptStreamFormat(t *testing.T) {
++	assert := assert.New(t)
++
++	key := testKey(t)
++	plaintext := make([]byte, 3*ChunkSize+10)
++	_, err := rand.Read(plaintext)
++	assert.Nil(err)
++
++	content := encrypt(t, key, plaintext)
++
++	// The stream starts with the magic bytes and the version.
++	assert.Equal([]byte{0x4F, 0x44, 0x01}, content[:3])
++
++	body := content[3:]
++
++	// The zero sentinel and the 32 bytes HMAC terminate the chunks.
++	assert.True(len(body) > 4+MACSize)
++
++	var macInput []byte
++	var nonces [][]byte
++	var chunkCount int
++
++	for len(body) >= 4 {
++		length := binary.BigEndian.Uint32(body[:4])
++
++		if length == 0 {
++			break
++		}
++
++		record := body[:4+int(length)]
++		macInput = append(macInput, record...)
++
++		nonce := make([]byte, NonceSize)
++		copy(nonce, record[4:4+NonceSize])
++		nonces = append(nonces, nonce)
++
++		assert.LessOrEqual(length, uint32(NonceSize+ChunkSize+TagSize))
++		assert.Equal(length, uint32(len(record)-4))
++
++		body = body[4+int(length):]
++		chunkCount++
++	}
++
++	assert.Equal(MACSize+4, len(body))
++	assert.Equal([]byte{0, 0, 0, 0}, body[:4])
++
++	mac := make([]byte, MACSize)
++	copy(mac, content[len(content)-MACSize:])
++
++	expected := hmac.New(sha256.New, key)
++	expected.Write(macInput)
++	assert.Equal(expected.Sum(nil), mac)
++
++	// Every chunk has a unique nonce.
++	seen := map[string]bool{}
++	for _, nonce := range nonces {
++		assert.False(seen[string(nonce)])
++		seen[string(nonce)] = true
++	}
++
++	assert.Equal(4, chunkCount)
++}
++
++func TestEncryptTwoStreamsDiffer(t *testing.T) {
++	assert := assert.New(t)
++
++	key := testKey(t)
++	plaintext := []byte("hello onedump")
++
++	first := encrypt(t, key, plaintext)
++	second := encrypt(t, key, plaintext)
++
++	assert.NotEqual(first, second)
++}
++
++func TestEncryptWriterCloseIsIdempotent(t *testing.T) {
++	assert := assert.New(t)
++
++	key := testKey(t)
++	e, err := NewEncryptor(key)
++	assert.Nil(err)
++
++	var buf bytes.Buffer
++
++	w := e.EncryptWriter(&buf)
++	assert.Nil(err)
++
++	_, err = w.Write([]byte("hello"))
++	assert.Nil(err)
++
++	assert.Nil(w.Close())
++
++	first := buf.Len()
++	assert.Nil(w.Close())
++	assert.Equal(first, buf.Len())
++
++	// An empty stream is still a valid stream.
++	var empty bytes.Buffer
++
++	w = e.EncryptWriter(&empty)
++	assert.Nil(w.Close())
++	assert.Nil(w.Close())
++
++	r, err := DecryptReader(bytes.NewReader(empty.Bytes()), key)
++	assert.Nil(err)
++
++	got, err := io.ReadAll(r)
++	assert.Nil(err)
++	assert.Equal([]byte{}, got)
++}
++
++func TestDecryptReaderLazyInit(t *testing.T) {
++	assert := assert.New(t)
++
++	r, err := DecryptReader(bytes.NewReader([]byte("garbage content which is not encrypted at all")), make([]byte, KeySize))
++	assert.Nil(err)
++
++	_, err = io.ReadAll(r)
++	assert.ErrorContains(err, "invalid header")
++}
++
++func TestDecryptReaderErrors(t *testing.T) {
++	assert := assert.New(t)
++
++	key := testKey(t)
++	content := encrypt(t, key, []byte("some content to encrypt"))
++
++	// Wrong magic.
++	_, err := io.ReadAll(mustDecrypt(t, append([]byte{0x00, 0x01, Version}, content[3:]...), key))
++	assert.ErrorContains(err, "invalid header")
++
++	// Unsupported version.
++	_, err = io.ReadAll(mustDecrypt(t, append([]byte{0x4F, 0x44, 0x02}, content[3:]...), key))
++	assert.ErrorContains(err, "unsupported version")
++
++	// Truncated content.
++	truncated := content[:len(content)-MACSize-4]
++	_, err = io.ReadAll(mustDecrypt(t, truncated, key))
++	assert.Error(err)
++
++	// Tampered content fails the integrity check.
++	tampered := make([]byte, len(content))
++	copy(tampered, content)
++	tampered[len(tampered)-1] ^= 0xFF
++	_, err = io.ReadAll(mustDecrypt(t, tampered, key))
++	assert.ErrorContains(err, "integrity")
++
++	// A wrong key can not decrypt the content.
++	_, err = io.ReadAll(mustDecrypt(t, content, testKey(t)))
++	assert.Error(err)
++
++	// An invalid key size is rejected upfront.
++	r, err := DecryptReader(bytes.NewReader(content), make([]byte, 10))
++	assert.Nil(r)
++	assert.ErrorIs(err, ErrInvalidKey)
++}
++
++func mustDecrypt(t *testing.T, content, key []byte) io.Reader {
++	t.Helper()
++
++	r, err := DecryptReader(bytes.NewReader(content), key)
++	assert.Nil(t, err)
++
++	return r
++}
++
++func TestLoadKey(t *testing.T) {
++	assert := assert.New(t)
++
++	key := testKey(t)
++	encoded := base64Encode(key)
++
++	// The literal key source.
++	literal, err := LoadKey(Config{Enabled: true, KeySource: KeySourceLiteral, Key: encoded})
++	assert.Nil(err)
++	assert.Equal(key, literal)
++
++	// The env key source.
++	assert.Nil(os.Setenv("ONEDUMP_TEST_KEY", encoded))
++	assert.Nil(os.Unsetenv("ONEDUMP_NOT_SET_KEY"))
++
++	env, err := LoadKey(Config{Enabled: true, KeySource: KeySourceEnv, KeyEnvVar: "ONEDUMP_TEST_KEY"})
++	assert.Nil(err)
++	assert.Equal(key, env)
++
++	// A missing environment variable is an error.
++	_, err = LoadKey(Config{Enabled: true, KeySource: KeySourceEnv, KeyEnvVar: "ONEDUMP_NOT_SET_KEY"})
++	assert.Error(err)
++	assert.True(assert.Contains(err.Error(), "encryption") || assert.Contains(err.Error(), "key"))
++
++	// The file key source.
++	dir := t.TempDir()
++	file := filepath.Join(dir, "key.txt")
++	assert.Nil(os.WriteFile(file, []byte(encoded+"\n"), 0600))
++
++	fromFile, err := LoadKey(Config{Enabled: true, KeySource: KeySourceFile, KeyFile: file})
++	assert.Nil(err)
++	assert.Equal(key, fromFile)
++
++	// A missing file is an error.
++	_, err = LoadKey(Config{Enabled: true, KeySource: KeySourceFile, KeyFile: filepath.Join(dir, "nope.txt")})
++	assert.Error(err)
++
++	// The derive key source is deterministic.
++	salt := base64Encode(bytes.Repeat([]byte{1, 2, 3}, 24))
++
++	derived, err := LoadKey(Config{Enabled: true, KeySource: KeySourceDerive, Passphrase: "passphrase", Salt: salt})
++	assert.Nil(err)
++	assert.Len(derived, KeySize)
++
++	again, err := LoadKey(Config{Enabled: true, KeySource: KeySourceDerive, Passphrase: "passphrase", Salt: salt})
++	assert.Nil(err)
++	assert.Equal(derived, again)
++
++	other, err := LoadKey(Config{Enabled: true, KeySource: KeySourceDerive, Passphrase: "another passphrase", Salt: salt})
++	assert.Nil(err)
++	assert.NotEqual(derived, other)
++
++	// A too short salt is rejected.
++	_, err = LoadKey(Config{Enabled: true, KeySource: KeySourceDerive, Passphrase: "passphrase", Salt: base64Encode([]byte("short"))})
++	assert.Error(err)
++
++	// An empty passphrase is rejected.
++	_, err = LoadKey(Config{Enabled: true, KeySource: KeySourceDerive, Passphrase: "", Salt: salt})
++	assert.Error(err)
++
++	// A key which is not 32 bytes long is rejected.
++	_, err = LoadKey(Config{Enabled: true, KeySource: KeySourceLiteral, Key: base64Encode([]byte("too short"))})
++	assert.Error(err)
++	assert.ErrorIs(err, ErrInvalidKey)
++}
++
++func TestConfigValidate(t *testing.T) {
++	assert := assert.New(t)
++
++	// A disabled config is always valid.
++	assert.Nil(Config{}.Validate())
++	assert.Nil(Config{KeySource: "nope", Key: "nope"}.Validate())
++
++	// An empty or unsupported key source is rejected.
++	err := Config{Enabled: true}.Validate()
++	assert.Error(err)
++
++	err = Config{Enabled: true, KeySource: "vault"}.Validate()
++	assert.Error(err)
++
++	// The key source is case insensitive.
++	assert.Nil(Config{Enabled: true, KeySource: "ENV", KeyEnvVar: "KEY"}.Validate())
++	assert.Nil(Config{Enabled: true, KeySource: " File ", KeyFile: "/tmp/key"}.Validate())
++	assert.Nil(Config{Enabled: true, KeySource: "Literal", Key: "a2V5"}.Validate())
++	assert.Nil(Config{Enabled: true, KeySource: "DERIVE", Passphrase: "p", Salt: "s"}.Validate())
++
++	// Every key source requires its own field.
++	assert.Error(Config{Enabled: true, KeySource: KeySourceEnv}.Validate())
++	assert.Error(Config{Enabled: true, KeySource: KeySourceFile}.Validate())
++	assert.Error(Config{Enabled: true, KeySource: KeySourceLiteral}.Validate())
++	assert.Error(Config{Enabled: true, KeySource: KeySourceDerive}.Validate())
++	assert.Error(Config{Enabled: true, KeySource: KeySourceDerive, Passphrase: "p"}.Validate())
++
++	// The fields of the other key sources are mutually exclusive.
++	cases := []Config{
++		{Enabled: true, KeySource: KeySourceEnv, KeyEnvVar: "KEY", KeyFile: "/tmp/key"},
++		{Enabled: true, KeySource: KeySourceFile, KeyFile: "/tmp/key", KeyEnvVar: "KEY"},
++		{Enabled: true, KeySource: KeySourceLiteral, Key: "a2V5", Passphrase: "p"},
++		{Enabled: true, KeySource: KeySourceDerive, Passphrase: "p", Salt: "s", KeyFile: "/tmp/key"},
++	}
++
++	for _, c := range cases {
++		err := c.Validate()
++		assert.Error(err)
++		assert.ErrorContains(err, "mutually exclusive")
++	}
++}
++
++func TestDecryptReaderEveryTruncationFails(t *testing.T) {
++	key := testKey(t)
++	content := encrypt(t, key, []byte("a database dump content that spans more than one chunk of the encrypted stream"))
++
++	for i := 0; i < len(content); i++ {
++		r, err := DecryptReader(bytes.NewReader(content[:i]), key)
++		if err != nil {
++			continue
++		}
++
++		if _, err := io.ReadAll(r); err == nil {
++			t.Errorf("the truncated content of %d bytes is accepted", i)
++		}
++	}
++}
++
++func TestDecryptReaderReadBufferSizes(t *testing.T) {
++	assert := assert.New(t)
++
++	key := testKey(t)
++	plaintext := make([]byte, 2*ChunkSize+1000)
++	_, err := rand.Read(plaintext)
++	assert.Nil(err)
++
++	content := encrypt(t, key, plaintext)
++
++	for _, size := range []int{1, 3, 100, 1000, ChunkSize} {
++		r, err := DecryptReader(bytes.NewReader(content), key)
++		assert.Nil(err)
++
++		got := make([]byte, 0, len(plaintext))
++		buf := make([]byte, size)
++
++		for {
++			n, err := r.Read(buf)
++			got = append(got, buf[:n]...)
++
++			if err == io.EOF {
++				break
++			}
++
++			assert.Nil(err)
++		}
++
++		assert.Equal(plaintext, got, "unexpected content for the read buffer size %d", size)
++	}
++}
++
++func TestEncryptWriterRejectsNilWriter(t *testing.T) {
++	assert := assert.New(t)
++
++	e, err := NewEncryptor(testKey(t))
++	assert.Nil(err)
++
++	// A missing destination never panics, the error is reported on Close.
++	w := e.EncryptWriter(nil)
++	assert.Error(w.Close())
++	assert.Error(w.Close())
++}
+diff --git a/fileutil/filenutil.go b/fileutil/filenutil.go
+index c69e3e7..3855dd1 100644
+--- a/fileutil/filenutil.go
++++ b/fileutil/filenutil.go
+@@ -12,6 +12,11 @@ import (
+ 	"time"
+ )
+ 
++const (
++	// EncryptedFileExtension is the file extension of an encrypted file.
++	EncryptedFileExtension = ".enc"
++)
++
+ // Ensure a file has unique name when necessary.
+ func ensureUniqueness(path string, unique bool) string {
+ 	if !unique {
+@@ -26,22 +31,27 @@ func ensureUniqueness(path string, unique bool) string {
+ 	return filepath.Join(dir, filename)
+ }
+ 
+-// Ensure a file has proper file extension.
+-func EnsureFileSuffix(filename string, shouldGzip bool) string {
+-	if !shouldGzip {
++// Ensure a file has proper file extension. An encrypted file always ends with the .enc
++// extension, after the .gz extension when the file is compressed as well.
++func EnsureFileSuffix(filename string, shouldGzip, shouldEncrypt bool) string {
++	if shouldEncrypt && strings.HasSuffix(filename, EncryptedFileExtension) {
++		// The file is already encrypted, the encrypted file extension must stay at the end.
+ 		return filename
+ 	}
+ 
+-	fileExt := filepath.Ext(filename)
+-	if fileExt == ".gz" {
+-		return filename
++	if shouldGzip && filepath.Ext(filename) != ".gz" {
++		filename = filename + ".gz"
++	}
++
++	if shouldEncrypt {
++		filename = filename + EncryptedFileExtension
+ 	}
+ 
+-	return filename + ".gz"
++	return filename
+ }
+ 
+-func EnsureFileName(path string, shouldGzip, unique bool) string {
+-	p := EnsureFileSuffix(path, shouldGzip)
++func EnsureFileName(path string, shouldGzip, shouldEncrypt, unique bool) string {
++	p := EnsureFileSuffix(path, shouldGzip, shouldEncrypt)
+ 	return ensureUniqueness(p, unique)
+ }
+ 
+diff --git a/fileutil/fileutil_test.go b/fileutil/fileutil_test.go
+index fcab76f..724e490 100644
+--- a/fileutil/fileutil_test.go
++++ b/fileutil/fileutil_test.go
+@@ -12,20 +12,43 @@ import (
+ )
+ 
+ func TestEnsureFileName(t *testing.T) {
+-	p := EnsureFileName("/Users/jack/Desktop/hello.sql", true, false)
++	p := EnsureFileName("/Users/jack/Desktop/hello.sql", true, false, false)
+ 	assert.Equal(t, "/Users/jack/Desktop/hello.sql.gz", p)
++
++	p = EnsureFileName("/Users/jack/Desktop/hello.sql", false, true, false)
++	assert.Equal(t, "/Users/jack/Desktop/hello.sql.enc", p)
+ }
+ 
+ func TestEnsureFileSuffix(t *testing.T) {
+ 	assert := assert.New(t)
+-	f := EnsureFileSuffix("test.sql", true)
++	f := EnsureFileSuffix("test.sql", true, false)
+ 	assert.Equal("test.sql.gz", f)
+ 
+-	f = EnsureFileSuffix("test.sql.gz", true)
++	f = EnsureFileSuffix("test.sql.gz", true, false)
+ 	assert.Equal("test.sql.gz", f)
+ 
+-	f = EnsureFileSuffix("test.sql", false)
++	f = EnsureFileSuffix("test.sql", false, false)
+ 	assert.Equal("test.sql", f)
++
++	// Encrypted files end with the .enc extension, after the gzip extension.
++	f = EnsureFileSuffix("test.sql", false, true)
++	assert.Equal("test.sql.enc", f)
++
++	f = EnsureFileSuffix("test.sql", true, true)
++	assert.Equal("test.sql.gz.enc", f)
++
++	// The extension is added only once.
++	f = EnsureFileSuffix("test.sql.gz.enc", true, true)
++	assert.Equal("test.sql.gz.enc", f)
++
++	f = EnsureFileSuffix("test.sql.enc", false, true)
++	assert.Equal("test.sql.enc", f)
++
++	f = EnsureFileSuffix("test.sql.enc", true, true)
++	assert.Equal("test.sql.enc", f)
++
++	// Both calls are idempotent.
++	assert.Equal(f, EnsureFileSuffix(f, true, true))
+ }
+ 
+ func TestEnsureUniqueness(t *testing.T) {
+diff --git a/handler/jobhandler.go b/handler/jobhandler.go
+index 89bc2c1..23d40d0 100644
+--- a/handler/jobhandler.go
++++ b/handler/jobhandler.go
+@@ -12,6 +12,7 @@ import (
+ 
+ 	"github.com/liweiyi88/onedump/config"
+ 	"github.com/liweiyi88/onedump/dumper"
++	"github.com/liweiyi88/onedump/encryption"
+ 	"github.com/liweiyi88/onedump/fileutil"
+ 	"github.com/liweiyi88/onedump/jobresult"
+ 	"github.com/liweiyi88/onedump/storage"
+@@ -29,7 +30,9 @@ func NewJobHandler(job *config.Job) *JobHandler {
+ }
+ 
+ // Pipe readers, writer and closers for fanout the same writer.
+-func storageReadWriteCloser(count int, compress bool) ([]io.Reader, io.Writer, io.Closer) {
++// The content is compressed first when compress is true and it is encrypted afterwards when an
++// encryptor is provided.
++func storageReadWriteCloser(count int, compress bool, encryptor *encryption.Encryptor) ([]io.Reader, io.Writer, io.Closer) {
+ 	var prs []io.Reader
+ 	var pws []io.Writer
+ 	var pcs []io.Closer
+@@ -38,10 +41,25 @@ func storageReadWriteCloser(count int, compress bool) ([]io.Reader, io.Writer, i
+ 
+ 		prs = append(prs, pr)
+ 
++		var w io.Writer = pw
++
++		var encryptWriter io.WriteCloser
++		if encryptor != nil {
++			encryptWriter = encryptor.EncryptWriter(pw)
++			w = encryptWriter
++		}
++
+ 		if compress {
+-			gw := gzip.NewWriter(pw)
++			gw := gzip.NewWriter(w)
+ 			pws = append(pws, gw)
+ 			pcs = append(pcs, gw)
++
++			if encryptWriter != nil {
++				pcs = append(pcs, encryptWriter)
++			}
++		} else if encryptWriter != nil {
++			pws = append(pws, encryptWriter)
++			pcs = append(pcs, encryptWriter)
+ 		} else {
+ 			pws = append(pws, pw)
+ 		}
+@@ -57,13 +75,20 @@ func storageReadWriteCloser(count int, compress bool) ([]io.Reader, io.Writer, i
+ // Save database dump to different storages.
+ func (handler *JobHandler) save() error {
+ 	job := handler.Job
++
++	// Fail fast when the encryption is enabled but the encryption key is not available.
++	encryptor, err := handler.getEncryptor()
++	if err != nil {
++		return err
++	}
++
+ 	storages := handler.getStorages()
+ 
+ 	numberOfStorages := len(storages)
+ 
+ 	errCh := make(chan error, numberOfStorages+1)
+ 
+-	dumper, err := handler.getDumper()
++	d, err := handler.getDumper()
+ 
+ 	if err != nil {
+ 		return fmt.Errorf("could not get dumper: %v", err)
+@@ -71,12 +96,12 @@ func (handler *JobHandler) save() error {
+ 
+ 	if numberOfStorages > 0 {
+ 		// Use pipe to pass content from the database dump to different writer.
+-		readers, writer, closer := storageReadWriteCloser(numberOfStorages, job.Gzip)
++		readers, writer, closer := storageReadWriteCloser(numberOfStorages, job.Gzip, encryptor)
+ 
+ 		var dumpWg sync.WaitGroup
+ 		dumpWg.Add(1)
+ 		go func() {
+-			err := dumper.Dump(writer)
++			err := d.Dump(writer)
+ 			if err != nil {
+ 				errCh <- err
+ 			}
+@@ -100,7 +125,7 @@ func (handler *JobHandler) save() error {
+ 				defer readWg.Done()
+ 
+ 				pathGenerator := func(filename string) string {
+-					return fileutil.EnsureFileName(filename, job.Gzip, job.Unique)
++					return fileutil.EnsureFileName(filename, job.Gzip, job.Encrypted(), job.Unique)
+ 				}
+ 
+ 				e := storage.Save(readers[i], pathGenerator)
+@@ -130,6 +155,27 @@ func (handler *JobHandler) save() error {
+ 	return nil
+ }
+ 
++// Get the encryptor of the job, nil is returned when the encryption is disabled.
++func (handler *JobHandler) getEncryptor() (*encryption.Encryptor, error) {
++	job := handler.Job
++
++	if !job.Encrypted() {
++		return nil, nil
++	}
++
++	key, err := encryption.LoadKey(job.Encryption)
++	if err != nil {
++		return nil, fmt.Errorf("can not encrypt the dump file: %w", err)
++	}
++
++	encryptor, err := encryption.NewEncryptor(key)
++	if err != nil {
++		return nil, fmt.Errorf("failed to create the encryptor: %w", err)
++	}
++
++	return encryptor, nil
++}
++
+ // Get all storage structs based on job configuration.
+ func (handler *JobHandler) getStorages() []storage.Storage {
+ 	var storages []storage.Storage
+diff --git a/handler/jobhandler_test.go b/handler/jobhandler_test.go
+index afc7fce..ff68f42 100644
+--- a/handler/jobhandler_test.go
++++ b/handler/jobhandler_test.go
+@@ -1,16 +1,24 @@
+ package handler
+ 
+ import (
++	"compress/gzip"
++	"crypto/rand"
++	"encoding/base64"
+ 	"errors"
++	"io"
+ 	"net"
+ 	"os"
++	"strings"
++	"sync"
+ 	"testing"
+ 
+ 	"golang.org/x/crypto/ssh"
+ 
+ 	"github.com/liweiyi88/onedump/config"
+ 	"github.com/liweiyi88/onedump/dumper"
++	"github.com/liweiyi88/onedump/encryption"
+ 	"github.com/liweiyi88/onedump/fileutil"
++	"github.com/liweiyi88/onedump/storage"
+ 	"github.com/liweiyi88/onedump/storage/dropbox"
+ 	"github.com/liweiyi88/onedump/storage/gdrive"
+ 	"github.com/liweiyi88/onedump/storage/local"
+@@ -153,11 +161,14 @@ func TestGetStorages(t *testing.T) {
+ }
+ 
+ func TestEnsureFileSuffix(t *testing.T) {
+-	gzip := fileutil.EnsureFileSuffix("test.sql", true)
++	gzip := fileutil.EnsureFileSuffix("test.sql", true, false)
+ 	assert.Equal(t, "test.sql.gz", gzip)
+ 
+-	sql := fileutil.EnsureFileSuffix("test.sql.gz", true)
++	sql := fileutil.EnsureFileSuffix("test.sql.gz", true, false)
+ 	assert.Equal(t, "test.sql.gz", sql)
++
++	encrypted := fileutil.EnsureFileSuffix("test.sql", true, true)
++	assert.Equal(t, "test.sql.gz.enc", encrypted)
+ }
+ 
+ func TestGetDumper(t *testing.T) {
+@@ -187,3 +198,142 @@ func TestGetDumper(t *testing.T) {
+ 		t.Errorf("expect ssh dumper, but got type: %T", r)
+ 	}
+ }
++
++func TestStorageReadWriteCloserEncryption(t *testing.T) {
++	assert := assert.New(t)
++
++	key := make([]byte, encryption.KeySize)
++	_, err := rand.Read(key)
++	assert.Nil(err)
++
++	encryptor, err := encryption.NewEncryptor(key)
++	assert.Nil(err)
++
++	content := "the database dump content"
++
++	for _, tc := range []struct {
++		compress   bool
++		encrypting bool
++	}{
++		{true, true},
++		{false, true},
++		{true, false},
++	} {
++		encryptor := encryptor
++		if !tc.encrypting {
++			encryptor = nil
++		}
++
++		readers, writer, closer := storageReadWriteCloser(1, tc.compress, encryptor)
++
++		var wg sync.WaitGroup
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			_, _ = io.WriteString(writer, content)
++			_ = closer.Close()
++		}()
++
++		reader := io.Reader(readers[0])
++		if encryptor != nil {
++			reader, err = encryption.DecryptReader(reader, key)
++			assert.Nil(err)
++		}
++
++		if tc.compress {
++			var zr *gzip.Reader
++			zr, err = gzip.NewReader(reader)
++			assert.Nil(err)
++			reader = zr
++		}
++
++		got, err := io.ReadAll(reader)
++		assert.Nil(err)
++		assert.Equal(content, string(got))
++
++		wg.Wait()
++	}
++}
++
++func TestSaveFailsFastOnInvalidEncryptionKey(t *testing.T) {
++	assert := assert.New(t)
++
++	job := config.NewJob("job", "mysql", testDBDsn, config.WithEncryption(encryption.Config{
++		Enabled:   true,
++		KeySource: encryption.KeySourceEnv,
++		KeyEnvVar: "ONEDUMP_NOT_EXIST_KEY",
++	}))
++
++	// The encryption key is checked before any storage operation, no storage is configured here.
++	result := NewJobHandler(job).Do()
++	assert.Error(result.Error)
++	assert.True(strings.Contains(result.Error.Error(), "encryption") || strings.Contains(result.Error.Error(), "key"), result.Error.Error())
++}
++
++func TestJobHandlerGetEncryptor(t *testing.T) {
++	assert := assert.New(t)
++
++	job := config.NewJob("job", "mysql", testDBDsn)
++	encryptor, err := NewJobHandler(job).getEncryptor()
++	assert.Nil(encryptor)
++	assert.Nil(err)
++
++	key := make([]byte, encryption.KeySize)
++	_, err = rand.Read(key)
++	assert.Nil(err)
++
++	job.Encryption = encryption.Config{Enabled: true, KeySource: encryption.KeySourceLiteral, Key: base64.StdEncoding.EncodeToString(key)}
++
++	encryptor, err = NewJobHandler(job).getEncryptor()
++	assert.NotNil(encryptor)
++	assert.Nil(err)
++	assert.Equal(key, encryptor.Key())
++}
++
++func TestEncryptedDumpRoundTrip(t *testing.T) {
++	assert := assert.New(t)
++
++	key := make([]byte, encryption.KeySize)
++	_, err := rand.Read(key)
++	assert.Nil(err)
++
++	encryptor, err := encryption.NewEncryptor(key)
++	assert.Nil(err)
++
++	job := config.NewJob("job", "mysql", testDBDsn, config.WithGzip(true), config.WithEncryption(encryption.Config{
++		Enabled:   true,
++		KeySource: encryption.KeySourceLiteral,
++		Key:       base64.StdEncoding.EncodeToString(key),
++	}))
++
++	dir := t.TempDir()
++	localStorage := &local.Local{Path: dir + "/dump.sql"}
++
++	readers, writer, closer := storageReadWriteCloser(1, job.Gzip, encryptor)
++
++	go func() {
++		_, _ = io.WriteString(writer, "the dump content")
++		_ = closer.Close()
++	}()
++
++	err = localStorage.Save(readers[0], storage.PathGenerator(job.Gzip, job.Encrypted(), job.Unique))
++	assert.Nil(err)
++
++	// The dump file is compressed and encrypted.
++	path := storage.PathGenerator(job.Gzip, job.Encrypted(), job.Unique)(localStorage.Path)
++	assert.Equal(dir+"/dump.sql.gz.enc", path)
++
++	file, err := os.Open(path)
++	assert.Nil(err)
++	defer file.Close()
++
++	reader, err := encryption.DecryptReader(file, key)
++	assert.Nil(err)
++
++	gzipReader, err := gzip.NewReader(reader)
++	assert.Nil(err)
++
++	content, err := io.ReadAll(gzipReader)
++	assert.Nil(err)
++	assert.Equal("the dump content", string(content))
++}
+diff --git a/storage/dropbox/dropbox_test.go b/storage/dropbox/dropbox_test.go
+index ae7d888..462e4ec 100644
+--- a/storage/dropbox/dropbox_test.go
++++ b/storage/dropbox/dropbox_test.go
+@@ -111,7 +111,7 @@ func TestSaveSuccess(t *testing.T) {
+ 	dropbox := &Dropbox{}
+ 
+ 	sr := strings.NewReader("file upload")
+-	err := dropbox.Save(sr, storage.PathGenerator(true, true))
++	err := dropbox.Save(sr, storage.PathGenerator(true, false, true))
+ 
+ 	assert.Nil(t, err)
+ }
+@@ -138,6 +138,6 @@ func TestUploadSessionFailure(t *testing.T) {
+ 
+ 	sr := strings.NewReader("file upload")
+ 
+-	err := dropbox.Save(sr, storage.PathGenerator(true, true))
++	err := dropbox.Save(sr, storage.PathGenerator(true, false, true))
+ 	assert.NotNil(t, err)
+ }
+diff --git a/storage/gdrive/gdrive_test.go b/storage/gdrive/gdrive_test.go
+index 648d589..687ffae 100644
+--- a/storage/gdrive/gdrive_test.go
++++ b/storage/gdrive/gdrive_test.go
+@@ -18,6 +18,6 @@ func TestSave(t *testing.T) {
+ 
+ 	reader := strings.NewReader("hello gdrive")
+ 
+-	err := gdrive.Save(reader, storage.PathGenerator(true, true))
++	err := gdrive.Save(reader, storage.PathGenerator(true, false, true))
+ 	assert.NotNil(t, err)
+ }
+diff --git a/storage/local/local_test.go b/storage/local/local_test.go
+index 8298546..52c56b3 100644
+--- a/storage/local/local_test.go
++++ b/storage/local/local_test.go
+@@ -16,7 +16,7 @@ func TestSave(t *testing.T) {
+ 	expected := "hello"
+ 	reader := strings.NewReader(expected)
+ 
+-	err := local.Save(reader, storage.PathGenerator(true, false))
++	err := local.Save(reader, storage.PathGenerator(true, false, false))
+ 	assert.Nil(t, err)
+ 
+ 	data, err := os.ReadFile(filename)
+diff --git a/storage/s3/s3_test.go b/storage/s3/s3_test.go
+index e215283..e847de7 100644
+--- a/storage/s3/s3_test.go
++++ b/storage/s3/s3_test.go
+@@ -36,7 +36,7 @@ func TestSave(t *testing.T) {
+ 	}
+ 
+ 	reader := strings.NewReader("hello s3")
+-	err := s3.Save(reader, storage.PathGenerator(true, true))
++	err := s3.Save(reader, storage.PathGenerator(true, false, true))
+ 
+ 	assert.True(t, strings.Contains(err.Error(), "InvalidAccessKeyId"))
+ }
+diff --git a/storage/storage.go b/storage/storage.go
+index 404277b..49a2620 100644
+--- a/storage/storage.go
++++ b/storage/storage.go
+@@ -12,8 +12,8 @@ type Storage interface {
+ 	Save(reader io.Reader, pathGenerator PathGeneratorFunc) error
+ }
+ 
+-func PathGenerator(gzip bool, unique bool) PathGeneratorFunc {
++func PathGenerator(gzip bool, shouldEncrypt bool, unique bool) PathGeneratorFunc {
+ 	return func(filename string) string {
+-		return fileutil.EnsureFileName(filename, gzip, unique)
++		return fileutil.EnsureFileName(filename, gzip, shouldEncrypt, unique)
+ 	}
+ }

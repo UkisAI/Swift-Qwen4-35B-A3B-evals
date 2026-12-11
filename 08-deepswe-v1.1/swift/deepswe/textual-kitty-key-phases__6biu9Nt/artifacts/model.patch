@@ -1,0 +1,872 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index b4ec7ccd5..05cc126f9 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
+ 
+ ## Unreleased
+ 
++### Added
++
++- Added `phase`, `modifiers`, `base_key`, `shifted_key`, and `base_layout_key` to key events, along with `is_press`, `is_repeat`, `is_release`, `shift`, `alt`, `ctrl`, `super`, `hyper`, and `meta` properties
++- Added `examples/kitty_keyboard_protocol.py`
++
++### Fixed
++
++- Fixed Kitty keyboard protocol sequences reporting key repeat and release events, associated text, and alternate (shifted) keys
++- Fixed legacy escape prefixed keys such as alt+enter, alt+space, alt+backspace, and alt+ctrl+a losing their key names
++
+ ### [7.5.0] - 2026-01-29
+ 
+ - The DataTable row cursor will extend to the full width if there is excess space https://github.com/Textualize/textual/pull/6345
+diff --git a/docs/guide/input.md b/docs/guide/input.md
+index 012794a1e..08f0d0754 100644
+--- a/docs/guide/input.md
++++ b/docs/guide/input.md
+@@ -65,6 +65,20 @@ The `is_printable` attribute is a boolean which indicates if the key would typic
+ 
+ Some keys or combinations of keys can produce the same event. For instance, the ++tab++ key is indistinguishable from ++ctrl+i++ in the terminal. For such keys, Textual events will contain a list of the possible keys that may have produced this event. In the case of ++tab++, the `aliases` attribute will contain `["tab", "ctrl+i"]`
+ 
++#### phase
++
++The `phase` attribute tells you if the key was pressed, repeated (held down), or released. Terminals which support the [Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) may report all three phases. The `phase` attribute will be one of `"press"` (the default), `"repeat"`, or `"release"`, and there are the equivalent convenience properties `is_press`, `is_repeat`, and `is_release`.
++
++#### modifiers
++
++The `modifiers` attribute is a sorted tuple of the modifier keys which were held down when the key was pressed, such as `("alt", "shift")`. There are also convenience properties for each modifier; `shift`, `alt`, `ctrl`, `super`, `hyper`, and `meta`.
++
++#### base_key, shifted_key, and base_layout_key
++
++Terminals which support the Kitty keyboard protocol may report additional information about the key. The `base_key` attribute is the key without any modifiers applied (for instance `"a"` for ++ctrl+a++), the `shifted_key` is the shifted variant of the key (for instance `"plus"` for the `+` key), and `base_layout_key` is the key in the base keyboard layout. These attributes are `None` if the terminal doesn't report them.
++
++Note that keys reported with the shifted (or base layout) key are also added to `aliases`, so a shortcut such as ++ctrl+plus++ will work irrespective of the keyboard layout in use.
++
+ 
+ ### Key methods
+ 
+diff --git a/examples/kitty_keyboard_protocol.py b/examples/kitty_keyboard_protocol.py
+new file mode 100644
+index 000000000..0f24e3d19
+--- /dev/null
++++ b/examples/kitty_keyboard_protocol.py
+@@ -0,0 +1,46 @@
++"""
++Demonstrates the Kitty keyboard protocol.
++
++Key events are reported with the phase of the key ("press", "repeat", or
++"release"), along with the character (if any), the modifiers which were held
++down, and the base and shifted keys.
++"""
++
++from textual import events
++from textual.app import App, ComposeResult
++from textual.widgets import Footer, Header, RichLog
++
++
++class KittyKeyboardProtocolApp(App[None]):
++    """Log key events, including the Kitty keyboard protocol metadata."""
++
++    TITLE = "Kitty keyboard protocol"
++
++    BINDINGS = [("ctrl+q", "quit", "Quit")]
++
++    CSS = """
++    RichLog { border: round $primary; }
++    """
++
++    def compose(self) -> ComposeResult:
++        yield Header()
++        yield RichLog(id="events", markup=False, wrap=False, highlight=False)
++        yield Footer()
++
++    def on_key(self, event: events.Key) -> None:
++        """Log the key event, including its metadata."""
++        rich_log = self.query_one("#events", RichLog)
++        rich_log.write(
++            f"phase={event.phase} "
++            f"character={event.character!r} "
++            f"key={event.key!r} "
++            f"modifiers={event.modifiers} "
++            f"base_key={event.base_key!r} "
++            f"shifted_key={event.shifted_key!r} "
++            f"base_layout_key={event.base_layout_key!r} "
++            f"aliases={event.aliases}"
++        )
++
++
++if __name__ == "__main__":
++    KittyKeyboardProtocolApp().run()
+diff --git a/src/textual/_xterm_parser.py b/src/textual/_xterm_parser.py
+index 1b7f3e57d..3bd56ed67 100644
+--- a/src/textual/_xterm_parser.py
++++ b/src/textual/_xterm_parser.py
+@@ -10,7 +10,17 @@ from textual import constants, events, messages
+ from textual._ansi_sequences import ANSI_SEQUENCES_KEYS, IGNORE_SEQUENCE
+ from textual._keyboard_protocol import FUNCTIONAL_KEYS
+ from textual._parser import ParseEOF, Parser, ParseTimeout, Peek1, Read1, TokenCallback
+-from textual.keys import KEY_NAME_REPLACEMENTS, Keys, _character_to_key
++from textual.events import KeyPhase
++from textual.keys import (
++    KEY_MODIFIERS,
++    KEY_NAME_REPLACEMENTS,
++    Keys,
++    _character_to_key,
++    _character_to_key_name,
++    _get_key_aliases,
++    build_key_name,
++    split_key_name,
++)
+ from textual.message import Message
+ 
+ # When trying to determine whether the current sequence is a supported/valid
+@@ -37,12 +47,27 @@ FOCUSOUT: Final[str] = "\x1b[O"
+ SPECIAL_SEQUENCES = {BRACKETED_PASTE_START, BRACKETED_PASTE_END, FOCUSIN, FOCUSOUT}
+ """Set of special sequences."""
+ 
+-_re_extended_key: Final = re.compile(r"\x1b\[(?:(\d+)(?:;(\d+))?)?([u~ABCDEFHPQRS])")
++# Kitty keyboard protocol (and friends) key sequence.
++# CSI unicode-key-code:alternate-key-codes;modifiers:event-type;text-as-codepoints FinalCharacter
++# Note that all of the parameters are optional, and that parameters may contain
++# colon separated lists of values.
++_re_extended_key: Final = re.compile(
++    r"\x1b\[(?:(\d+(?::\d+)*)?(?:;(\d*)(?::(\d*))?)?(?:;(\d+(?::\d+)*))?)?"
++    r"([u~ABCDEFHPQRS])"
++)
+ _re_in_band_window_resize: Final = re.compile(
+     r"\x1b\[48;(\d+(?:\:.*?)?);(\d+(?:\:.*?)?);(\d+(?:\:.*?)?);(\d+(?:\:.*?)?)t"
+ )
+ 
+ 
++KITTY_EVENT_TYPES: Final[dict[int, KeyPhase]] = {
++    1: "press",
++    2: "repeat",
++    3: "release",
++}
++"""Mapping of Kitty keyboard protocol event types on to Textual key phases."""
++
++
+ IS_ITERM = (
+     os.environ.get("LC_TERMINAL", "") == "iTerm2"
+     or os.environ.get("TERM_PROGRAM", "") == "iTerm.app"
+@@ -324,6 +349,164 @@ class XTermParser(Parser[Message]):
+             self._debug_log_file.close()
+             self._debug_log_file = None
+ 
++    @staticmethod
++    def _code_point_to_character(code_point: int | None) -> str | None:
++        """Convert a code point in to a character, if possible.
++
++        Args:
++            code_point: A unicode code point, or `None`.
++
++        Returns:
++            A single character, or `None` if there isn't one.
++        """
++        if not code_point:
++            return None
++        try:
++            return chr(code_point)
++        except (ValueError, OverflowError):  # pragma: no cover
++            return None
++
++    def _extended_key_to_event(self, match: re.Match[str]) -> events.Key | None:
++        """Convert a match from `_re_extended_key` in to a key event.
++
++        Args:
++            match: A match object from `_re_extended_key`.
++
++        Returns:
++            A key event, or `None` if the sequence could not be understood.
++        """
++        codes_field, modifiers_field, event_type_field, text_field, end = match.groups()
++
++        key_codes = (
++            [int(code_point) for code_point in codes_field.split(":")]
++            if codes_field
++            else [1]
++        )
++        base_code_point = key_codes[0]
++        shifted_code_point = key_codes[1] if len(key_codes) > 1 else None
++        base_layout_code_point = key_codes[2] if len(key_codes) > 2 else None
++
++        phase: KeyPhase = KITTY_EVENT_TYPES.get(int(event_type_field or 1), "press")
++
++        # Text is reported as a list of colon separated code points.
++        text = (
++            "".join(chr(int(code_point)) for code_point in text_field.split(":"))
++            if text_field
++            else None
++        )
++
++        modifier_bits = int(modifiers_field) - 1 if modifiers_field else 0
++        # Not convinced of the utility in reporting caps_lock and num_lock, so
++        # those bits are ignored (KEY_MODIFIERS only contains the first six).
++        modifiers = tuple(
++            sorted(
++                modifier
++                for bit, modifier in enumerate(KEY_MODIFIERS)
++                if modifier_bits & (1 << bit)
++            )
++        )
++
++        functional_key = FUNCTIONAL_KEYS.get(f"{base_code_point}{end}", "")
++        if functional_key:
++            # Functional keys (escape, f1, up, etc) never have a character.
++            return events.Key(
++                build_key_name(modifiers, functional_key),
++                None,
++                phase=phase,
++                modifiers=modifiers,
++                base_key=functional_key,
++            )
++
++        base_character = self._code_point_to_character(base_code_point)
++        if base_character is None:
++            # No key code was reported; the terminal only reported the
++            # associated text, so use that as both the key and the character.
++            if text:
++                text_key = _character_to_key_name(text) if len(text) == 1 else text
++                return events.Key(
++                    build_key_name(modifiers, text_key),
++                    text,
++                    phase=phase,
++                    modifiers=modifiers,
++                    base_key=text_key,
++                )
++            return None
++
++        base_key = _character_to_key_name(base_character).lower()
++
++        shifted_character = self._code_point_to_character(shifted_code_point)
++        shifted_key = (
++            _character_to_key_name(shifted_character) if shifted_character else None
++        )
++
++        base_layout_character = self._code_point_to_character(base_layout_code_point)
++        base_layout_key = (
++            _character_to_key_name(base_layout_character)
++            if base_layout_character
++            else None
++        )
++
++        if (
++            shifted_character is None
++            and "shift" in modifiers
++            and base_character.isupper()
++        ):
++            # The terminal reported the shifted code point as the primary key.
++            shifted_character = base_character
++            shifted_key = _character_to_key_name(base_character)
++
++        # Modifiers other than shift mean the key is a shortcut, not text.
++        non_shift_modifiers = tuple(
++            modifier for modifier in modifiers if modifier != "shift"
++        )
++
++        character: str | None = None
++        if not non_shift_modifiers:
++            # Shift on its own produces the shifted character.
++            if "shift" in modifiers:
++                if text:
++                    character = text
++                elif shifted_character is not None and shifted_character.isprintable():
++                    character = shifted_character
++            elif text:
++                character = text
++            elif base_character.isprintable():
++                character = base_character
++
++        if not modifiers:
++            # Without modifiers the key is the character (or the name of it).
++            key = _character_to_key_name(base_character)
++        elif shifted_key is not None and not non_shift_modifiers:
++            # Shift on its own produces the shifted key, eg. "A" for shift+a.
++            key = shifted_key
++        else:
++            key = build_key_name(modifiers, base_key)
++
++        # The terminal may report the shifted (or base layout) key, so generate
++        # aliases for those forms. This is what allows a shortcut such as
++        # "ctrl+plus" to work, irrespective of the keyboard layout in use.
++        alternative_keys = [
++            build_key_name(non_shift_modifiers, alternative_key)
++            for alternative_key in (shifted_key, base_layout_key)
++            if alternative_key is not None and alternative_key.lower() != base_key
++        ]
++        aliases: list[str] = []
++        for candidate_key in [key, *alternative_keys]:
++            for alias in _get_key_aliases(candidate_key):
++                if alias not in aliases:
++                    aliases.append(alias)
++
++        return events.Key(
++            key,
++            character,
++            phase=phase,
++            modifiers=modifiers,
++            base_key=base_key,
++            shifted_key=shifted_key,
++            base_layout_key=base_layout_key,
++            aliases=aliases,
++        )
++
+     def _sequence_to_key_events(
+         self, sequence: str, alt: bool = False
+     ) -> Iterable[events.Key]:
+@@ -331,34 +514,15 @@ class XTermParser(Parser[Message]):
+ 
+         Args:
+             sequence: Sequence of code points.
++            alt: Was the sequence prefixed with an escape character (alt)?
+ 
+         Returns:
+             Keys
+         """
+ 
+         if (match := _re_extended_key.fullmatch(sequence)) is not None:
+-            number, modifiers, end = match.groups()
+-            number = number or 1
+-            if not (key := FUNCTIONAL_KEYS.get(f"{number}{end}", "")):
+-                try:
+-                    key = _character_to_key(chr(int(number)))
+-                except Exception:
+-                    key = chr(int(number))
+-            key_tokens: list[str] = []
+-            if modifiers:
+-                modifier_bits = int(modifiers) - 1
+-                # Not convinced of the utility in reporting caps_lock and num_lock
+-                MODIFIERS = ("shift", "alt", "ctrl", "super", "hyper", "meta")
+-                # Ignore caps_lock and num_lock modifiers
+-                for bit, modifier in enumerate(MODIFIERS):
+-                    if modifier_bits & (1 << bit):
+-                        key_tokens.append(modifier)
+-
+-            key_tokens.sort()
+-            key_tokens.append(key.lower())
+-            yield events.Key(
+-                "+".join(key_tokens), sequence if len(sequence) == 1 else None
+-            )
++            if key_event := self._extended_key_to_event(match):
++                yield key_event
+             return
+ 
+         keys = ANSI_SEQUENCES_KEYS.get(sequence)
+@@ -374,7 +538,17 @@ class XTermParser(Parser[Message]):
+             # If the sequence mapped to a tuple, then it's values from the
+             # `Keys` enum. Raise key events from what we find in the tuple.
+             for key in keys:
+-                yield events.Key(key.value, sequence if len(sequence) == 1 else None)
++                modifiers, base_key = split_key_name(key.value)
++                # An escape prefix is a legacy way of reporting the alt modifier.
++                if alt:
++                    modifiers = (*modifiers, "alt")
++                character = sequence if len(sequence) == 1 else None
++                yield events.Key(
++                    build_key_name(modifiers, base_key),
++                    character,
++                    modifiers=modifiers,
++                    base_key=base_key,
++                )
+             return
+         # If keys is a string, the intention is that it's a mapping to a
+         # character, which should really be treated as the sequence for the
+@@ -395,6 +569,12 @@ class XTermParser(Parser[Message]):
+                     if name.isupper():
+                         name = f"shift+{name.lower()}"
+                     name = f"alt+{name}"
+-                yield events.Key(name, sequence)
++                modifiers, base_key = split_key_name(name)
++                yield events.Key(
++                    name,
++                    sequence,
++                    modifiers=modifiers,
++                    base_key=base_key,
++                )
+             except Exception:
+                 yield events.Key(sequence, sequence)
+diff --git a/src/textual/events.py b/src/textual/events.py
+index 92e05a91a..2d3d419b7 100644
+--- a/src/textual/events.py
++++ b/src/textual/events.py
+@@ -15,7 +15,7 @@ from __future__ import annotations
+ 
+ from dataclasses import dataclass
+ from pathlib import Path
+-from typing import TYPE_CHECKING, Type, TypeVar
++from typing import TYPE_CHECKING, Iterable, Literal, Type, TypeVar
+ 
+ import rich.repr
+ from rich.style import Style
+@@ -23,9 +23,13 @@ from typing_extensions import Self
+ 
+ from textual._types import CallbackType
+ from textual.geometry import Offset, Size
+-from textual.keys import _get_key_aliases
++from textual.keys import MODIFIER_KEY_NAMES, _get_key_aliases
+ from textual.message import Message
+ 
++KeyPhase = Literal["press", "repeat", "release"]
++"""The phase of a key event; one of "press", "repeat", or "release".
++"""
++
+ MouseEventT = TypeVar("MouseEventT", bound="MouseEvent")
+ 
+ if TYPE_CHECKING:
+@@ -267,11 +271,36 @@ class Key(InputEvent):
+     Args:
+         key: The key that was pressed.
+         character: A printable character or `None` if it is not printable.
++        phase: The phase of the key event; "press", "repeat", or "release".
++        modifiers: The modifier keys held down, such as "shift" or "ctrl".
++        base_key: The key without any modifiers applied, if known.
++        shifted_key: The shifted variant of the base key, if known.
++        base_layout_key: The key in the base (unshifted) keyboard layout, if known.
++        aliases: Aliases for the key, or `None` to use the default key aliases.
+     """
+ 
+-    __slots__ = ["key", "character", "aliases"]
++    __slots__ = [
++        "key",
++        "character",
++        "aliases",
++        "phase",
++        "modifiers",
++        "base_key",
++        "shifted_key",
++        "base_layout_key",
++    ]
+ 
+-    def __init__(self, key: str, character: str | None) -> None:
++    def __init__(
++        self,
++        key: str,
++        character: str | None = None,
++        phase: KeyPhase = "press",
++        modifiers: Iterable[str] = (),
++        base_key: str | None = None,
++        shifted_key: str | None = None,
++        base_layout_key: str | None = None,
++        aliases: Iterable[str] | None = None,
++    ) -> None:
+         super().__init__()
+         self.key = key
+         """The key that was pressed."""
+@@ -279,7 +308,19 @@ class Key(InputEvent):
+             (key if len(key) == 1 else None) if character is None else character
+         )
+         """A printable character or ``None`` if it is not printable."""
+-        self.aliases: list[str] = _get_key_aliases(key)
++        self.phase: KeyPhase = phase
++        """The phase of the key event; "press", "repeat", or "release"."""
++        self.modifiers: tuple[str, ...] = tuple(sorted(set(modifiers)))
++        """A sorted tuple of modifier keys held down when the key was pressed."""
++        self.base_key: str | None = base_key
++        """The key without any modifiers applied, if known."""
++        self.shifted_key: str | None = shifted_key
++        """The shifted variant of the base key, if known."""
++        self.base_layout_key: str | None = base_layout_key
++        """The key in the base keyboard layout, if known."""
++        self.aliases: list[str] = (
++            list(aliases) if aliases is not None else _get_key_aliases(key)
++        )
+         """The aliases for the key, including the key itself."""
+ 
+     def __rich_repr__(self) -> rich.repr.Result:
+@@ -288,6 +329,24 @@ class Key(InputEvent):
+         yield "name", self.name
+         yield "is_printable", self.is_printable
+         yield "aliases", self.aliases, [self.key]
++        yield "phase", self.phase, "press"
++        yield "modifiers", self.modifiers, ()
++        yield "base_key", self.base_key, None
++        yield "shifted_key", self.shifted_key, None
++        yield "base_layout_key", self.base_layout_key, None
++
++    @property
++    def _all_modifiers(self) -> frozenset[str]:
++        """All modifiers associated with the key.
++
++        Falls back to parsing modifiers from the key, if none were supplied.
++        """
++        if self.modifiers:
++            return frozenset(self.modifiers)
++        *modifiers, _ = self.key.split("+")
++        return frozenset(
++            modifier for modifier in modifiers if modifier in MODIFIER_KEY_NAMES
++        )
+ 
+     @property
+     def name(self) -> str:
+@@ -308,6 +367,51 @@ class Key(InputEvent):
+         """
+         return False if self.character is None else self.character.isprintable()
+ 
++    @property
++    def is_press(self) -> bool:
++        """Is this key event a press?"""
++        return self.phase == "press"
++
++    @property
++    def is_repeat(self) -> bool:
++        """Is this key event a repeat (key held down)?"""
++        return self.phase == "repeat"
++
++    @property
++    def is_release(self) -> bool:
++        """Is this key event a release?"""
++        return self.phase == "release"
++
++    @property
++    def shift(self) -> bool:
++        """Was the shift key held down?"""
++        return "shift" in self._all_modifiers
++
++    @property
++    def alt(self) -> bool:
++        """Was the alt (option) key held down?"""
++        return "alt" in self._all_modifiers
++
++    @property
++    def ctrl(self) -> bool:
++        """Was the ctrl key held down?"""
++        return "ctrl" in self._all_modifiers
++
++    @property
++    def super(self) -> bool:
++        """Was the super (command / windows) key held down?"""
++        return "super" in self._all_modifiers
++
++    @property
++    def hyper(self) -> bool:
++        """Was the hyper key held down?"""
++        return "hyper" in self._all_modifiers
++
++    @property
++    def meta(self) -> bool:
++        """Was the meta key held down?"""
++        return "meta" in self._all_modifiers
++
+ 
+ def _key_to_identifier(key: str) -> str:
+     """Convert the key string to a name suitable for use as a Python identifier."""
+diff --git a/src/textual/keys.py b/src/textual/keys.py
+index 09c7f17ac..c0dbc1fbd 100644
+--- a/src/textual/keys.py
++++ b/src/textual/keys.py
+@@ -3,6 +3,9 @@ from __future__ import annotations
+ import unicodedata
+ from enum import Enum
+ from functools import lru_cache
++from typing import Iterable
++
++from typing_extensions import Final
+ 
+ 
+ # Adapted from prompt toolkit https://github.com/prompt-toolkit/python-prompt-toolkit/blob/master/prompt_toolkit/keys.py
+@@ -200,6 +203,19 @@ class Keys(str, Enum):  # type: ignore[no-redef]
+     ShiftControlEnd = ControlShiftEnd
+ 
+ 
++KEY_MODIFIERS: Final[tuple[str, ...]] = (
++    "shift",
++    "alt",
++    "ctrl",
++    "super",
++    "hyper",
++    "meta",
++)
++"""The names of modifier keys which may prefix a key, in the order terminals report them."""
++
++MODIFIER_KEY_NAMES: Final[frozenset[str]] = frozenset(KEY_MODIFIERS)
++"""Set of modifier key names, for quick lookups."""
++
+ # Unicode db contains some obscure names
+ # This mapping replaces them with more common terms
+ KEY_NAME_REPLACEMENTS = {
+@@ -356,6 +372,48 @@ def _character_to_key(character: str) -> str:
+     return key
+ 
+ 
++def split_key_name(key: str) -> tuple[tuple[str, ...], str]:
++    """Split a key name in to its modifiers and the key itself.
++
++    Args:
++        key: A key name, such as "alt+ctrl+a".
++
++    Returns:
++        A tuple containing a tuple of modifiers, and the key.
++    """
++    *modifiers, base_key = key.split("+")
++    return (
++        tuple(modifier for modifier in modifiers if modifier in MODIFIER_KEY_NAMES),
++        base_key,
++    )
++
++
++def build_key_name(modifiers: Iterable[str], key: str) -> str:
++    """Build a key name from modifiers and a key.
++
++    Args:
++        modifiers: An iterable of modifier names, such as ("alt", "ctrl").
++        key: The key, such as "a".
++
++    Returns:
++        A key name, such as "alt+ctrl+a".
++    """
++    return "+".join([*sorted(set(modifiers)), key])
++
++
++def _character_to_key_name(character: str) -> str:
++    """Convert a single character in to a Textual key name.
++
++    Args:
++        character: A single character.
++
++    Returns:
++        A key name, such as "plus", or the character itself if there is no name.
++    """
++    key = _character_to_key(character)
++    return KEY_NAME_REPLACEMENTS.get(key, key)
++
++
+ def _normalize_key_list(keys: str) -> str:
+     """Normalizes a comma separated list of keys.
+ 
+diff --git a/tests/test_keys.py b/tests/test_keys.py
+index e9de53275..f5389bfcf 100644
+--- a/tests/test_keys.py
++++ b/tests/test_keys.py
+@@ -2,6 +2,7 @@ import pytest
+ 
+ from textual.app import App
+ from textual.binding import Binding
++from textual.events import Key
+ from textual.keys import _character_to_key, format_key, key_to_character
+ 
+ 
+@@ -76,3 +77,75 @@ def test_key_to_character():
+     assert key_to_character("ctrl+space") is None
+     assert key_to_character("question_mark") == "?"
+     assert key_to_character("foo") is None
++
++
++def test_key_event_defaults():
++    """Key events have sensible defaults for the new metadata."""
++    event = Key("a", "a")
++    assert event.phase == "press"
++    assert event.modifiers == ()
++    assert event.base_key is None
++    assert event.shifted_key is None
++    assert event.base_layout_key is None
++    assert event.is_press
++    assert not event.is_repeat
++    assert not event.is_release
++    assert not any(
++        [event.shift, event.alt, event.ctrl, event.super, event.hyper, event.meta]
++    )
++
++
++@pytest.mark.parametrize(
++    "phase,property_name",
++    [
++        ("press", "is_press"),
++        ("repeat", "is_repeat"),
++        ("release", "is_release"),
++    ],
++)
++def test_key_event_phase_properties(phase: str, property_name: str):
++    event = Key("a", "a", phase)
++    assert getattr(event, property_name)
++    assert not any(
++        getattr(event, name)
++        for name in ("is_press", "is_repeat", "is_release")
++        if name != property_name
++    )
++
++
++@pytest.mark.parametrize(
++    "modifier,property_name",
++    [
++        ("shift", "shift"),
++        ("alt", "alt"),
++        ("ctrl", "ctrl"),
++        ("super", "super"),
++        ("hyper", "hyper"),
++        ("meta", "meta"),
++    ],
++)
++def test_key_event_modifier_properties(modifier: str, property_name: str):
++    event = Key("a", "a", modifiers=[modifier])
++    assert getattr(event, property_name)
++    assert not any(
++        getattr(event, name)
++        for name in ("shift", "alt", "ctrl", "super", "hyper", "meta")
++        if name != property_name
++    )
++
++
++def test_key_event_modifiers_are_sorted():
++    """Modifiers are stored as a sorted tuple."""
++    event = Key("ctrl+shift+a", None, modifiers=("ctrl", "shift", "alt"))
++    assert event.modifiers == ("alt", "ctrl", "shift")
++
++
++def test_key_event_aliases():
++    """Aliases may be supplied, otherwise they are derived from the key."""
++    assert Key("ctrl+a", None).aliases == ["ctrl+a"]
++    assert Key(
++        "ctrl+plus", None, aliases=["ctrl+plus", "ctrl+shift+equals_sign"]
++    ).aliases == [
++        "ctrl+plus",
++        "ctrl+shift+equals_sign",
++    ]
+diff --git a/tests/test_xterm_parser.py b/tests/test_xterm_parser.py
+index 28a002f2e..79a673426 100644
+--- a/tests/test_xterm_parser.py
++++ b/tests/test_xterm_parser.py
+@@ -386,3 +386,145 @@ def test_terminal_mode_reporting_synchronized_output_not_supported(parser):
+     sequence = "\x1b[?2026;0$y"
+     events = list(parser.feed(sequence))
+     assert events == []
++
++
++@pytest.mark.parametrize(
++    "sequence,phase",
++    [
++        ("\x1b[97u", "press"),
++        ("\x1b[97;1u", "press"),
++        ("\x1b[97;1:1u", "press"),
++        ("\x1b[97;1:2u", "repeat"),
++        ("\x1b[97;1:3u", "release"),
++        ("\x1b[97;1:3;97u", "release"),
++    ],
++)
++def test_kitty_key_phases(parser, sequence: str, phase: str) -> None:
++    """Kitty keyboard protocol reports the phase of the key event."""
++    events = list(parser.feed(sequence))
++    assert len(events) == 1
++    event = events[0]
++    assert event.phase == phase
++    assert event.is_press is (phase == "press")
++    assert event.is_repeat is (phase == "repeat")
++    assert event.is_release is (phase == "release")
++
++
++def test_kitty_key_phase_defaults_to_press(parser) -> None:
++    """Key events default to the press phase."""
++    (event,) = list(parser.feed("a"))
++    assert event.phase == "press"
++    assert event.is_press
++
++
++@pytest.mark.parametrize("sequence", ["\x1b[97:65;2u", "\x1b[97:65;2:1;65u"])
++def test_kitty_shift_only_printable(parser, sequence: str) -> None:
++    """Shift plus a printable key preserves the shifted character."""
++    (event,) = list(parser.feed(sequence))
++    assert event.character == "A"
++    assert event.modifiers == ("shift",)
++    assert event.shift is True
++    assert event.base_key == "a"
++    assert event.shifted_key == "A"
++    assert event.key in ("A", "shift+a")
++
++
++@pytest.mark.parametrize(
++    "sequence,key",
++    [
++        ("\x1b[97;3u", "alt+a"),
++        ("\x1b[65;4u", "alt+shift+a"),
++        ("\x1b[97;3:2;97u", "alt+a"),
++    ],
++)
++def test_kitty_modified_printable_is_not_a_character(
++    parser, sequence: str, key: str
++) -> None:
++    """Keys with modifiers other than shift are shortcuts, and have no character."""
++    (event,) = list(parser.feed(sequence))
++    assert event.key == key
++    assert event.character is None
++    assert event.base_key == "a"
++
++
++@pytest.mark.parametrize(
++    "sequence,modifiers",
++    [
++        ("\x1b[97u", ()),
++        ("\x1b[97;2u", ("shift",)),
++        ("\x1b[97;3u", ("alt",)),
++        ("\x1b[97;4u", ("alt", "shift")),
++        ("\x1b[97;5u", ("ctrl",)),
++        ("\x1b[97;6u", ("ctrl", "shift")),
++        ("\x1b[97;9u", ("super",)),
++        ("\x1b[97;17u", ("hyper",)),
++        ("\x1b[97;33u", ("meta",)),
++        ("\x1b[97;194u", ("shift",)),  # caps lock and num lock are ignored
++    ],
++)
++def test_kitty_modifiers(parser, sequence: str, modifiers: tuple[str, ...]) -> None:
++    (event,) = list(parser.feed(sequence))
++    assert event.modifiers == modifiers
++
++
++@pytest.mark.parametrize("sequence", ["\x1b[0;;97u", "\x1b[0;;104u"])
++def test_kitty_associated_text_only(parser, sequence: str) -> None:
++    """When only associated text is reported, it is used as the key and character."""
++    (event,) = list(parser.feed(sequence))
++    character = chr(int(sequence.split(";;")[1][:-1]))
++    assert event.key == character
++    assert event.character == character
++
++
++def test_kitty_shifted_alternate_key(parser) -> None:
++    """Alternate keys are reported using Textual key names, and aliased."""
++    (event,) = list(parser.feed("\x1b[61:43;6u"))
++    assert event.base_key == "equals_sign"
++    assert event.shifted_key == "plus"
++    assert event.modifiers == ("ctrl", "shift")
++    assert "ctrl+plus" in event.aliases
++
++
++def test_kitty_base_layout_alternate_key(parser) -> None:
++    """The base layout key is reported, if the terminal supplies one."""
++    (event,) = list(parser.feed("\x1b[97:65:96;2u"))
++    assert event.base_key == "a"
++    assert event.shifted_key == "A"
++    assert event.base_layout_key == "grave_accent"
++
++
++def test_kitty_functional_key_with_event_type(parser) -> None:
++    """Functional keys also report their phase."""
++    (event,) = list(parser.feed("\x1b[1;1:3A"))
++    assert event.key == "up"
++    assert event.phase == "release"
++    assert event.base_key == "up"
++
++
++@pytest.mark.parametrize(
++    "sequence,key,character",
++    [
++        ("\x1b\r", "alt+enter", "\r"),
++        ("\x1b ", "alt+space", " "),
++        ("\x1b\x08", "alt+backspace", "\x08"),
++        ("\x1b\x01", "alt+ctrl+a", "\x01"),
++    ],
++)
++def test_legacy_alt_prefixed_keys(
++    parser, sequence: str, key: str, character: str | None
++) -> None:
++    """Escape prefixed keys are a legacy way of reporting the alt modifier."""
++    events = list(parser.feed(sequence)) + list(parser.feed(""))
++    (event,) = events
++    assert event.key == key
++    assert event.character == character
++    assert event.alt is True
++
++
++def test_legacy_alt_prefixed_key_metadata(parser) -> None:
++    """The metadata of legacy alt prefixed keys agrees with the key name."""
++    events = list(parser.feed("\x1b\x01")) + list(parser.feed(""))
++    (event,) = events
++    assert event.key == "alt+ctrl+a"
++    assert event.modifiers == ("alt", "ctrl")
++    assert event.base_key == "a"

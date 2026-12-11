@@ -1,0 +1,1879 @@
+diff --git a/README.md b/README.md
+index 1174f27..db5ff5c 100644
+--- a/README.md
++++ b/README.md
+@@ -126,6 +126,13 @@ You can run multiple browsers in parallel in CI mode by specifying the `--parall
+ 
+     testem ci -P 5 # run 5 browser in parallel
+ 
++You can terminate a run as soon as a test fails by setting `bail_on_test_failure`. Use `true` to bail out on the first failure or a positive integer to bail out on the Nth failure.
++
++    # testem.json
++    {
++      "bail_on_test_failure": true
++    }
++
+ To find out what browsers are currently available - those that Testem knows about and can make use of
+ 
+     testem launchers
+diff --git a/docs/config_file.md b/docs/config_file.md
+index 5afd652..0f36ddb 100644
+--- a/docs/config_file.md
++++ b/docs/config_file.md
+@@ -73,6 +73,7 @@ Chrome, Chrome Canary, Chromium, Firefox, IE, Opera, PhantomJS, Safari, Safari T
+     browser_disconnect_timeout   [Number]  timeout to error after disconnect in seconds (10s)
+     browser_reconnect_limit      [Number]  number of browser reconnects to allow (3)
+     browser_start_timeout        [Number]  timeout to error after browser start in seconds (30s)
++    bail_on_test_failure         [Boolean|Number] terminate the run early on test failure, `true` bails out on the first failure, a positive integer bails out on the Nth failure (false)
+     browser_paths:               [Object]  hash of browsers (keys) to an string of their binary paths (values)
+     browser_exes:                [Object]  hash of browsers (keys) to an string of their binary names (values)
+     browser_args:                [Object]  hash of browsers (keys) to an array of their custom arguments (values) or an object with a mode and arguments
+diff --git a/lib/app.js b/lib/app.js
+index f6af276..3cd1297 100644
+--- a/lib/app.js
++++ b/lib/app.js
+@@ -35,6 +35,7 @@ module.exports = class App extends EventEmitter {
+     this.timeoutID = undefined;
+     this.testSuiteTimedOut = null;
+     this.testSuiteTimedOut = false;
++    this.aborted = false;
+ 
+     this.reportFileName = this.config.get('report_file');
+ 
+@@ -70,6 +71,10 @@ module.exports = class App extends EventEmitter {
+       return Bluebird.using(Reporter.with(this, this.stdoutStream, this.reportFileName), reporter => {
+         this.reporter = reporter;
+ 
++        if (typeof reporter.on === 'function') {
++          reporter.on('test-failure', () => this.onTestFailure());
++        }
++
+         return Bluebird.using(this.fileWatch(), () => {
+           return Bluebird.using(this.getServer(), () => {
+             return Bluebird.using(this.getRunners(), () => {
+@@ -132,6 +137,7 @@ module.exports = class App extends EventEmitter {
+       return;
+     }
+     this.restarting = true;
++    this.resetBailState();
+ 
+     return this.stopCurrentRun().catch(this.exit.bind(this)).then(() => {
+       this.restarting = false;
+@@ -246,6 +252,47 @@ module.exports = class App extends EventEmitter {
+     this.exit(err);
+   }
+ 
++  /* A test failed and we are configured to bail out */
++  onTestFailure() {
++    return this.abortRunners();
++  }
++
++  /*
++   * Tells all browsers and runners to abort the current run. Idempotent,
++   * `resetBailState` is used to be able to abort again.
++   */
++  abortRunners() {
++    if (this.aborted) {
++      return Bluebird.resolve();
++    }
++    this.aborted = true;
++
++    log.info('Aborting test run.');
++
++    if (this.server && typeof this.server.broadcastAbort === 'function') {
++      this.server.broadcastAbort();
++    }
++
++    return Bluebird.each(this.runners, runner => {
++      if (typeof runner.abort === 'function') {
++        return runner.abort();
++      }
++    });
++  }
++
++  /* Forgets about bailing out, so that a new run starts from scratch */
++  resetBailState() {
++    this.aborted = false;
++
++    if (this.server && typeof this.server.resetAbort === 'function') {
++      this.server.resetAbort();
++    }
++
++    if (this.reporter && typeof this.reporter.resetBailState === 'function') {
++      this.reporter.resetBailState();
++    }
++  }
++
+   runHook(hook, data) {
+     return HookRunner.with(this.config, hook, data);
+   }
+@@ -430,6 +477,11 @@ module.exports = class App extends EventEmitter {
+     if (!this.reporter) {
+       return new Error('Failed to initialize.');
+     }
++    if (typeof this.reporter.hasBailed === 'function' && this.reporter.hasBailed()) {
++      let bailReport = this.reporter.getBailReport();
++
++      return new Error(`Bailed out on test failure after ${bailReport.testsRanBeforeBail} tests. Reason: ${this.reporter.bailReason}`);
++    }
+     if (!this.reporter.hasPassed()) {
+       let e = new Error('Not all tests passed.');
+       e.hideFromReporter = true;
+diff --git a/lib/config.js b/lib/config.js
+index a5513b7..21fb0e8 100644
+--- a/lib/config.js
++++ b/lib/config.js
+@@ -521,6 +521,7 @@ Config.prototype.defaults = {
+   parallel: 1,
+   reporter: 'tap',
+   bail_on_uncaught_error: true,
++  bail_on_test_failure: false,
+   browser_start_timeout: 30,
+   browser_disconnect_timeout: 10,
+   browser_reconnect_limit: 3,
+diff --git a/lib/reporters/dot_reporter.js b/lib/reporters/dot_reporter.js
+index fb89bbb..a425299 100644
+--- a/lib/reporters/dot_reporter.js
++++ b/lib/reporters/dot_reporter.js
+@@ -3,9 +3,10 @@
+ const indent = require('../utils/strutils').indent;
+ const printf = require('printf');
+ const displayutils = require('../utils/displayutils');
++const bail = require('../utils/bail');
+ 
+ module.exports = class DotReporter {
+-  constructor(silent, out) {
++  constructor(silent, out, config) {
+     this.out = out || process.stdout;
+     this.silent = silent;
+     this.stoppedOnError = null;
+@@ -19,6 +20,8 @@ module.exports = class DotReporter {
+     this.endTime = null;
+     this.currentLineChars = 0;
+     this.maxLineChars = Math.min(this.out.columns || 65, 65) - 5;
++
++    bail.initBailState(this, config);
+     this.out.write('\n');
+     this.out.write('  ');
+   }
+@@ -28,7 +31,6 @@ module.exports = class DotReporter {
+       launcher: prefix,
+       result: data
+     });
+-    this.display(prefix, data);
+     this.total++;
+     if (data.skipped) {
+       this.skipped++;
+@@ -37,6 +39,37 @@ module.exports = class DotReporter {
+     } else if (!data.passed && data.todo) {
+       this.todo++;
+     }
++
++    if (bail.trackBailState(this, data)) {
++      // We already bailed out, don't display any further results
++      return;
++    }
++
++    this.display(prefix, data);
++
++    if (this.bailed) {
++      this.displayBail();
++    }
++  }
++
++  /* Called by the top level reporter to hand over the bail out state */
++  setBailInfo(info) {
++    bail.setBailInfo(this, info);
++  }
++
++  resetBailState() {
++    bail.resetBailState(this);
++  }
++
++  hasBailed() {
++    return !!this.bailed;
++  }
++
++  displayBail() {
++    if (this.silent) {
++      return;
++    }
++    this.out.write('\n' + bail.bailDisplay(this) + '\n');
+   }
+ 
+   display(prefix, result) {
+diff --git a/lib/reporters/tap_reporter.js b/lib/reporters/tap_reporter.js
+index 9d4fac7..679598a 100644
+--- a/lib/reporters/tap_reporter.js
++++ b/lib/reporters/tap_reporter.js
+@@ -1,6 +1,7 @@
+ 'use strict';
+ 
+ const displayutils = require('../utils/displayutils');
++const bail = require('../utils/bail');
+ 
+ module.exports = class TapReporter {
+   constructor(silent, out, config) {
+@@ -19,6 +20,8 @@ module.exports = class TapReporter {
+     this.errors = [];
+     this.logs = [];
+     this.logProcessor = config.get('tap_log_processor');
++
++    bail.initBailState(this, config);
+   }
+ 
+   report(prefix, data) {
+@@ -26,7 +29,6 @@ module.exports = class TapReporter {
+       launcher: prefix,
+       result: data
+     });
+-    this.display(prefix, data);
+     this.total++;
+ 
+     if (data.skipped) {
+@@ -36,6 +38,37 @@ module.exports = class TapReporter {
+     } else if (!data.passed && data.todo) {
+       this.todo++;
+     }
++
++    if (bail.trackBailState(this, data)) {
++      // We already bailed out, don't display any further results
++      return;
++    }
++
++    this.display(prefix, data);
++
++    if (this.bailed) {
++      this.displayBail();
++    }
++  }
++
++  /* Called by the top level reporter to hand over the bail out state */
++  setBailInfo(info) {
++    bail.setBailInfo(this, info);
++  }
++
++  resetBailState() {
++    bail.resetBailState(this);
++  }
++
++  hasBailed() {
++    return !!this.bailed;
++  }
++
++  displayBail() {
++    if (this.silent) {
++      return;
++    }
++    this.out.write(bail.bailDisplay(this) + '\n');
+   }
+ 
+   summaryDisplay() {
+diff --git a/lib/reporters/teamcity_reporter.js b/lib/reporters/teamcity_reporter.js
+index 7d24cae..fc21c1d 100644
+--- a/lib/reporters/teamcity_reporter.js
++++ b/lib/reporters/teamcity_reporter.js
+@@ -1,5 +1,7 @@
+ 'use strict';
+ 
++const bail = require('../utils/bail');
++
+ function namify(prefix, result) {
+   let line = (prefix ? (prefix + ' - ') : '') +
+     result.name.trim();
+@@ -42,7 +44,7 @@ function runDurationAttribute(result) {
+ }
+ 
+ module.exports = class TeamcityReporter {
+-  constructor(silent, out) {
++  constructor(silent, out, config) {
+     this.out = out || process.stdout;
+     this.silent = silent;
+     this.stoppedOnError = null;
+@@ -52,9 +54,23 @@ module.exports = class TeamcityReporter {
+     this.skipped = 0;
+     this.startTime = new Date();
+     this.endTime = null;
++
++    bail.initBailState(this, config);
+   }
+ 
+   report(prefix, data) {
++    this.total++;
++    if (data.skipped) {
++      this.skipped++;
++    } else if (data.passed) {
++      this.pass++;
++    }
++
++    if (bail.trackBailState(this, data)) {
++      // We already bailed out, don't report any further results
++      return;
++    }
++
+     const name = namify(prefix, data);
+     this.out.write(teamcityLine('testStarted', {name}));
+     this._display(prefix, data);
+@@ -62,12 +78,6 @@ module.exports = class TeamcityReporter {
+       {name},
+       runDurationAttribute(data)
+     )));
+-    this.total++;
+-    if (data.skipped) {
+-      this.skipped++;
+-    } else if (data.passed) {
+-      this.pass++;
+-    }
+   }
+ 
+   finish() {
+@@ -76,6 +86,7 @@ module.exports = class TeamcityReporter {
+     }
+     this.endTime = new Date();
+     this.out.write('\n\n');
++    this.displayBail();
+     this.out.write(teamcityLine('testSuiteFinished', {
+       name: 'testem.suite',
+       duration: Math.round((this.endTime - this.startTime)),
+@@ -83,6 +94,33 @@ module.exports = class TeamcityReporter {
+     this.out.write('\n\n');
+   }
+ 
++  /* Called by the top level reporter to hand over the bail out state */
++  setBailInfo(info) {
++    bail.setBailInfo(this, info);
++  }
++
++  resetBailState() {
++    bail.resetBailState(this);
++  }
++
++  hasBailed() {
++    return !!this.bailed;
++  }
++
++  displayBail() {
++    if (!this.bailed || this.silent) {
++      return;
++    }
++
++    const message = bail.bailDisplay(this);
++
++    this.out.write(teamcityLine('message', {text: escape(message), status: 'ERROR'}));
++    this.out.write(teamcityLine('buildStatisticValue', {key: 'bailedTests', value: this.bailedTests || 0}));
++    this.out.write(teamcityLine('buildStatisticValue', {key: 'testsBeforeBail', value: this.testsBeforeBail || 0}));
++    this.out.write(teamcityLine('buildStatisticValue', {key: 'suppressedAfterBail', value: this.suppressedAfterBail || 0}));
++    this.out.write(teamcityLine('buildProblem', {description: escape(message)}));
++  }
++
+   _display(prefix, result) {
+     if (this.silent) {
+       return;
+diff --git a/lib/reporters/xunit_reporter.js b/lib/reporters/xunit_reporter.js
+index b64d037..a30b4de 100644
+--- a/lib/reporters/xunit_reporter.js
++++ b/lib/reporters/xunit_reporter.js
+@@ -2,6 +2,7 @@
+ 
+ var XmlDom = require('@xmldom/xmldom');
+ var indent = require('../utils/strutils').indent;
++var bail = require('../utils/bail');
+ 
+ module.exports = class XUnitReporter {
+   constructor(silent, out, config) {
+@@ -17,6 +18,8 @@ module.exports = class XUnitReporter {
+     this.results = [];
+     this.startTime = new Date();
+     this.endTime = null;
++
++    bail.initBailState(this, config);
+   }
+ 
+   report(prefix, data) {
+@@ -24,7 +27,6 @@ module.exports = class XUnitReporter {
+       launcher: prefix,
+       result: data
+     });
+-    this.display();
+     this.total++;
+ 
+     if (data.skipped) {
+@@ -34,6 +36,26 @@ module.exports = class XUnitReporter {
+     } else if (!data.passed && data.todo) {
+       this.todo++;
+     }
++
++    if (bail.trackBailState(this, data)) {
++      // We already bailed out, don't write out any further results
++      return;
++    }
++
++    this.display();
++  }
++
++  /* Called by the top level reporter to hand over the bail out state */
++  setBailInfo(info) {
++    bail.setBailInfo(this, info);
++  }
++
++  resetBailState() {
++    bail.resetBailState(this);
++  }
++
++  hasBailed() {
++    return !!this.bailed;
+   }
+ 
+   finish() {
+@@ -57,13 +79,52 @@ module.exports = class XUnitReporter {
+     rootNode.setAttribute('timestamp', new Date().toString());
+     rootNode.setAttribute('time', `${this.duration() }`);
+ 
++    if (this.bailed) {
++      rootNode.setAttribute('errors', '1');
++      rootNode.appendChild(this.getBailPropertiesNode(doc));
++    }
++
+     for (var i = 0, len = this.results.length; i < len; i++) {
+       var testcaseNode = this.getTestResultNode(doc, this.results[i]);
+       rootNode.appendChild(testcaseNode);
+     }
++
++    if (this.bailed) {
++      rootNode.appendChild(this.getBailErrorNode(doc));
++      rootNode.appendChild(this.getBailSystemOutNode(doc));
++    }
++
+     return doc.documentElement.toString();
+   }
+ 
++  getBailPropertiesNode(document) {
++    var propertiesNode = document.createElement('properties');
++
++    ['bailReason', 'testsBeforeBail', 'suppressedAfterBail'].forEach(function(property) {
++      var propertyNode = document.createElement('property');
++      propertyNode.setAttribute('name', property);
++      propertyNode.setAttribute('value', `${this[property]}`);
++      propertiesNode.appendChild(propertyNode);
++    }, this);
++
++    return propertiesNode;
++  }
++
++  getBailErrorNode(document) {
++    var errorNode = document.createElement('error');
++    errorNode.setAttribute('message', bail.bailDisplay(this));
++    errorNode.setAttribute('type', 'BailOut');
++
++    return errorNode;
++  }
++
++  getBailSystemOutNode(document) {
++    var systemOutNode = document.createElement('system-out');
++    systemOutNode.appendChild(document.createCDATASection(bail.bailSummary(this)));
++
++    return systemOutNode;
++  }
++
+   display() {
+     // As the output is XML, the XUnitReporter can only write its results after all
+     // tests have finished.
+diff --git a/lib/runners/browser_test_runner.js b/lib/runners/browser_test_runner.js
+index d940b32..805709c 100644
+--- a/lib/runners/browser_test_runner.js
++++ b/lib/runners/browser_test_runner.js
+@@ -23,6 +23,26 @@ module.exports = class BrowserTestRunner {
+     this.pendingTimer = undefined;
+     this.onProcessExitTimer = undefined;
+     this.exitRequested = false;
++    this.aborted = false;
++  }
++
++  /*
++   * Tells the browser to abort the current run. Any further result is
++   * suppressed. Calling this more than once is a no-op.
++   */
++  abort() {
++    if (this.aborted) {
++      return Bluebird.resolve();
++    }
++    this.aborted = true;
++
++    log.info(`Aborting tests in browser ${this.name()}.`);
++
++    if (this.socket) {
++      this.socket.emit('abort-tests');
++    }
++
++    return Bluebird.resolve();
+   }
+ 
+   start(onFinish) {
+@@ -157,6 +177,11 @@ module.exports = class BrowserTestRunner {
+   }
+ 
+   reportResults(err, code, browserProcess) {
++    if (this.aborted) {
++      // We bailed out, don't report any error
++      return this.finish();
++    }
++
+     browserProcess = browserProcess || this.process;
+ 
+     let result = toResult(this.launcherId, err, code, browserProcess, this.config, this.currentTestContext);
+@@ -165,6 +190,10 @@ module.exports = class BrowserTestRunner {
+   }
+ 
+   onTestsStart(testData) {
++    if (this.aborted) {
++      return;
++    }
++
+     if (testData) {
+       Object.assign(testData, {
+         launcherId: this.launcherId,
+@@ -179,6 +208,13 @@ module.exports = class BrowserTestRunner {
+   }
+ 
+   onTestResult(result) {
++    if (this.aborted) {
++      // We bailed out, don't report any further test result
++      this.logs = [];
++
++      return;
++    }
++
+     let errItems = (result.items || [])
+       .filter(item => !item.passed);
+ 
+@@ -232,6 +268,10 @@ module.exports = class BrowserTestRunner {
+   }
+ 
+   onGlobalError(msg, url, line) {
++    if (this.aborted) {
++      return;
++    }
++
+     let message = `${msg} at ${url}, line ${line}\n`;
+     this.logs.push(
+       new LogEntry('error', message, this.currentTestContext)
+diff --git a/lib/runners/process_test_runner.js b/lib/runners/process_test_runner.js
+index 3fea836..3c43505 100644
+--- a/lib/runners/process_test_runner.js
++++ b/lib/runners/process_test_runner.js
+@@ -9,6 +9,21 @@ class ProcessTestRunner {
+     this.reporter = reporter;
+     this.launcherId = this.launcher.id;
+     this.finished = false;
++    this.aborted = false;
++  }
++
++  /*
++   * Aborts the current run, any further result is suppressed. Calling this
++   * more than once is a no-op.
++   */
++  abort() {
++    if (this.aborted) {
++      return Bluebird.resolve();
++    }
++    this.aborted = true;
++
++    // Stop the process, we are not interested in anything it reports anymore
++    return this.exit();
+   }
+ 
+   start(onFinish) {
+@@ -67,11 +82,15 @@ class ProcessTestRunner {
+     var runnerProcess = this.process;
+     this.process = null;
+ 
+-    var result = toResult(this.launcherId, err, code, runnerProcess);
+-    this.reporter.report(this.launcher.name, result);
++    if (!this.aborted) {
++      var result = toResult(this.launcherId, err, code, runnerProcess);
++      this.reporter.report(this.launcher.name, result);
++    }
+     this.onEnd();
+ 
+-    this.onFinish();
++    if (this.onFinish) {
++      this.onFinish();
++    }
+   }
+ }
+ 
+diff --git a/lib/runners/tap_process_test_runner.js b/lib/runners/tap_process_test_runner.js
+index 9eb0318..c248089 100644
+--- a/lib/runners/tap_process_test_runner.js
++++ b/lib/runners/tap_process_test_runner.js
+@@ -12,9 +12,24 @@ class TapProcessTestRunner {
+     this.reporter = reporter;
+     this.launcherId = this.launcher.id;
+     this.finished = false;
++    this.aborted = false;
+     log.info(this.launcher.name);
+   }
+ 
++  /*
++   * Aborts the current run, any further result is suppressed. Calling this
++   * more than once is a no-op.
++   */
++  abort() {
++    if (this.aborted) {
++      return Bluebird.resolve();
++    }
++    this.aborted = true;
++
++    // Stop the process, we are not interested in anything it reports anymore
++    return this.exit();
++  }
++
+   start(onFinish) {
+     this.onStart();
+     this.finished = false;
+@@ -42,6 +57,11 @@ class TapProcessTestRunner {
+   }
+ 
+   onTestResult(test) {
++    if (this.aborted) {
++      // We bailed out, don't report any further test result
++      return;
++    }
++
+     test.launcherId = this.launcherId;
+     this.reporter.report(this.launcher.name, test);
+   }
+@@ -67,8 +87,10 @@ class TapProcessTestRunner {
+   }
+ 
+   onProcessError(err) {
+-    var result = toResult(this.launcherId, err, 0, this.process);
+-    this.reporter.report(this.launcher.name, result);
++    if (!this.aborted) {
++      var result = toResult(this.launcherId, err, 0, this.process);
++      this.reporter.report(this.launcher.name, result);
++    }
+     this.wrapUp();
+   }
+ 
+diff --git a/lib/server/index.js b/lib/server/index.js
+index fd914e4..28790fc 100644
+--- a/lib/server/index.js
++++ b/lib/server/index.js
+@@ -35,6 +35,34 @@ class Server extends EventEmitter {
+     // Workaround https://github.com/joyent/node/issues/9066
+     this.sockets = {};
+     this.nextSocketId = 0;
++
++    // Whether we already told all browsers to abort the current run
++    this.abortBroadcasted = false;
++  }
++
++  /*
++   * Tells all connected browsers to abort the current test run. Calling this
++   * more than once is a no-op, `resetAbort` is used to start over.
++   */
++  broadcastAbort() {
++    if (this.abortBroadcasted) {
++      return;
++    }
++
++    if (!this.io) {
++      // The server hasn't been started (yet), nothing to broadcast to
++      log.warn('Cannot broadcast abort, socket.io is not initialized yet.');
++
++      return;
++    }
++
++    this.abortBroadcasted = true;
++    this.io.emit('abort-tests');
++  }
++
++  /* Forgets that an abort was broadcasted, so that a new run can abort again */
++  resetAbort() {
++    this.abortBroadcasted = false;
+   }
+ 
+   start(callback) {
+diff --git a/lib/utils/bail.js b/lib/utils/bail.js
+new file mode 100644
+index 0000000..cc38600
+--- /dev/null
++++ b/lib/utils/bail.js
+@@ -0,0 +1,165 @@
++'use strict';
++
++/*
++
++bail.js
++=======
++
++Helpers used to implement the `bail_on_test_failure` config option.
++
++`bail_on_test_failure` allows testem to terminate a run early as soon as
++a given number of tests failed. `true` behaves like `1`, any positive
++integer is used as the threshold, everything else (and `false`) disables
++bailing out.
++
++*/
++
++const log = require('npmlog');
++
++const CONFIG_KEY = 'bail_on_test_failure';
++
++/*
++ * Translates a `bail_on_test_failure` value into the number of failures
++ * needed to bail out. Zero means bailing out is disabled.
++ */
++function bailThreshold(value, options) {
++  options = options || {};
++
++  if (value === undefined || value === null || value === false) {
++    return 0;
++  }
++
++  if (value === true) {
++    return 1;
++  }
++
++  if (typeof value === 'number' && isFinite(value) && Math.floor(value) === value && value > 0) {
++    return value;
++  }
++
++  if (options.warn !== false) {
++    log.warn(CONFIG_KEY, `Invalid value \`${String(value)}\`, expected \`true\`, \`false\` or a positive integer. Defaulting to \`false\`.`);
++  }
++
++  return 0;
++}
++
++/* Reads and validates the `bail_on_test_failure` value out of a config */
++function bailThresholdFromConfig(config) {
++  if (config && typeof config.get === 'function') {
++    return bailThreshold(config.get(CONFIG_KEY));
++  }
++
++  return 0;
++}
++
++/* Only skipped and todo tests are allowed to fail without bailing out */
++function isBailFailure(result) {
++  if (!result) {
++    return false;
++  }
++
++  if (result.skipped || result.todo) {
++    return false;
++  }
++
++  return !result.passed;
++}
++
++/* Initializes all bail related bookkeeping on the given reporter */
++function initBailState(reporter, config) {
++  reporter.bailThreshold = bailThresholdFromConfig(config);
++  reporter.bailed = false;
++  reporter.bailReason = null;
++  reporter.bailedTests = 0;
++  reporter.testsBeforeBail = 0;
++  reporter.suppressedAfterBail = 0;
++}
++
++/*
++ * Called for every reported result of a sub reporter. Returns true when the
++ * given result has been suppressed (because we already bailed out), false
++ * when the result should be displayed.
++ */
++function trackBailState(reporter, result) {
++  if (reporter.bailed) {
++    reporter.suppressedAfterBail += 1;
++
++    return true;
++  }
++
++  if (reporter.bailThreshold > 0 && isBailFailure(result)) {
++    reporter.bailedTests += 1;
++
++    if (reporter.bailedTests >= reporter.bailThreshold) {
++      reporter.bailed = true;
++      reporter.bailReason = result ? result.name : null;
++      reporter.testsBeforeBail = reporter.total || 0;
++    }
++  }
++
++  return false;
++}
++
++/* Overrides the local bail bookkeeping, used by the top level reporter */
++function setBailInfo(reporter, info) {
++  if (!info) {
++    return;
++  }
++
++  if (typeof info.bailed === 'boolean') {
++    reporter.bailed = info.bailed;
++  }
++  if (info.bailReason !== undefined) {
++    reporter.bailReason = info.bailReason;
++  }
++  if (info.bailedTests !== undefined) {
++    reporter.bailedTests = info.bailedTests;
++  }
++  if (info.testsBeforeBail !== undefined) {
++    reporter.testsBeforeBail = info.testsBeforeBail;
++  }
++  if (info.suppressedAfterBail !== undefined) {
++    reporter.suppressedAfterBail = info.suppressedAfterBail;
++  }
++}
++
++function resetBailState(reporter) {
++  reporter.bailed = false;
++  reporter.bailReason = null;
++  reporter.bailedTests = 0;
++  reporter.testsBeforeBail = 0;
++  reporter.suppressedAfterBail = 0;
++}
++
++/* `Bail out!` line, including the reason and the amount of failed tests */
++function bailDisplay(reporter) {
++  let reason = reporter.bailReason === undefined || reporter.bailReason === null ?
++    'unknown' :
++    String(reporter.bailReason);
++
++  return `Bail out! ${reason} (${reporter.bailedTests || 0})`;
++}
++
++/* Multi line bail summary, used by reporters which don't support comments */
++function bailSummary(reporter) {
++  return [
++    bailDisplay(reporter),
++    `# bailed ${reporter.bailedTests || 0}`,
++    `# ran before bail ${reporter.testsBeforeBail || 0}`,
++    `# suppressed ${reporter.suppressedAfterBail || 0}`
++  ].join('\n');
++}
++
++module.exports = {
++  CONFIG_KEY: CONFIG_KEY,
++  bailThreshold: bailThreshold,
++  bailThresholdFromConfig: bailThresholdFromConfig,
++  isBailFailure: isBailFailure,
++  initBailState: initBailState,
++  trackBailState: trackBailState,
++  setBailInfo: setBailInfo,
++  resetBailState: resetBailState,
++  bailDisplay: bailDisplay,
++  bailSummary: bailSummary
++};
+diff --git a/lib/utils/displayutils.js b/lib/utils/displayutils.js
+index 6c4703f..74d2dc9 100644
+--- a/lib/utils/displayutils.js
++++ b/lib/utils/displayutils.js
+@@ -98,6 +98,14 @@ function resultString(id, prefix, result, quietLogs, strictSpecCompliance, logPr
+ 
+ exports.resultString = resultString;
+ 
++function bailSummaryDisplay() {
++  return [
++    '# bailed ' + (this.bailedTests || 0),
++    '# ran before bail ' + (this.testsBeforeBail || 0),
++    '# suppressed ' + (this.suppressedAfterBail || 0)
++  ];
++}
++
+ function summaryDisplay() {
+   let lines = [
+     '1..' + this.total,
+@@ -108,6 +116,10 @@ function summaryDisplay() {
+     '# fail  ' + (this.total - this.pass - this.skipped - this.todo)
+   ];
+ 
++  if (this.bailed) {
++    lines = lines.concat(bailSummaryDisplay.call(this));
++  }
++
+   if (this.pass + this.skipped + this.todo === this.total) {
+     lines.push('');
+     lines.push('# ok');
+@@ -116,3 +128,4 @@ function summaryDisplay() {
+ }
+ 
+ exports.summaryDisplay = summaryDisplay;
++exports.bailSummaryDisplay = bailSummaryDisplay;
+diff --git a/lib/utils/reporter.js b/lib/utils/reporter.js
+index e46d948..239aacc 100644
+--- a/lib/utils/reporter.js
++++ b/lib/utils/reporter.js
+@@ -1,11 +1,13 @@
+ 'use strict';
+ 
+ const Bluebird = require('bluebird');
++const EventEmitter = require('events').EventEmitter;
+ const log = require('npmlog');
+ 
+ const reporters = require('../reporters');
+ const isa = require('./isa');
+ const ReportFile = require('./report-file');
++const bail = require('./bail');
+ 
+ function setupReporter(name, out, config, app) {
+   let reporter;
+@@ -31,19 +33,34 @@ function setupReporter(name, out, config, app) {
+ }
+ 
+ 
+-class Reporter {
++class Reporter extends EventEmitter {
+   constructor(app, stdout, path) {
++    super();
++
+     this.total = 0;
+     this.passed = 0;
+     this.skipped = 0;
+     this.todo = 0;
+ 
++    // bail out related state
++    this.bailThreshold = 0;
++    this.bailed = false;
++    this.bailReason = null;
++    this.bailLauncher = null;
++    this.bailedTests = 0;
++    this.testsRanBeforeBail = 0;
++    this.failuresByLauncher = {};
++    this.failedTests = [];
++    this.suppressedAfterBail = 0;
++
+     if (path) {
+       this.reportFile = new ReportFile(path);
+     }
+ 
+     let config = app.config;
+ 
++    this.bailThreshold = bail.bailThreshold(config && config.get('bail_on_test_failure'));
++
+     if (path && config.get('xunit_intermediate_output') && config.get('reporter') === 'xunit') {
+       this.reporters = [
+         setupReporter('tap', stdout, config, app),
+@@ -91,6 +108,38 @@ class Reporter {
+     return this.total <= ((this.passed || 0) + (this.skipped || 0) + (this.todo || 0));
+   }
+ 
++  hasBailed() {
++    return !!this.bailed;
++  }
++
++  /* Everything we know about a bailed out run */
++  getBailReport() {
++    return {
++      testsRanBeforeBail: this.testsRanBeforeBail,
++      bailLauncher: this.bailLauncher,
++      failuresByLauncher: Object.assign({}, this.failuresByLauncher),
++      failedTests: this.failedTests.slice()
++    };
++  }
++
++  /* Forgets that we bailed out, so that a new run starts from scratch */
++  resetBailState() {
++    this.bailed = false;
++    this.bailReason = null;
++    this.bailLauncher = null;
++    this.bailedTests = 0;
++    this.testsRanBeforeBail = 0;
++    this.failuresByLauncher = {};
++    this.failedTests = [];
++    this.suppressedAfterBail = 0;
++
++    this.reporters.forEach(reporter => {
++      if (typeof reporter.resetBailState === 'function') {
++        reporter.resetBailState();
++      }
++    });
++  }
++
+   report(name, result) {
+     this.total++;
+     if (result.skipped) {
+@@ -101,9 +150,53 @@ class Reporter {
+       this.todo++;
+     }
+ 
++    if (this.bailed) {
++      // We already bailed out, the sub reporters should not see any more results
++      this.suppressedAfterBail++;
++      this.notifyBail();
++
++      return;
++    }
++
++    if (this.bailThreshold > 0 && bail.isBailFailure(result)) {
++      this.bailedTests++;
++      this.failuresByLauncher[name] = (this.failuresByLauncher[name] || 0) + 1;
++      this.failedTests.push(result.name);
++
++      if (this.bailedTests >= this.bailThreshold) {
++        this.bailed = true;
++        this.bailReason = result.name;
++        this.bailLauncher = name;
++        this.testsRanBeforeBail = this.total;
++
++        this.emit('test-failure', name, result);
++      }
++    }
++
+     this.reporters.forEach(reporter => {
+       reporter.report(name, result);
+     });
++
++    if (this.bailed) {
++      this.notifyBail();
++    }
++  }
++
++  /* Hands the current bail out state over to the sub reporters */
++  notifyBail() {
++    let info = {
++      bailed: this.bailed,
++      bailReason: this.bailReason,
++      bailedTests: this.bailedTests,
++      testsBeforeBail: this.testsRanBeforeBail,
++      suppressedAfterBail: this.suppressedAfterBail
++    };
++
++    this.reporters.forEach(reporter => {
++      if (typeof reporter.setBailInfo === 'function') {
++        reporter.setBailInfo(info);
++      }
++    });
+   }
+ }
+ 
+diff --git a/public/testem/jasmine2_adapter.js b/public/testem/jasmine2_adapter.js
+index 59f45f7..085393a 100644
+--- a/public/testem/jasmine2_adapter.js
++++ b/public/testem/jasmine2_adapter.js
+@@ -7,7 +7,7 @@
+ 
+  */
+ 
+-/* globals emit, jasmine */
++/* globals emit, jasmine, Testem, module */
+ /* exported jasmine2Adapter */
+ 'use strict';
+ 
+@@ -20,14 +20,37 @@ function jasmine2Adapter() {
+     pending: 0,
+     tests: []
+   };
++  var abortSignaled = false;
++
++  /* The test framework may have been aborted by testem */
++  function isAborted() {
++    return typeof Testem !== 'undefined' && !!Testem.aborted;
++  }
++
++  /* Tell testem that we are done, but only once */
++  function signalAbort() {
++    if (abortSignaled) {
++      return;
++    }
++    abortSignaled = true;
++    emit('all-test-results');
++  }
+ 
+   function Jasmine2AdapterReporter() {
+ 
+     this.jasmineStarted = function() {
++      if (isAborted()) {
++        return;
++      }
++
+       emit('tests-start');
+     };
+ 
+     this.specStarted = function(spec) {
++      if (isAborted()) {
++        return;
++      }
++
+       var currentTest = {
+         name: spec.fullName
+       };
+@@ -35,6 +58,9 @@ function jasmine2Adapter() {
+     };
+ 
+     this.specDone = function(spec) {
++      if (isAborted()) {
++        return;
++      }
+ 
+       var test = {
+         passed: 0,
+@@ -77,6 +103,12 @@ function jasmine2Adapter() {
+     };
+ 
+     this.jasmineDone = function() {
++      if (isAborted()) {
++        signalAbort();
++
++        return;
++      }
++
+       emit('all-test-results');
+     };
+ 
+@@ -84,3 +116,8 @@ function jasmine2Adapter() {
+ 
+   jasmine.getEnv().addReporter(new Jasmine2AdapterReporter());
+ }
++
++// Exporting this as a module so that it can be unit tested in Node.
++if (typeof module !== 'undefined') {
++  module.exports = jasmine2Adapter;
++}
+diff --git a/public/testem/mocha_adapter.js b/public/testem/mocha_adapter.js
+index c816fd5..62cfed6 100644
+--- a/public/testem/mocha_adapter.js
++++ b/public/testem/mocha_adapter.js
+@@ -7,7 +7,7 @@ Testem`s adapter for Mocha. It works by monkey-patching `Runner.prototype.emit`.
+ 
+ */
+ 
+-/* globals mocha, emit, Mocha */
++/* globals mocha, emit, Mocha, Testem */
+ /* globals module */
+ /* exported mochaAdapter */
+ 'use strict';
+@@ -25,6 +25,21 @@ function mochaAdapter() {
+   var Runner;
+   var ended = false;
+   var waiting = 0;
++  var abortSignaled = false;
++
++  /* The test framework may have been aborted by testem */
++  function isAborted() {
++    return typeof Testem !== 'undefined' && !!Testem.aborted;
++  }
++
++  /* Tell testem that we are done, but only once */
++  function signalAbort() {
++    if (abortSignaled) {
++      return;
++    }
++    abortSignaled = true;
++    emit('all-test-results');
++  }
+ 
+   try {
+     Runner = mocha.Runner || Mocha.Runner;
+@@ -47,6 +62,14 @@ function mochaAdapter() {
+ 
+   var oEmit = Runner.prototype.emit;
+   Runner.prototype.emit = function(evt, test, err) {
++    if (isAborted()) {
++      if (evt === 'end') {
++        signalAbort();
++      }
++
++      return oEmit.apply(this, arguments);
++    }
++
+     var name = getFullName(test);
+     if (evt === 'start') {
+       emit('tests-start', { name: name });
+@@ -59,6 +82,11 @@ function mochaAdapter() {
+       waiting++;
+       _setTimeout(function() {
+         waiting--;
++        if (isAborted()) {
++          signalAbort();
++
++          return;
++        }
+         if (test.state === 'passed') {
+           testPass(test);
+         } else if (test.pending) {
+diff --git a/public/testem/qunit_adapter.js b/public/testem/qunit_adapter.js
+index bb4ab9b..a95c8a3 100644
+--- a/public/testem/qunit_adapter.js
++++ b/public/testem/qunit_adapter.js
+@@ -14,7 +14,7 @@ Testem's QUnit adapter. Works by using QUnit's hooks:
+ 
+ */
+ 
+-/* globals QUnit, emit */
++/* globals QUnit, emit, Testem, module */
+ /* exported qunitAdapter */
+ 'use strict';
+ 
+@@ -30,6 +30,29 @@ function qunitAdapter() {
+   };
+   var currentTest;
+   var id = 1;
++  var abortSignaled = false;
++
++  /* The test framework may have been aborted by testem */
++  function isAborted() {
++    return typeof Testem !== 'undefined' && !!Testem.aborted;
++  }
++
++  /*
++   * Tell testem that we are done, but only once. Also throws away all
++   * remaining tests, so that QUnit doesn't run them.
++   */
++  function signalAbort() {
++    if (abortSignaled) {
++      return;
++    }
++    abortSignaled = true;
++
++    if (QUnit && QUnit.config && QUnit.config.queue) {
++      QUnit.config.queue.length = 0;
++    }
++
++    emit('all-test-results');
++  }
+ 
+   function lineNumber(e) {
+     return e.line || e.lineNumber;
+@@ -52,6 +75,10 @@ function qunitAdapter() {
+   }
+ 
+   QUnit.log(function(params, e) {
++    if (isAborted()) {
++      return;
++    }
++
+     if (e) {
+       currentTest.items.push({
+         passed: params.result,
+@@ -81,6 +108,12 @@ function qunitAdapter() {
+ 
+   });
+   QUnit.testStart(function(params) {
++    if (isAborted()) {
++      signalAbort();
++
++      return;
++    }
++
+     currentTest = {
+       id: id++,
+       name: (params.module ? params.module + ': ' : '') + params.name,
+@@ -89,6 +122,12 @@ function qunitAdapter() {
+     emit('tests-start', currentTest);
+   });
+   QUnit.testDone(function(params) {
++    if (isAborted()) {
++      signalAbort();
++
++      return;
++    }
++
+     currentTest.failed = params.failed;
+     currentTest.passed = params.passed;
+     currentTest.skipped = params.skipped;
+@@ -112,8 +151,19 @@ function qunitAdapter() {
+     emit('test-result', currentTest);
+   });
+   QUnit.done(function(params) {
++    if (isAborted()) {
++      signalAbort();
++
++      return;
++    }
++
+     results.runDuration = params.runtime;
+     emit('all-test-results');
+   });
+ 
+ }
++
++// Exporting this as a module so that it can be unit tested in Node.
++if (typeof module !== 'undefined') {
++  module.exports = qunitAdapter;
++}
+diff --git a/public/testem/testem_client.js b/public/testem/testem_client.js
+index 84d34a1..dd1e2e4 100644
+--- a/public/testem/testem_client.js
++++ b/public/testem/testem_client.js
+@@ -125,6 +125,9 @@ var Testem = {
+   afterTestsQueue: [],
+   console: {},
+ 
++  // Set to true once the server told us to abort the current run
++  aborted: false,
++
+   // The maximum depth beyond which decycle will truncate an emitted event
+   // object. When undefined, decycle uses its default.
+   decycleDepth: TestemConfig.decycle_depth,
+@@ -142,7 +145,8 @@ var Testem = {
+     return match ? match[1] : null;
+   },
+   emitMessage: function() {
+-    if (this._noConnectionRequired) {
++    if (this._noConnectionRequired || this.aborted || Testem.aborted) {
++      // We aborted this run, don't send anything to the server anymore
+       return;
+     }
+     var args = new Array(arguments.length);
+@@ -184,6 +188,20 @@ var Testem = {
+     }
+     this.evtHandlers[evt].push(callback);
+   },
++  /*
++   * Called when the server told us to abort the current run. Tells the test
++   * framework adapters (and everyone else) to stop reporting results and
++   * lets testem know that this browser is done.
++   */
++  handleAbortTests: function() {
++    this.emit('abort-tests');
++    this.emit('after-tests-complete');
++
++    // Tell the test framework adapters to stop reporting results and block
++    // any further message from reaching the server
++    Testem.aborted = true;
++    this.aborted = true;
++  },
+   handleConsoleMessage: null,
+   noConnectionRequired: function() {
+     this._noConnectionRequired = true;
+@@ -264,6 +282,9 @@ var Testem = {
+         case 'stop-run':
+           self.emit('after-tests-complete');
+           break;
++        case 'abort-tests':
++          self.handleAbortTests();
++          break;
+         default:
+           if (type && type.indexOf('testem:') === 0) {
+             self.emit(type, message.data);
+diff --git a/public/testem/testem_connection.js b/public/testem/testem_connection.js
+index 5bee5de..59bec92 100644
+--- a/public/testem/testem_connection.js
++++ b/public/testem/testem_connection.js
+@@ -197,6 +197,9 @@ function initSocket(id) {
+   socket.on('stop-run', function() {
+     sendMessageToParent('stop-run');
+   });
++  socket.on('abort-tests', function() {
++    sendMessageToParent('abort-tests');
++  });
+   socket.on('*', function(event) {
+     if (event.data && event.data[0].indexOf('testem:') === 0) {
+       var eventName = event.data[0];
+diff --git a/tests/bail_tests.js b/tests/bail_tests.js
+new file mode 100644
+index 0000000..4f9c6e2
+--- /dev/null
++++ b/tests/bail_tests.js
+@@ -0,0 +1,509 @@
++'use strict';
++
++const PassThrough = require('stream').PassThrough;
++const expect = require('chai').expect;
++const sinon = require('sinon');
++const log = require('npmlog');
++
++const App = require('../lib/app');
++const Config = require('../lib/config');
++const Reporter = require('../lib/utils/reporter');
++const Server = require('../lib/server');
++const DotReporter = require('../lib/reporters/dot_reporter');
++const TeamcityReporter = require('../lib/reporters/teamcity_reporter');
++const XUnitReporter = require('../lib/reporters/xunit_reporter');
++const ProcessTestRunner = require('../lib/runners/process_test_runner');
++const BrowserTestRunner = require('../lib/runners/browser_test_runner');
++const FakeReporter = require('./support/fake_reporter');
++
++function appWith(reporter, options) {
++  return new App(new Config('ci', Object.assign({
++    reporter: reporter || new FakeReporter()
++  }, options)), function() {});
++}
++
++function failing(name) {
++  return { name: name, passed: false, logs: [], runDuration: 1 };
++}
++
++function passing(name) {
++  return { name: name, passed: true, logs: [], runDuration: 1 };
++}
++
++describe('bail on test failure', function() {
++  let sandbox;
++
++  beforeEach(function() {
++    sandbox = sinon.createSandbox();
++  });
++
++  afterEach(function() {
++    sandbox.restore();
++  });
++
++  describe('config', function() {
++    it('defaults to false', function() {
++      expect(new Config('ci', {}).get('bail_on_test_failure')).to.be.false();
++    });
++  });
++
++  describe('Reporter', function() {
++    let stream;
++
++    beforeEach(function() {
++      stream = new PassThrough();
++    });
++
++    function reporterFor(value) {
++      return new Reporter({
++        config: new Config('ci', {}, { bail_on_test_failure: value })
++      }, stream);
++    }
++
++    it('uses one as threshold for true', function() {
++      expect(reporterFor(true).bailThreshold).to.eq(1);
++    });
++
++    it('uses a positive integer as threshold', function() {
++      expect(reporterFor(3).bailThreshold).to.eq(3);
++    });
++
++    it('does not bail out when disabled', function() {
++      let reporter = reporterFor(false);
++
++      reporter.report('launcher', failing('nope'));
++
++      expect(reporter.hasBailed()).to.be.false();
++    });
++
++    [0, -1, 1.5, 'yes'].forEach(function(value) {
++      it('warns about the invalid value ' + JSON.stringify(value) + ' and defaults to false', function() {
++        let warn = sandbox.stub(log, 'warn');
++        let reporter = reporterFor(value);
++
++        reporter.report('launcher', failing('nope'));
++
++        expect(reporter.bailThreshold).to.eq(0);
++        expect(reporter.hasBailed()).to.be.false();
++        sinon.assert.called(warn);
++        expect(warn.args[0][0]).to.eq('bail_on_test_failure');
++      });
++    });
++
++    it('bails out on the first failure', function() {
++      let reporter = reporterFor(true);
++
++      reporter.report('launcher', passing('yes'));
++      reporter.report('launcher', failing('nope'));
++      reporter.report('launcher', passing('never'));
++
++      expect(reporter.hasBailed()).to.be.true();
++      expect(reporter.bailReason).to.eq('nope');
++    });
++
++    it('does not bail out on skipped or todo tests', function() {
++      let reporter = reporterFor(true);
++
++      reporter.report('launcher', { name: 'skip', skipped: true });
++      reporter.report('launcher', { name: 'todo', todo: true });
++
++      expect(reporter.hasBailed()).to.be.false();
++    });
++
++    it('bails out on the Nth failure', function() {
++      let reporter = reporterFor(2);
++
++      reporter.report('launcher', failing('one'));
++      expect(reporter.hasBailed()).to.be.false();
++      reporter.report('launcher', failing('two'));
++
++      expect(reporter.hasBailed()).to.be.true();
++      expect(reporter.bailReason).to.eq('two');
++    });
++
++    it('emits test-failure and stops reporting to sub reporters', function() {
++      let reporter = reporterFor(true);
++      let events = [];
++
++      reporter.on('test-failure', function(launcher, result) {
++        events.push([launcher, result.name]);
++      });
++
++      reporter.report('launcher', failing('nope'));
++      reporter.report('launcher', failing('also nope'));
++      reporter.finish();
++
++      expect(events).to.deep.equal([['launcher', 'nope']]);
++      expect(reporter.reporters[0].results.map(r => r.result.name)).to.deep.equal(['nope']);
++
++      let output = stream.read().toString();
++      expect(output).to.contain('Bail out!');
++      expect(output).to.contain('# bailed');
++      expect(output).to.contain('# ran before bail 1');
++      expect(output).to.contain('# suppressed');
++    });
++
++    it('exposes the bail report', function() {
++      let reporter = reporterFor(true);
++
++      expect(reporter.getBailReport()).to.deep.equal({
++        testsRanBeforeBail: 0,
++        bailLauncher: null,
++        failuresByLauncher: {},
++        failedTests: []
++      });
++
++      reporter.report('a', failing('one'));
++      reporter.report('a', failing('two'));
++
++      expect(reporter.getBailReport()).to.deep.equal({
++        testsRanBeforeBail: 1,
++        bailLauncher: 'a',
++        failuresByLauncher: { a: 1 },
++        failedTests: ['one']
++      });
++    });
++
++    it('forgets about bailing out on reset', function() {
++      let reporter = reporterFor(true);
++
++      reporter.report('a', failing('one'));
++      reporter.resetBailState();
++
++      expect(reporter.hasBailed()).to.be.false();
++      expect(reporter.bailReason).to.be.null();
++      expect(reporter.getBailReport().bailLauncher).to.be.null();
++      expect(reporter.reporters[0].hasBailed()).to.be.false();
++
++      reporter.report('a', failing('one'));
++      expect(reporter.hasBailed()).to.be.true();
++    });
++  });
++
++  describe('reporter output', function() {
++    it('dot reporter bails out', function() {
++      let stream = new PassThrough();
++      let reporter = new DotReporter(false, stream, new Config('ci', {}, { bail_on_test_failure: true }));
++
++      reporter.report('l', failing('nope'));
++      reporter.report('l', failing('also nope'));
++      reporter.finish();
++
++      let output = stream.read().toString();
++      expect(output).to.contain('Bail out! nope');
++      expect(output).to.contain('# bailed');
++      expect(output).to.contain('# ran before bail 1');
++      expect(output).to.contain('# suppressed');
++    });
++
++    it('teamcity reporter bails out', function() {
++      let stream = new PassThrough();
++      let reporter = new TeamcityReporter(false, stream, new Config('ci', {}, { bail_on_test_failure: true }));
++
++      reporter.report('l', failing('nope'));
++      reporter.finish();
++
++      let output = stream.read().toString();
++      expect(output).to.contain('##teamcity[message text=\'Bail out! nope');
++      expect(output).to.contain('status=\'ERROR\'');
++      expect(output).to.contain('buildStatisticValue key=\'bailedTests\'');
++      expect(output).to.contain('buildStatisticValue key=\'testsBeforeBail\'');
++      expect(output).to.contain('buildStatisticValue key=\'suppressedAfterBail\'');
++      expect(output).to.contain('##teamcity[buildProblem');
++    });
++
++    it('xunit reporter bails out', function() {
++      let stream = new PassThrough();
++      let reporter = new XUnitReporter(false, stream, new Config('ci', {}, { bail_on_test_failure: true }));
++
++      reporter.report('l', failing('nope'));
++      reporter.finish();
++
++      let output = stream.read().toString();
++      expect(output).to.contain('errors="1"');
++      expect(output).to.contain('<error message="Bail out! nope (1)"');
++      expect(output).to.contain('<property name="bailReason" value="nope"/>');
++      expect(output).to.contain('<property name="testsBeforeBail"');
++      expect(output).to.contain('<property name="suppressedAfterBail"');
++      expect(output).to.contain('<system-out>');
++    });
++  });
++
++  describe('Server', function() {
++    it('broadcasts the abort only once', function() {
++      let server = new Server(new Config('ci', {}));
++      let emit = sandbox.spy();
++
++      expect(() => server.broadcastAbort()).to.not.throw();
++      expect(emit).to.not.have.been.called();
++
++      server.io = { emit: emit };
++      server.broadcastAbort();
++      server.broadcastAbort();
++      expect(emit).to.have.been.calledOnce();
++      expect(emit).to.have.been.calledWith('abort-tests');
++
++      server.resetAbort();
++      server.broadcastAbort();
++      expect(emit).to.have.been.calledTwice();
++    });
++  });
++
++  describe('runners', function() {
++    it('browser runners tell the browser to abort', function() {
++      let emit = sandbox.spy();
++      let reporter = new FakeReporter();
++      let config = new Config('ci', {});
++      let runner = new BrowserTestRunner({ id: 1, name: 'Browser', config: config }, reporter, 0, true, config);
++
++      runner.socket = { emit: emit };
++
++      return runner.abort().then(function() {
++        return runner.abort();
++      }).then(function() {
++        expect(emit).to.have.been.calledOnce();
++        expect(emit).to.have.been.calledWith('abort-tests');
++        expect(runner.aborted).to.be.true();
++      });
++    });
++
++    it('suppresses results of aborted browser runners', function() {
++      let reporter = new FakeReporter();
++      let config = new Config('ci', {});
++      let runner = new BrowserTestRunner({ id: 1, name: 'Browser', config: config }, reporter, 0, false, config);
++      let finishCalled = false;
++
++      runner.onFinish = function() {
++        finishCalled = true;
++      };
++
++      runner.abort();
++      runner.onTestResult({ failed: 1, name: 'nope' });
++      runner.reportResults(new Error('nope'), 1);
++
++      expect(reporter.total).to.eq(0);
++      expect(finishCalled).to.be.true();
++    });
++
++    it('suppresses results of aborted process runners', function() {
++      let reporter = new FakeReporter();
++      let runner = new ProcessTestRunner({ id: 1, name: 'node' }, reporter);
++      let finishCalled = false;
++
++      runner.onFinish = function() {
++        finishCalled = true;
++      };
++
++      return runner.abort().then(function() {
++        runner.finish(null, 0);
++
++        expect(reporter.total).to.eq(0);
++        expect(finishCalled).to.be.true();
++      });
++    });
++  });
++
++  describe('App', function() {
++    it('aborts all runners only once', function() {
++      let app = appWith();
++      let broadcast = sandbox.spy(app.server, 'broadcastAbort');
++      let aborts = [];
++
++      app.runners = [{
++        abort: function() {
++          aborts.push(1);
++          return Promise.resolve();
++        }
++      }];
++
++      return app.abortRunners().then(function() {
++        return app.abortRunners();
++      }).then(function() {
++        expect(broadcast).to.have.been.calledOnce();
++        expect(aborts).to.have.lengthOf(1);
++      });
++    });
++
++    it('resets bail and abort state', function() {
++      let app = appWith();
++
++      app.aborted = true;
++      app.server.abortBroadcasted = true;
++      app.resetBailState();
++
++      expect(app.aborted).to.be.false();
++      expect(app.server.abortBroadcasted).to.be.false();
++    });
++
++    it('returns a bail specific exit code', function() {
++      let app = appWith();
++
++      app.reporter = {
++        hasBailed: function() {
++          return true;
++        },
++        bailReason: 'the reason',
++        getBailReport: function() {
++          return { testsRanBeforeBail: 7 };
++        },
++        hasPassed: function() {
++          return false;
++        }
++      };
++
++      expect(app.getExitCode().message).to.contain('7');
++      expect(app.getExitCode().message).to.contain('the reason');
++      expect(app.getExitCode().message).to.not.eq('Not all tests passed.');
++    });
++  });
++
++  describe('client', function() {
++    let Testem;
++
++    beforeEach(function() {
++      delete require.cache[require.resolve('../public/testem/testem_client')];
++      Testem = require('../public/testem/testem_client');
++      Testem.aborted = false;
++      Testem._isIframeReady = true;
++    });
++
++    afterEach(function() {
++      Testem.aborted = false;
++    });
++
++    it('emits abort events and blocks further messages', function() {
++      let posted = [];
++
++      Testem.iframe = {
++        contentWindow: {
++          postMessage: function(message) {
++            posted.push(JSON.parse(message).data[0]);
++          }
++        }
++      };
++
++      Testem.handleAbortTests();
++
++      expect(Testem.aborted).to.be.true();
++      expect(posted).to.deep.equal(['abort-tests', 'after-tests-complete']);
++
++      Testem.emitMessage('test-result', { name: 'nope' });
++
++      expect(posted).to.have.lengthOf(2);
++    });
++  });
++
++  describe('browser side adapters', function() {
++    let emit;
++
++    beforeEach(function() {
++      emit = sinon.spy();
++      global.emit = emit;
++    });
++
++    afterEach(function() {
++      delete global.emit;
++      delete global.Testem;
++      delete global.mocha;
++      delete global.Mocha;
++      delete global.QUnit;
++      delete global.jasmine;
++    });
++
++    it('mocha adapter stops emitting results when aborted', function() {
++      function Runner() {}
++      Runner.prototype.emit = function() {};
++
++      global.mocha = { Runner: Runner };
++      global.Mocha = {};
++      global.Testem = { aborted: true };
++
++      let mochaAdapter = require('../public/testem/mocha_adapter');
++      mochaAdapter();
++
++      let runner = new Runner();
++      let test = { title: 'test', state: 'failed', parent: null };
++
++      runner.emit('start', test);
++      runner.emit('test end', test);
++      runner.emit('fail', test, { message: 'nope' });
++
++      sinon.assert.notCalled(emit);
++    });
++
++    it('mocha adapter signals completion once when aborted', function() {
++      function Runner() {}
++      Runner.prototype.emit = function() {};
++
++      global.mocha = { Runner: Runner };
++      global.Mocha = {};
++      global.Testem = { aborted: true };
++
++      let mochaAdapter = require('../public/testem/mocha_adapter');
++      mochaAdapter();
++
++      let runner = new Runner();
++      let test = { title: 'test', state: 'failed', parent: null };
++
++      runner.emit('end', test);
++      runner.emit('end', test);
++
++      expect(emit).to.have.been.calledOnce();
++      expect(emit).to.have.been.calledWith('all-test-results');
++    });
++
++    it('jasmine2 adapter stops emitting results when aborted', function() {
++      let jasmineReporter;
++
++      global.jasmine = {
++        getEnv: function() {
++          return {
++            addReporter: function(reporter) {
++              jasmineReporter = reporter;
++            }
++          };
++        }
++      };
++      global.Testem = { aborted: true };
++
++      let jasmine2Adapter = require('../public/testem/jasmine2_adapter');
++      jasmine2Adapter();
++
++      jasmineReporter.jasmineStarted();
++      jasmineReporter.specStarted({ fullName: 'test' });
++      jasmineReporter.specDone({ id: 1, fullName: 'test', status: 'failed', failedExpectations: [] });
++
++      sinon.assert.notCalled(emit);
++
++      jasmineReporter.jasmineDone();
++
++      expect(emit).to.have.been.calledOnce();
++      expect(emit).to.have.been.calledWith('all-test-results');
++    });
++
++    it('qunit adapter clears the queue when aborted', function() {
++      let hooks = {};
++
++      global.QUnit = {
++        config: { queue: [1, 2, 3] },
++        log: function(cb) { hooks.log = cb; },
++        testStart: function(cb) { hooks.testStart = cb; },
++        testDone: function(cb) { hooks.testDone = cb; },
++        done: function(cb) { hooks.done = cb; }
++      };
++      global.Testem = { aborted: true };
++
++      let qunitAdapter = require('../public/testem/qunit_adapter');
++      qunitAdapter();
++
++      hooks.testStart({ name: 'test' });
++
++      expect(global.QUnit.config.queue).to.be.empty();
++
++      hooks.done({});
++
++      expect(emit).to.have.been.calledOnce();
++      expect(emit).to.have.been.calledWith('all-test-results');
++    });
++  });
++});

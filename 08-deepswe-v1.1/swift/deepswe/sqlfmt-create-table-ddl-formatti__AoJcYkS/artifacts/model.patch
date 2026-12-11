@@ -1,0 +1,1175 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index d76fd0c..09b41bf 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
+ 
+ ## [Unreleased]
+ 
++### Features
++
++- sqlfmt now formats `create table` statements that define a column list (previously, these statements were passed through unchanged). The opening paren follows the table's name on the same line; every column definition and table-level constraint is printed on its own line; nested types and constraint argument lists are not split; and post-body clauses (like `partition by`, `cluster by`, and `options`) are printed as depth-zero keywords ([#262](https://github.com/tconbeer/sqlfmt/issues/262)).
++- sqlfmt now exposes a `sqlfmt.ddl` module, which contains a simple data model (`DdlTable`, `DdlColumn`, and `DdlTableConstraint`) for `create table` statements, and a `parse_ddl_table` function that parses that model from the lines of a parsed query.
++
+ ## [0.29.0] - 2026-01-12
+ 
+ ## Breaking changes
+diff --git a/README.md b/README.md
+index 2acb0eb..681970b 100755
+--- a/README.md
++++ b/README.md
+@@ -20,7 +20,7 @@ sqlfmt is not configurable, except for line length. It enforces a single style.
+ 
+ sqlfmt is not a linter. It does not parse your code into an AST; it just lexes it and tracks a small subset of tokens that impact formatting. This lets us "do one thing and do it well:" sqlfmt is very fast, and easier to maintain and extend than linters that need a full SQL grammar.
+ 
+-For now, sqlfmt only works on `select`, `delete`, `grant`, `revoke`, and `create function` statements (which is all you need if you use sqlfmt with a dbt project). It is being extended to additional DDL and DML. Visit [this tracking issue](https://github.com/tconbeer/sqlfmt/issues/262) for more information.
++For now, sqlfmt only works on `select`, `delete`, `grant`, `revoke`, `create function`, and `create table` statements (which is all you need if you use sqlfmt with a dbt project). It is being extended to additional DDL and DML. Visit [this tracking issue](https://github.com/tconbeer/sqlfmt/issues/262) for more information.
+ 
+ ## Documentation
+ 
+diff --git a/src/sqlfmt/actions.py b/src/sqlfmt/actions.py
+index 5833b35..49d11b1 100644
+--- a/src/sqlfmt/actions.py
++++ b/src/sqlfmt/actions.py
+@@ -4,7 +4,11 @@ from typing import TYPE_CHECKING, Callable, List, Optional
+ from jinja2 import Environment
+ 
+ from sqlfmt.comment import Comment
+-from sqlfmt.exception import SqlfmtBracketError, StopRulesetLexing
++from sqlfmt.exception import (
++    SqlfmtBracketError,
++    SqlfmtParsingError,
++    StopRulesetLexing,
++)
+ from sqlfmt.line import Line
+ from sqlfmt.node import Node, get_previous_token
+ from sqlfmt.rule import MAYBE_WHITESPACES, Rule
+@@ -198,6 +202,76 @@ def handle_ddl_as(
+         analyzer.pop_rules()
+ 
+ 
++CREATE_TABLE_UNSUPPORTED_TAIL = re.compile(
++    r"\s*[^\s(;]+(\s*\.\s*[^\s(;]+)*\s*(as|like|clone)\b",
++    re.IGNORECASE | re.DOTALL,
++)
++
++
++def handle_create_table(
++    analyzer: "Analyzer",
++    source_string: str,
++    match: re.Match,
++    new_ruleset: List["Rule"],
++    fallback_ruleset: Optional[List["Rule"]] = None,
++) -> None:
++    """
++    Handles "create table" statements.
++
++    If this is a top-level "create table" that defines a column list, we
++    lex the statement using the DDL ruleset. Statements that are out of
++    scope for the DDL parser (e.g., create table as select, create table
++    like, and create table clone) are lexed using the fallback ruleset
++    (unsupported DDL), which passes them through unchanged. We also fall
++    back to the fallback ruleset if the DDL ruleset cannot lex the
++    statement, so we never raise an error for DDL that we do not support.
++    """
++    node_count = len(analyzer.node_buffer)
++    comment_count = len(analyzer.comment_buffer)
++    token = Token.from_match(source_string, match, token_type=TokenType.NAME)
++    node = analyzer.node_manager.create_node(
++        token=token, previous_node=analyzer.previous_node
++    )
++    if node.depth[0] > 0:
++        # a create table statement nested in a query is just a name
++        analyzer.node_buffer.append(node)
++        analyzer.pos = token.epos
++        return
++
++    tail = source_string[match.span(1)[1] :]
++    if fallback_ruleset is not None and CREATE_TABLE_UNSUPPORTED_TAIL.match(tail):
++        lex_ruleset(analyzer, source_string, match, new_ruleset=fallback_ruleset)
++        return
++
++    start_pos = analyzer.pos
++    # we do not add a node for this match; the new ruleset matches the
++    # create table keyword itself (as a single token), so we need to
++    # rewind the position to the start of the match
++    analyzer.pos = token.spos
++    analyzer.push_rules(new_ruleset)
++    try:
++        analyzer.lex(source_string)
++    except (SqlfmtBracketError, SqlfmtParsingError):
++        # we could not parse this statement, so we lex it as unsupported DDL
++        # (which passes the statement through unchanged) instead of raising
++        # an error. Note that the analyzer pops its own rule stack when it
++        # lexes a semicolon, so we can only pop rules here if the stack is
++        # not empty
++        if analyzer.rule_stack:
++            analyzer.pop_rules()
++        assert fallback_ruleset is not None
++        analyzer.node_buffer = analyzer.node_buffer[:node_count]
++        analyzer.comment_buffer = analyzer.comment_buffer[:comment_count]
++        analyzer.pos = start_pos
++        lex_ruleset(analyzer, source_string, match, new_ruleset=fallback_ruleset)
++    else:
++        # the analyzer pops its own rule stack when it lexes a semicolon,
++        # so if the stack is not empty, the statement was not terminated
++        # by a semicolon and we need to restore the previous ruleset
++        if analyzer.rule_stack:
++            analyzer.pop_rules()
++
++
+ def handle_closing_angle_bracket(
+     analyzer: "Analyzer",
+     source_string: str,
+diff --git a/src/sqlfmt/ddl.py b/src/sqlfmt/ddl.py
+new file mode 100644
+index 0000000..e56acc5
+--- /dev/null
++++ b/src/sqlfmt/ddl.py
+@@ -0,0 +1,559 @@
++"""
++Support for CREATE TABLE DDL statements.
++
++This module contains a small data model for CREATE TABLE statements (DdlTable,
++DdlColumn, and DdlTableConstraint) and a parser that can extract that model
++from the Lines of a parsed Query.
++"""
++
++import re
++from dataclasses import dataclass, field
++from typing import List, NamedTuple, Optional, Tuple
++
++from sqlfmt.comment import Comment
++from sqlfmt.line import Line
++from sqlfmt.node import Node, get_previous_token
++from sqlfmt.node_manager import NodeManager
++from sqlfmt.splitter import LineSplitter
++from sqlfmt.tokens import TokenType
++
++# these keywords end the type expression of a column definition; anything
++# that follows one of these keywords is an inline column constraint
++INLINE_CONSTRAINT_KEYWORDS: Tuple[str, ...] = (
++    "not null",
++    "default",
++    "references",
++    "constraint",
++    "check",
++    "null",
++)
++
++# these keywords start a table-level constraint (a constraint that applies
++# to the whole table, and not just to a single column)
++TABLE_CONSTRAINT_KEYWORDS: Tuple[str, ...] = (
++    "primary key",
++    "foreign key",
++    "unique",
++    "check",
++    "constraint",
++    "exclude",
++)
++
++# any keyword that starts a clause that follows the table's column list
++POST_BODY_CLAUSE_KEYWORDS: Tuple[str, ...] = (
++    "as",
++    "like",
++    "clone",
++)
++
++CREATE_TABLE_KEYWORD_RE = re.compile(
++    r"create\s+(?:(?:or|replace)\s+)*table\s+"
++    # a "create table function" statement is a function, not a table
++    r"(?!function\b)(?:(?:if\s+not\s+exists)\s+)?",
++    re.IGNORECASE,
++)
++
++# a create table statement can be preceded by jinja tags (e.g., a dbt
++# config block), semicolons, and whitespace
++JINJA_TAG_RE = re.compile(r"\{\{[^{}]*\}\}|\{%[^{}]*%\}", re.DOTALL)
++
++# tokens that we skip when reconstructing the text of a statement
++SKIP_TOKEN_TYPES = (
++    TokenType.NEWLINE,
++    TokenType.COMMENT,
++    TokenType.COMMENT_START,
++    TokenType.COMMENT_END,
++    TokenType.FMT_OFF,
++    TokenType.FMT_ON,
++)
++
++
++@dataclass
++class DdlColumn:
++    """
++    A single column definition from a CREATE TABLE statement
++    """
++
++    name: str
++    type_name: str
++    has_inline_constraint: bool = False
++
++    def __str__(self) -> str:
++        if self.has_inline_constraint:
++            return f"{self.name} {self.type_name} <+constraint>"
++        else:
++            return f"{self.name} {self.type_name}"
++
++
++@dataclass
++class DdlTableConstraint:
++    """
++    A table-level constraint (e.g., primary key, foreign key) from a
++    CREATE TABLE statement
++    """
++
++    keyword: str
++
++    def __post_init__(self) -> None:
++        self.keyword = self.keyword.lower()
++
++    def __str__(self) -> str:
++        return self.keyword
++
++
++@dataclass
++class DdlTable:
++    """
++    A parsed CREATE TABLE statement
++    """
++
++    table_name: str
++    columns: List[DdlColumn]
++    table_constraints: List[DdlTableConstraint] = field(default_factory=list)
++
++    @property
++    def column_count(self) -> int:
++        return len(self.columns)
++
++    @property
++    def constraint_count(self) -> int:
++        return len(self.table_constraints)
++
++    @property
++    def constrained_columns(self) -> List[DdlColumn]:
++        return [column for column in self.columns if column.has_inline_constraint]
++
++    @property
++    def unconstrained_columns(self) -> List[DdlColumn]:
++        return [column for column in self.columns if not column.has_inline_constraint]
++
++    def __str__(self) -> str:
++        items = [str(column) for column in self.columns]
++        items.extend([str(constraint) for constraint in self.table_constraints])
++        body = ",\n".join([f"  {item}" for item in items])
++        return f"create table {self.table_name} (\n{body}\n)"
++
++
++class _LexToken(NamedTuple):
++    type: str
++    text: str
++    start: int
++    end: int
++
++
++_LEX_RE = re.compile(
++    r"\s+"
++    r"|--[^\n]*|/\*.*?\*/"
++    r"|'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|`(?:[^`]|``)*`"
++    r"|[A-Za-z_\u0080-\uffff][A-Za-z_0-9$\u0080-\uffff]*"
++    r"|\d+(?:\.\d+)?"
++    r"|.",
++    re.DOTALL,
++)
++
++_PUNCTUATION = frozenset("()[]{},;:.")
++
++
++def _lex(text: str) -> List[_LexToken]:
++    """
++    Very simple lexer, used to parse the text of a CREATE TABLE statement
++    """
++    tokens: List[_LexToken] = []
++    for match in _LEX_RE.finditer(text):
++        token_text = match.group()
++        start, end = match.span()
++        if token_text.isspace() or token_text.startswith(("--", "/*")):
++            continue
++        elif token_text[0] in "'\"`":
++            token_type = "string"
++        elif token_text[0].isalnum() or token_text[0] == "_":
++            token_type = "word"
++        elif token_text in _PUNCTUATION or len(token_text) == 1:
++            token_type = "punct"
++        else:
++            token_type = "other"
++        tokens.append(_LexToken(token_type, token_text, start, end))
++    return tokens
++
++
++def _match_keyword(
++    tokens: List[_LexToken], idx: int, keywords: Tuple[str, ...]
++) -> Optional[str]:
++    """
++    Returns the longest of keywords that starts at tokens[idx], if any
++    """
++    best: Optional[str] = None
++    for keyword in keywords:
++        keyword_words = keyword.split()
++        if len(keyword_words) != len(tokens[idx : idx + len(keyword_words)]):
++            continue
++        if all(
++            token.type == "word" and token.text.lower() == word
++            for token, word in zip(
++                tokens[idx : idx + len(keyword_words)], keyword_words
++            )
++        ):
++            if best is None or len(keyword) > len(best):
++                best = keyword
++    return best
++
++
++def _parse_column(item: str, tokens: List[_LexToken]) -> DdlColumn:
++    """
++    Parses a single item (a column definition) from the body of a
++    CREATE TABLE statement
++    """
++    name = tokens[0].text
++    end = len(item)
++    has_inline_constraint = False
++    depth = 0
++    for i, token in enumerate(tokens[1:], start=1):
++        if token.type == "punct":
++            if token.text in "([":
++                depth += 1
++            elif token.text in ")]":
++                depth -= 1
++        elif token.type == "word" and depth == 0:
++            keyword = _match_keyword(tokens, i, INLINE_CONSTRAINT_KEYWORDS)
++            if keyword is not None:
++                end = token.start
++                has_inline_constraint = True
++                break
++
++    type_name = _normalize_case(item[tokens[0].end : end].strip())
++    return DdlColumn(
++        name=name, type_name=type_name, has_inline_constraint=has_inline_constraint
++    )
++
++
++def _normalize_case(text: str) -> str:
++    """
++    Lowercases the words (and nothing else) in text
++    """
++
++    def _lower(match: re.Match) -> str:
++        return match.group().lower()
++
++    return re.sub(r"[A-Za-z_\u0080-\uffff][A-Za-z_0-9$\u0080-\uffff]*", _lower, text)
++
++
++def match_create_table_keyword(text: str) -> Optional[re.Match]:
++    """
++    Returns a match for the "create table" keyword at the start of text,
++    after any leading jinja tags, whitespace, and semicolons
++    """
++    pos = 0
++    while pos < len(text):
++        char = text[pos]
++        if char.isspace() or char == ";":
++            pos += 1
++            continue
++        tag = JINJA_TAG_RE.match(text, pos)
++        if not tag:
++            break
++        pos = tag.end()
++    return CREATE_TABLE_KEYWORD_RE.match(text, pos)
++
++
++def parse_ddl_table(lines: List[Line]) -> Optional[DdlTable]:
++    """
++    Parses a CREATE TABLE statement from a list of Lines (the Lines of a
++    parsed Query). Returns None if those Lines are not a CREATE TABLE
++    statement that defines a column list
++    """
++    text = statement_text(lines)
++    match = match_create_table_keyword(text)
++    if not match:
++        return None
++
++    tokens = _lex(text)
++    # find the first token that follows the create table keyword
++    idx = next(
++        (i for i, token in enumerate(tokens) if token.start >= match.end()),
++        len(tokens),
++    )
++    if idx >= len(tokens):
++        return None
++
++    # the table's name is everything between the keyword and the paren
++    # that starts the column list
++    depth = 0
++    body_open = body_start = body_end = -1
++    for i in range(idx, len(tokens)):
++        token = tokens[i]
++        if token.type != "punct":
++            if depth == 0 and token.text.lower() in POST_BODY_CLAUSE_KEYWORDS:
++                # this statement is not one that we can parse (e.g.,
++                # create table as select); out of scope
++                return None
++            continue
++        elif token.text == "(":
++            depth += 1
++            if depth == 1:
++                body_open = token.start
++                body_start = token.end
++            continue
++        elif token.text in ")]":
++            depth -= 1
++            if depth == 0:
++                body_end = token.start
++                break
++            continue
++        elif depth == 0 and token.text in ";,":
++            return None
++
++    if body_end == -1:
++        return None
++
++    table_name = text[tokens[idx].start : body_open].strip()
++    return _parse_body(text[body_start:body_end], table_name)
++
++
++def _parse_body(body: str, table_name: str) -> DdlTable:
++    """
++    Parses the contents of the parens that follow the table's name
++    """
++    columns: List[DdlColumn] = []
++    constraints: List[DdlTableConstraint] = []
++    for item in _split_body_items(body):
++        tokens = _lex(item)
++        if not tokens or tokens[0].type != "word":
++            continue
++        keyword = _match_keyword(tokens, 0, TABLE_CONSTRAINT_KEYWORDS)
++        if keyword is not None:
++            constraints.append(DdlTableConstraint(keyword=keyword))
++        else:
++            columns.append(_parse_column(item, tokens))
++
++    return DdlTable(
++        table_name=table_name,
++        columns=columns,
++        table_constraints=constraints,
++    )
++
++
++def _split_body_items(body: str) -> List[str]:
++    """
++    Splits the body of a CREATE TABLE statement on the commas that separate
++    column definitions and table-level constraints
++    """
++    items: List[str] = []
++    depth = 0
++    start = 0
++    for match in _LEX_RE.finditer(body):
++        token = match.group()
++        if depth == 0 and token == ",":
++            items.append(body[start : match.start()])
++            start = match.end()
++        elif token in "([":
++            depth += 1
++        elif token in ")]":
++            depth -= 1
++    items.append(body[start:])
++    return [item.strip() for item in items if item.strip()]
++
++
++def statement_text(lines: List[Line]) -> str:
++    """
++    Returns the original text of the statements in lines, without any
++    comments or newlines
++    """
++    parts: List[str] = []
++    for line in lines:
++        for node in line.nodes:
++            if node.token.type in SKIP_TOKEN_TYPES:
++                continue
++            parts.append(node.token.prefix)
++            parts.append(node.token.token)
++    return "".join(parts)
++
++
++def format_ddl_lines(lines: List[Line], node_manager: NodeManager) -> List[Line]:
++    """
++    Reformats the Lines of a create table query so that:
++    1. the opening paren follows the table's name on the same line
++    2. every item (column definition or table-level constraint) in the
++       table's column list is on its own line
++    3. the closing paren is on its own line at depth 0
++    """
++    nodes = [node for line in lines for node in line.nodes]
++    # the create table keyword opens a bracket, which would indent the
++    # column list twice; we remove that bracket so that the column list
++    # is indented once
++    keywords = [node for node in nodes if _is_create_table_keyword(node)]
++    for node in nodes:
++        for keyword in keywords:
++            if keyword in node.open_brackets:
++                node.open_brackets = [
++                    bracket for bracket in node.open_brackets if bracket is not keyword
++                ]
++
++    split_lines = split_ddl_items(lines, node_manager)
++    return _recombine_ddl_lines(split_lines, node_manager)
++
++
++def split_ddl_items(lines: List[Line], node_manager: NodeManager) -> List[Line]:
++    """
++    Splits every Line of a create table query at every change of depth
++    """
++    new_lines: List[Line] = []
++    for line in lines:
++        new_lines.extend(LineSplitter(node_manager).maybe_split(line))
++    return new_lines
++
++
++def _recombine_ddl_lines(lines: List[Line], node_manager: NodeManager) -> List[Line]:
++    """
++    Combines the Nodes of the passed Lines into new Lines, splitting the
++    Lines of a create table query into one line per item in the table's
++    column list
++    """
++    new_lines: List[Line] = []
++    cur_nodes: List[Node] = []
++    cur_comments: List[Comment] = []
++    # region tracks where we are in the query; we use a simple bracket-depth
++    # counter (that ignores unterminated keywords) to find the end of the
++    # table's column list
++    region = "before"
++    depth = 0
++    body_paren: Optional[Node] = None
++    prev_node: Optional[Node] = None
++
++    def flush() -> None:
++        nonlocal cur_nodes, cur_comments
++        if cur_nodes:
++            line = Line.from_nodes(
++                previous_node=cur_nodes[0].previous_node,
++                nodes=cur_nodes,
++                comments=cur_comments,
++            )
++            node_manager.append_newline(line)
++            new_lines.append(line)
++        cur_nodes = []
++        cur_comments = []
++
++    for line in lines:
++        content = [node for node in line.nodes if not node.is_newline]
++        if not content or line.formatting_disabled:
++            # blank lines and lines with formatting disabled cannot be
++            # combined with any other line
++            flush()
++            new_lines.append(line)
++            continue
++
++        for i, node in enumerate(content):
++            if node.token.type is TokenType.BRACKET_CLOSE:
++                depth -= 1
++            starts_new_line = bool(cur_nodes) and _ddl_breaks_before(
++                node, region, depth, body_paren, prev_node
++            )
++
++            if i == 0:
++                # the comments on this line belong to the line that we
++                # are adding these nodes to
++                if starts_new_line:
++                    flush()
++                    cur_comments = list(line.comments)
++                else:
++                    cur_comments.extend(line.comments)
++            elif starts_new_line:
++                flush()
++
++            if (
++                region == "body"
++                and starts_new_line
++                and depth == 1
++                and body_paren is not None
++            ):
++                # every item in the column list is printed at the same
++                # depth, even if it contains nested keywords, like
++                # "primary key", that increase the depth of their contents
++                node.open_brackets = [*body_paren.open_brackets, body_paren]
++
++            cur_nodes.append(node)
++
++            # update the region we are formatting; then update the depth
++            # counter and the previous node
++            if _is_create_table_keyword(node):
++                region = "before"
++                body_paren = None
++            elif region == "before":
++                if (
++                    node.token.type is TokenType.BRACKET_OPEN
++                    and depth == 0
++                    and _is_body_paren(node, prev_node)
++                ):
++                    region = "body"
++                    body_paren = node
++                    # the paren that starts the column list always follows
++                    # the name of the table, with a single space
++                    node.prefix = " "
++            elif (
++                region == "body"
++                and node.token.type is TokenType.BRACKET_CLOSE
++                and depth == 0
++            ):
++                region = "after"
++                body_paren = None
++            if node.token.type is TokenType.BRACKET_OPEN:
++                depth += 1
++
++            prev_node = node
++
++    flush()
++
++    return new_lines
++
++
++def _is_create_table_keyword(node: Node) -> bool:
++    """
++    True if this node is the "create table" keyword of a create table
++    statement
++    """
++    return (
++        node.is_unterm_keyword
++        and node.value.startswith("create")
++        and "table" in node.value
++    )
++
++
++def _is_body_paren(node: Node, previous_node: Optional[Node]) -> bool:
++    """
++    True if this opening paren is immediately preceded by the name of a
++    table (and is not, e.g., a function call in a type)
++    """
++    if previous_node is None:
++        return False
++    prev_token, _ = get_previous_token(previous_node)
++    return prev_token is not None and prev_token.type in (
++        TokenType.NAME,
++        TokenType.QUOTED_NAME,
++        TokenType.JINJA_EXPRESSION,
++    )
++
++
++def _ddl_breaks_before(
++    node: Node,
++    region: str,
++    depth: int,
++    body_paren: Optional[Node],
++    previous_node: Optional[Node],
++) -> bool:
++    """
++    True if a newline should be printed before this node
++    """
++    if region != "body":
++        # a new clause (or a new statement) always starts a new line, as
++        # does anything that terminates the current query, or that starts
++        # or ends a jinja block
++        return depth == 0 and (
++            node.is_unterm_keyword or node.divides_queries or node.is_jinja_statement
++        )
++    elif depth == 0:
++        # this node closes the table's column list
++        return True
++    elif depth == 1 and previous_node is not None:
++        # every item in the column list starts a new line
++        return previous_node is body_paren or previous_node.is_comma
++    else:
++        return False
+diff --git a/src/sqlfmt/query_formatter.py b/src/sqlfmt/query_formatter.py
+index 443b6ec..7a8ea68 100644
+--- a/src/sqlfmt/query_formatter.py
++++ b/src/sqlfmt/query_formatter.py
+@@ -1,6 +1,7 @@
+ from dataclasses import dataclass
+ from typing import List, Optional
+ 
++from sqlfmt.ddl import format_ddl_lines, parse_ddl_table
+ from sqlfmt.jinjafmt import JinjaFormatter
+ from sqlfmt.line import Line
+ from sqlfmt.merger import LineMerger
+@@ -49,6 +50,26 @@ class QueryFormatter:
+         lines = merger.maybe_merge_lines(lines)
+         return lines
+ 
++    @staticmethod
++    def _is_ddl_query(lines: List[Line]) -> bool:
++        """
++        True if this query is a create table statement that we can format
++        """
++        for line in lines:
++            for node in line.nodes:
++                if node.is_unterm_keyword and node.value.startswith("create"):
++                    return parse_ddl_table(lines) is not None
++        return False
++
++    def _format_ddl_lines(self, lines: List[Line]) -> List[Line]:
++        """
++        Reformat the lines of a create table statement, so that each item in
++        the table's column list is printed on its own line, and everything
++        else (nested types, constraint argument lists) stays on a single line
++        """
++        node_manager = NodeManager(self.mode.dialect.case_sensitive_names)
++        return format_ddl_lines(lines, node_manager)
++
+     def _dedent_jinja_blocks(self, lines: List[Line]) -> List[Line]:
+         """
+         Jinja block tags, like {% if foo %} and {% endif %}, shouldn't
+@@ -107,13 +128,23 @@ class QueryFormatter:
+         """
+         lines = raw_query.lines
+ 
+-        pipeline = [
+-            self._split_lines,
+-            self._format_jinja,
+-            self._dedent_jinja_blocks,
+-            self._merge_lines,
+-            self._remove_extra_blank_lines,
+-        ]
++        if self._is_ddl_query(lines):
++            # create table statements have a very specific layout, so we
++            # split (and do not merge) their lines ourselves
++            pipeline = [
++                self._format_jinja,
++                self._dedent_jinja_blocks,
++                self._format_ddl_lines,
++                self._remove_extra_blank_lines,
++            ]
++        else:
++            pipeline = [
++                self._split_lines,
++                self._format_jinja,
++                self._dedent_jinja_blocks,
++                self._merge_lines,
++                self._remove_extra_blank_lines,
++            ]
+ 
+         for transform in pipeline:
+             lines = transform(lines)
+diff --git a/src/sqlfmt/rules/__init__.py b/src/sqlfmt/rules/__init__.py
+index a5c9ac1..c5169fe 100644
+--- a/src/sqlfmt/rules/__init__.py
++++ b/src/sqlfmt/rules/__init__.py
+@@ -13,6 +13,7 @@ from sqlfmt.rules.common import (
+     group,
+ )
+ from sqlfmt.rules.core import CORE as CORE
++from sqlfmt.rules.ddl import DDL as DDL
+ from sqlfmt.rules.function import FUNCTION as FUNCTION
+ from sqlfmt.rules.grant import GRANT as GRANT
+ from sqlfmt.rules.jinja import JINJA as JINJA  # noqa
+@@ -309,6 +310,17 @@ MAIN = [
+             ),
+         ),
+     ),
++    Rule(
++        name="create_table",
++        priority=2021,
++        pattern=group(r"create(\s+or\s+replace)?\s+table(\s+if\s+not\s+exists)?")
++        + group(r"\W", r"$"),
++        action=partial(
++            actions.handle_create_table,
++            new_ruleset=DDL,
++            fallback_ruleset=UNSUPPORTED,
++        ),
++    ),
+     Rule(
+         name="create_warehouse",
+         priority=2030,
+diff --git a/src/sqlfmt/rules/ddl.py b/src/sqlfmt/rules/ddl.py
+new file mode 100644
+index 0000000..1b012fd
+--- /dev/null
++++ b/src/sqlfmt/rules/ddl.py
+@@ -0,0 +1,129 @@
++from functools import partial
++
++from sqlfmt import actions
++from sqlfmt.rule import Rule
++from sqlfmt.rules.common import group
++from sqlfmt.rules.core import CORE
++from sqlfmt.tokens import TokenType
++
++# these are the keywords that can start a column constraint (e.g.,
++# "my_col int not null") or a table-level constraint (e.g.,
++# "primary key (my_col)") or a clause that follows the table's
++# column list (e.g., "partition by date(my_col)")
++DDL_KEYWORD = (
++    # inline and table-level constraints
++    r"primary\s+key",
++    r"foreign\s+key",
++    r"unique(\s+key)?",
++    r"constraint",
++    r"check",
++    r"references",
++    r"not\s+null",
++    r"null",
++    r"default",
++    r"collate",
++    r"deferrable",
++    r"not\s+deferrable",
++    r"initially\s+(deferred|immediate)",
++    r"not\s+initially\s+deferred",
++    r"generated\s+(always|by\s+default)\s+as",
++    r"identity",
++    r"on\s+update\s+(cascade|restrict|no\s+action|set\s+null|set\s+default)",
++    r"autoincrement",
++    r"encode",
++    r"encoding",
++    r"compressed",
++    r"sortkey",
++    r"distkey",
++    r"composite",
++    r"distributed\s+on",
++    r"distributed\s+by",
++    r"clustered\s+by",
++    r"localized",
++    # clauses that follow the column list
++    r"partition\s+by",
++    r"partitioned\s+by",
++    r"cluster\s+by",
++    r"bucket\s+by",
++    r"order\s+by",
++    r"options",
++    r"comment",
++    r"with",
++    r"without",
++    r"location",
++    r"row\s+format",
++    r"stored\s+as",
++    r"tblproperties",
++    r"using",
++    r"as",
++    r"like",
++    r"clone",
++    r"cascade",
++    r"restrict",
++)
++
++DDL = [
++    *CORE,
++    Rule(
++        name="create_table",
++        priority=1050,
++        pattern=group(r"create(\s+or\s+replace)?\s+table(\s+if\s+not\s+exists)?")
++        + group(r"\W", r"$"),
++        action=partial(actions.add_node_to_buffer, token_type=TokenType.UNTERM_KEYWORD),
++    ),
++    Rule(
++        # constraints and clauses that are treated like keywords: they are
++        # always lowercased and always separated from adjacent tokens
++        # by a single space
++        name="ddl_keyword",
++        priority=1100,
++        pattern=group(*DDL_KEYWORD) + group(r"\W", r"$"),
++        action=partial(
++            actions.handle_reserved_keyword,
++            action=partial(
++                actions.add_node_to_buffer, token_type=TokenType.UNTERM_KEYWORD
++            ),
++        ),
++    ),
++    Rule(
++        name="word_operator",
++        priority=1150,
++        pattern=group(
++            r"as",
++            r"in",
++            r"interval",
++            r"is(\s+not)?",
++            r"(not\s+)?between",
++            r"(not\s+)?like",
++            r"(not\s+)?in",
++            r"some",
++            r"exists",
++            r"(not\s+)?regexp",
++            r"(not\s+)?rlike",
++        )
++        + group(r"\W", r"$"),
++        action=partial(
++            actions.handle_reserved_keyword,
++            action=partial(
++                actions.add_node_to_buffer, token_type=TokenType.WORD_OPERATOR
++            ),
++        ),
++    ),
++    Rule(
++        # used by expressions in check constraints and default values
++        name="boolean_operator",
++        priority=1200,
++        pattern=group(
++            r"and",
++            r"or",
++            r"not",
++        )
++        + group(r"\W", r"$"),
++        action=partial(
++            actions.handle_reserved_keyword,
++            action=partial(
++                actions.add_node_to_buffer, token_type=TokenType.BOOLEAN_OPERATOR
++            ),
++        ),
++    ),
++]
+diff --git a/tests/data/preformatted/400_create_table.sql b/tests/data/preformatted/400_create_table.sql
+index c4802fb..d2076ff 100644
+--- a/tests/data/preformatted/400_create_table.sql
++++ b/tests/data/preformatted/400_create_table.sql
+@@ -1,8 +1,9 @@
+-CREATE TABLE films (
+-    code        char(5) CONSTRAINT firstkey PRIMARY KEY,
+-    title       varchar(40) NOT NULL,
+-    did         integer NOT NULL,
+-    date_prod   date,
+-    kind        varchar(10),
+-    len         interval hour to minute
+-);
++create table films (
++    code char(5) constraint firstkey primary key,
++    title varchar(40) not null,
++    did integer not null,
++    date_prod date,
++    kind varchar(10),
++    len interval hour to minute
++)
++;
+diff --git a/tests/data/unformatted/413_create_table.sql b/tests/data/unformatted/413_create_table.sql
+new file mode 100644
+index 0000000..a28cb71
+--- /dev/null
++++ b/tests/data/unformatted/413_create_table.sql
+@@ -0,0 +1,34 @@
++CREATE TABLE IF NOT EXISTS my_dataset.MyTable (
++  user_id INT64 NOT NULL,
++    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP(),
++  payload ARRAY<STRUCT<id INT64, tags ARRAY<STRING>>>,
++  parent_id INT64 REFERENCES other_table (user_id),
++  status STRING CHECK (status IN ('new', 'old')),
++  PRIMARY KEY (user_id),
++  FOREIGN KEY (parent_id) REFERENCES Other_Table (user_id),
++  UNIQUE (created_at),
++  CONSTRAINT valid_status CHECK (status IS NOT NULL)
++)
++PARTITION BY DATE(created_at)
++CLUSTER BY status
++OPTIONS(description="a table");
++
++create table foo as select 1;
++)))))__SQLFMT_OUTPUT__(((((
++create table if not exists my_dataset.mytable (
++    user_id int64 not null,
++    created_at timestamp default current_timestamp(),
++    payload array<struct<id int64, tags array<string>>>,
++    parent_id int64 references other_table(user_id),
++    status string check (status in ('new', 'old')),
++    primary key (user_id),
++    foreign key (parent_id) references other_table(user_id),
++    unique (created_at),
++    constraint valid_status check (status is not null)
++)
++partition by date(created_at)
++cluster by status
++options (description = "a table")
++;
++
++create table foo as select 1;
+diff --git a/tests/functional_tests/test_general_formatting.py b/tests/functional_tests/test_general_formatting.py
+index 5be0c0f..8884354 100644
+--- a/tests/functional_tests/test_general_formatting.py
++++ b/tests/functional_tests/test_general_formatting.py
+@@ -95,6 +95,7 @@ from tests.util import check_formatting, read_test_data
+         "unformatted/410_create_warehouse.sql",
+         "unformatted/411_create_clone.sql",
+         "unformatted/412_pragma.sql",
++        "unformatted/413_create_table.sql",
+         "unformatted/900_create_view.sql",
+         "unformatted/999_unsupported_ddl.sql",
+     ],
+diff --git a/tests/unit_tests/test_actions.py b/tests/unit_tests/test_actions.py
+index 4fa3cf5..93e9e16 100644
+--- a/tests/unit_tests/test_actions.py
++++ b/tests/unit_tests/test_actions.py
+@@ -459,9 +459,9 @@ def test_handle_jinja_call_block(default_analyzer: Analyzer) -> None:
+ 
+ def test_handle_unsupported_ddl(default_analyzer: Analyzer) -> None:
+     source_string = """
+-    create table foo (bar int);
++    create view foo as select 1;
+     select create, insert from baz;
+-    create table bar (foo int);
++    create view bar as select 2;
+     """
+     query = default_analyzer.parse_query(source_string=source_string.lstrip())
+     assert len(query.lines) == 3
+diff --git a/tests/unit_tests/test_ddl.py b/tests/unit_tests/test_ddl.py
+new file mode 100644
+index 0000000..93d526a
+--- /dev/null
++++ b/tests/unit_tests/test_ddl.py
+@@ -0,0 +1,156 @@
++import pytest
++
++from sqlfmt.analyzer import Analyzer
++from sqlfmt.ddl import DdlColumn, DdlTable, DdlTableConstraint, parse_ddl_table
++from sqlfmt.mode import Mode
++
++
++@pytest.fixture
++def ddl_analyzer() -> Analyzer:
++    return Mode().dialect.initialize_analyzer(Mode().line_length)
++
++
++@pytest.fixture
++def parse(ddl_analyzer: Analyzer):
++    def _parse(source: str):
++        query = ddl_analyzer.parse_query(source_string=source)
++        return parse_ddl_table(query.lines)
++
++    return _parse
++
++
++def test_ddl_column_defaults() -> None:
++    column = DdlColumn(name="foo", type_name="int")
++    assert column.has_inline_constraint is False
++    assert str(column) == "foo int"
++    assert str(
++        DdlColumn(name="foo", type_name="int", has_inline_constraint=True)
++    ).endswith("<+constraint>")
++
++
++def test_ddl_column_equality() -> None:
++    assert DdlColumn(name="foo", type_name="int") == DdlColumn(
++        name="foo", type_name="int", has_inline_constraint=False
++    )
++    assert DdlColumn(name="foo", type_name="int") != DdlColumn(
++        name="foo", type_name="int", has_inline_constraint=True
++    )
++
++
++def test_ddl_table_constraint_is_lowercased() -> None:
++    assert DdlTableConstraint(keyword="PRIMARY KEY") == DdlTableConstraint(
++        keyword="primary key"
++    )
++
++
++def test_parse_columns(parse) -> None:
++    table = parse("create table foo (id int, ts timestamp);")
++    assert table == DdlTable(
++        table_name="foo",
++        columns=[
++            DdlColumn(name="id", type_name="int"),
++            DdlColumn(name="ts", type_name="timestamp"),
++        ],
++    )
++    assert table.column_count == 2
++    assert table.constraint_count == 0
++    assert table.constrained_columns == []
++    assert table.unconstrained_columns == table.columns
++
++
++def test_parse_inline_constraints(parse) -> None:
++    table = parse("""
++        create table foo (
++            id int not null,
++            name varchar(100) default 'abc',
++            bar_id int references other (id),
++            baz int constraint c check (baz > 0),
++            qux int null
++        );
++        """)
++    assert table.column_count == 5
++    assert [column.has_inline_constraint for column in table.columns] == [
++        True,
++        True,
++        True,
++        True,
++        True,
++    ]
++    assert table.columns[1].type_name == "varchar(100)"
++    assert table.constraint_count == 0
++
++
++def test_parse_table_constraints(parse) -> None:
++    table = parse("""
++        create table foo (
++            id int,
++            other_id int,
++            primary key (id),
++            foreign key (other_id) references bar (id),
++            unique (id),
++            check (id > 0),
++            constraint my_constraint check (id < 10)
++        );
++        """)
++    assert table.constraint_count == 5
++    assert table.table_constraints == [
++        DdlTableConstraint(keyword="primary key"),
++        DdlTableConstraint(keyword="foreign key"),
++        DdlTableConstraint(keyword="unique"),
++        DdlTableConstraint(keyword="check"),
++        DdlTableConstraint(keyword="constraint"),
++    ]
++    assert [column.name for column in table.constrained_columns] == []
++    assert [column.name for column in table.unconstrained_columns] == [
++        "id",
++        "other_id",
++    ]
++
++
++def test_parse_if_not_exists_and_qualified_name(parse) -> None:
++    table = parse("create table if not exists my_schema.my_table (x int);")
++    assert table.table_name == "my_schema.my_table"
++    assert table.column_count == 1
++
++
++def test_parse_unformatted_is_the_same(parse) -> None:
++    source = """
++        create table if not exists foo (
++            id        int,
++            ts        timestamp default current_timestamp() not null,
++            primary key (id)
++        );"""
++    unformatted = (
++        "create table if not exists foo (id int, ts timestamp default "
++        "current_timestamp() not null, primary key (id));"
++    )
++    assert parse(source) == parse(unformatted)
++    table = parse(unformatted)
++    assert table.columns[0] == DdlColumn(name="id", type_name="int")
++    # the type expression ends at the first inline constraint keyword
++    assert table.columns[1] == DdlColumn(
++        name="ts",
++        type_name="timestamp",
++        has_inline_constraint=True,
++    )
++    assert table.table_constraints == [DdlTableConstraint(keyword="primary key")]
++
++
++def test_type_name_preserves_inter_token_spacing(parse) -> None:
++    table = parse("create table foo (id    INT, x    numeric(10,    2));")
++    assert table.columns[0].type_name == "int"
++    assert table.columns[1].type_name == "numeric(10,    2)"
++
++
++@pytest.mark.parametrize(
++    "source",
++    [
++        "select 1",
++        "insert into foo values (1)",
++        "create table foo as select 1",
++        "create table foo like bar",
++        "create function foo () returns int as 'select 1'",
++    ],
++)
++def test_parse_returns_none(parse, source: str) -> None:
++    assert parse(source) is None

@@ -1,0 +1,2088 @@
+diff --git a/pkg/cmd/get_manifest.go b/pkg/cmd/get_manifest.go
+index 253b011c..27d7503b 100644
+--- a/pkg/cmd/get_manifest.go
++++ b/pkg/cmd/get_manifest.go
+@@ -34,6 +34,9 @@ This command fetches the generated manifest for a given release.
+ A manifest is a YAML-encoded representation of the Kubernetes resources that
+ were generated from this release's chart(s). If a chart is dependent on other
+ charts, those resources will also be included in the manifest.
++
++The resources and the hooks of the release are written as a single manifest
++stream ordered by the path of the template each document was rendered from.
+ `
+ 
+ func newGetManifestCmd(cfg *action.Configuration, out io.Writer) *cobra.Command {
+@@ -59,7 +62,9 @@ func newGetManifestCmd(cfg *action.Configuration, out io.Writer) *cobra.Command
+ 			if err != nil {
+ 				return err
+ 			}
+-			fmt.Fprintln(out, rac.Manifest())
++			// Emit the release resources and hooks as a single, unified manifest
++			// stream ordered by source path.
++			fmt.Fprint(out, unifiedManifestStream(rac.Manifest(), hookManifests(rac.Hooks())))
+ 			return nil
+ 		},
+ 	}
+diff --git a/pkg/cmd/get_manifest_test.go b/pkg/cmd/get_manifest_test.go
+index cfb5215b..1f3858af 100644
+--- a/pkg/cmd/get_manifest_test.go
++++ b/pkg/cmd/get_manifest_test.go
+@@ -17,8 +17,11 @@ limitations under the License.
+ package cmd
+ 
+ import (
++	"strings"
+ 	"testing"
+ 
++	"github.com/stretchr/testify/require"
++
+ 	release "helm.sh/helm/v4/pkg/release/v1"
+ )
+ 
+@@ -49,3 +52,40 @@ func TestGetManifestFileCompletion(t *testing.T) {
+ 	checkFileCompletion(t, "get manifest", false)
+ 	checkFileCompletion(t, "get manifest myrelease", false)
+ }
++
++// TestGetManifestUnifiedStream verifies that `helm get manifest` emits the
++// resources and the hooks of a release as a single stream ordered by source
++// path, with hooks placed before the resources of the same source.
++func TestGetManifestUnifiedStream(t *testing.T) {
++	defer resetEnv()()
++
++	store := storageFixture()
++	rel := release.Mock(&release.MockReleaseOptions{Name: "juno"})
++	rel.Manifest = "---\n# Source: chart/templates/z.yaml\nkind: Z\n" +
++		"---\n# Source: chart/templates/a.yaml\nkind: A\n"
++	rel.Hooks = []*release.Hook{
++		{
++			Name:     "hook",
++			Kind:     "ConfigMap",
++			Path:     "chart/templates/a.yaml",
++			Manifest: "kind: Hook",
++			Events:   []release.HookEvent{release.HookPreInstall},
++		},
++	}
++	require.NoError(t, store.Create(rel))
++
++	_, out, err := executeActionCommandC(store, "get manifest juno")
++	require.NoError(t, err)
++	require.Equal(t, strings.Join([]string{
++		"---",
++		"# Source: chart/templates/a.yaml",
++		"kind: Hook",
++		"---",
++		"# Source: chart/templates/a.yaml",
++		"kind: A",
++		"---",
++		"# Source: chart/templates/z.yaml",
++		"kind: Z",
++		"",
++	}, "\n"), out)
++}
+diff --git a/pkg/cmd/install_test.go b/pkg/cmd/install_test.go
+index 8d3435e0..f9d8eda5 100644
+--- a/pkg/cmd/install_test.go
++++ b/pkg/cmd/install_test.go
+@@ -268,6 +268,13 @@ func TestInstall(t *testing.T) {
+ 			cmd:    "install secrets testdata/testcharts/chart-with-secret --dry-run --hide-secret",
+ 			golden: "output/install-dry-run-with-secret-hidden.txt",
+ 		},
++		{
++			// Hooks are part of the unified manifest stream and are ordered by
++			// source path, together with the resources.
++			name:   "dry-run outputs a single manifest section including hooks",
++			cmd:    "install objects testdata/testcharts/object-order --dry-run",
++			golden: "output/install-dry-run-object-order.txt",
++		},
+ 		{
+ 			name:      "hide-secret error without dry-run",
+ 			cmd:       "install secrets testdata/testcharts/chart-with-secret --hide-secret",
+diff --git a/pkg/cmd/manifest_stream.go b/pkg/cmd/manifest_stream.go
+new file mode 100644
+index 00000000..bbb03639
+--- /dev/null
++++ b/pkg/cmd/manifest_stream.go
+@@ -0,0 +1,180 @@
++/*
++Copyright The Helm Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package cmd
++
++import (
++	"fmt"
++	"io"
++	"regexp"
++	"sort"
++	"strings"
++
++	"helm.sh/helm/v4/pkg/release"
++	releasev1 "helm.sh/helm/v4/pkg/release/v1"
++	releaseutil "helm.sh/helm/v4/pkg/release/v1/util"
++)
++
++// sourceCommentRegex matches the "# Source: <path>" comment Helm adds at the
++// top of every rendered document. The captured group is the source path of the
++// document, relative to the chart it was rendered from.
++var sourceCommentRegex = regexp.MustCompile(`^#\s*Source:\s*(.*?)\s*$`)
++
++// manifestEntry is a single YAML document of a release manifest stream.
++type manifestEntry struct {
++	// source is the path, relative to the chart, of the template the document
++	// was rendered from. It may be empty when the document does not carry a
++	// "# Source:" comment.
++	source string
++	// content is the document itself, without the document separator and
++	// without the "# Source:" comment.
++	content string
++	// isHook reports whether the document originates from a hook.
++	isHook bool
++	// order preserves the position of the document in the input stream so that
++	// documents rendered from the same template keep their relative order.
++	order int
++}
++
++// manifestHook is a hook of a release, reduced to the information needed to
++// emit it as part of a manifest stream.
++type manifestHook struct {
++	path     string
++	manifest string
++}
++
++// hookManifests converts release hooks into the reduced form used to build a
++// unified manifest stream. Hooks that cannot be read are skipped.
++func hookManifests(hooks []release.Hook) []manifestHook {
++	manifests := make([]manifestHook, 0, len(hooks))
++	for _, h := range hooks {
++		hac, err := release.NewHookAccessor(h)
++		if err != nil {
++			continue
++		}
++		manifests = append(manifests, manifestHook{
++			path:     hac.Path(),
++			manifest: hac.Manifest(),
++		})
++	}
++	return manifests
++}
++
++// splitManifestEntries splits a manifest stream into its individual documents,
++// keeping the order in which the documents appear in the stream.
++func splitManifestEntries(stream string) []manifestEntry {
++	split := releaseutil.SplitManifests(stream)
++
++	keys := make([]string, 0, len(split))
++	for key := range split {
++		keys = append(keys, key)
++	}
++	sort.Sort(releaseutil.BySplitManifestsOrder(keys))
++
++	entries := make([]manifestEntry, 0, len(keys))
++	for _, key := range keys {
++		content := split[key]
++		source := ""
++
++		if lines := strings.SplitN(content, "\n", 2); len(lines) > 0 {
++			if match := sourceCommentRegex.FindStringSubmatch(lines[0]); match != nil {
++				source = match[1]
++				if len(lines) > 1 {
++					content = lines[1]
++				} else {
++					content = ""
++				}
++			}
++		}
++
++		entries = append(entries, manifestEntry{
++			source:  source,
++			content: content,
++			order:   len(entries),
++		})
++	}
++	return entries
++}
++
++// sortManifestEntries sorts manifest documents so that they form a stable and
++// reproducible stream:
++//
++//   - documents are ordered by their source path, lexicographically
++//   - documents rendered from the same template keep their rendered order
++//   - when a template renders both hooks and resources, hooks come first
++func sortManifestEntries(entries []manifestEntry) {
++	sort.SliceStable(entries, func(i, j int) bool {
++		a, b := entries[i], entries[j]
++		if a.source != b.source {
++			return a.source < b.source
++		}
++		if a.isHook != b.isHook {
++			return a.isHook
++		}
++		return a.order < b.order
++	})
++}
++
++// releaseManifestEntries merges the resources and the hooks of a release into
++// a single, ordered list of manifest entries.
++func releaseManifestEntries(manifest string, hooks []manifestHook) []manifestEntry {
++	entries := splitManifestEntries(manifest)
++	for _, hook := range hooks {
++		entries = append(entries, manifestEntry{
++			source:  hook.path,
++			content: hook.manifest,
++			isHook:  true,
++			order:   len(entries),
++		})
++	}
++	sortManifestEntries(entries)
++	return entries
++}
++
++// writeManifestEntries writes manifest entries as a YAML stream to w.
++func writeManifestEntries(w io.Writer, entries []manifestEntry) {
++	for _, entry := range entries {
++		_, _ = fmt.Fprintln(w, "---")
++		if entry.source != "" {
++			_, _ = fmt.Fprintf(w, "# Source: %s\n", entry.source)
++		}
++		_, _ = fmt.Fprintf(w, "%s\n", strings.TrimRight(entry.content, "\n"))
++	}
++}
++
++// unifiedManifestStream merges the resources and the hooks of a release into a
++// single manifest stream, ordered by source path.
++func unifiedManifestStream(manifest string, hooks []manifestHook) string {
++	var b strings.Builder
++	writeManifestEntries(&b, releaseManifestEntries(manifest, hooks))
++	return b.String()
++}
++
++// v1HookManifests converts v1 release hooks into the reduced form used to build
++// a unified manifest stream.
++func v1HookManifests(hooks []*releasev1.Hook) []manifestHook {
++	manifests := make([]manifestHook, 0, len(hooks))
++	for _, h := range hooks {
++		if h == nil {
++			continue
++		}
++		manifests = append(manifests, manifestHook{
++			path:     h.Path,
++			manifest: h.Manifest,
++		})
++	}
++	return manifests
++}
+diff --git a/pkg/cmd/manifest_stream_test.go b/pkg/cmd/manifest_stream_test.go
+new file mode 100644
+index 00000000..b80fe953
+--- /dev/null
++++ b/pkg/cmd/manifest_stream_test.go
+@@ -0,0 +1,100 @@
++/*
++Copyright The Helm Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package cmd
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestUnifiedManifestStream(t *testing.T) {
++	t.Parallel()
++
++	tests := []struct {
++		name     string
++		manifest string
++		hooks    []manifestHook
++		expect   string
++	}{
++		{
++			name:     "documents are ordered by source path",
++			manifest: "---\n# Source: chart/templates/b.yaml\nkind: B\n---\n# Source: chart/templates/a.yaml\nkind: A\n",
++			expect:   "---\n# Source: chart/templates/a.yaml\nkind: A\n---\n# Source: chart/templates/b.yaml\nkind: B\n",
++		},
++		{
++			name:     "documents of a single source keep their order",
++			manifest: "---\n# Source: chart/templates/a.yaml\n# first\n---\n# Source: chart/templates/a.yaml\n# second\n---\n# Source: chart/templates/a.yaml\n# third\n",
++			expect:   "---\n# Source: chart/templates/a.yaml\n# first\n---\n# Source: chart/templates/a.yaml\n# second\n---\n# Source: chart/templates/a.yaml\n# third\n",
++		},
++		{
++			name:     "hooks are part of the stream and sorted by source",
++			manifest: "---\n# Source: chart/templates/a.yaml\nkind: A\n",
++			hooks: []manifestHook{
++				{path: "chart/templates/c-hook.yaml", manifest: "kind: Hook\n"},
++				{path: "chart/templates/b-hook.yaml", manifest: "kind: Hook\n"},
++			},
++			expect: "---\n# Source: chart/templates/a.yaml\nkind: A\n---\n# Source: chart/templates/b-hook.yaml\nkind: Hook\n---\n# Source: chart/templates/c-hook.yaml\nkind: Hook\n",
++		},
++		{
++			name: "hooks of a source are placed before the resources of that source",
++			hooks: []manifestHook{
++				{path: "chart/templates/a.yaml", manifest: "kind: Hook\n"},
++			},
++			manifest: "---\n# Source: chart/templates/a.yaml\nkind: Resource\n",
++			expect:   "---\n# Source: chart/templates/a.yaml\nkind: Hook\n---\n# Source: chart/templates/a.yaml\nkind: Resource\n",
++		},
++		{
++			name:     "documents without a source are kept as-is and come first",
++			manifest: "kind: NoSource\n",
++			expect:   "---\nkind: NoSource\n",
++		},
++		{
++			name:   "an empty release produces an empty stream",
++			expect: "",
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			t.Parallel()
++			require.Equal(t, tt.expect, unifiedManifestStream(tt.manifest, tt.hooks))
++		})
++	}
++}
++
++func TestFilterManifestEntries(t *testing.T) {
++	t.Parallel()
++
++	entries := releaseManifestEntries("---\n# Source: chart/templates/a.yaml\nkind: A\n---\n# Source: chart/templates/subdir/b.yaml\nkind: B\n", nil)
++
++	selected, err := filterManifestEntries(entries, []string{"templates/subdir/*.yaml"})
++	require.NoError(t, err)
++	require.Len(t, selected, 1)
++	require.Equal(t, "chart/templates/subdir/b.yaml", selected[0].source)
++
++	_, err = filterManifestEntries(entries, []string{"templates/missing.yaml"})
++	require.Error(t, err)
++	require.EqualError(t, err, "could not find template templates/missing.yaml in chart")
++}
++
++func TestChartRelativePath(t *testing.T) {
++	t.Parallel()
++	require.Equal(t, "templates/a.yaml", chartRelativePath("chart/templates/a.yaml"))
++	require.Equal(t, "a.yaml", chartRelativePath("a.yaml"))
++	require.Equal(t, "", chartRelativePath(""))
++}
+diff --git a/pkg/cmd/status.go b/pkg/cmd/status.go
+index 705691aa..43132761 100644
+--- a/pkg/cmd/status.go
++++ b/pkg/cmd/status.go
+@@ -228,11 +228,8 @@ func (s statusPrinter) WriteTable(out io.Writer) error {
+ 	}
+ 
+ 	if strings.EqualFold(rel.Info.Description, "Dry run complete") || s.debug {
+-		_, _ = fmt.Fprintln(out, "HOOKS:")
+-		for _, h := range rel.Hooks {
+-			_, _ = fmt.Fprintf(out, "---\n# Source: %s\n%s\n", h.Path, h.Manifest)
+-		}
+-		_, _ = fmt.Fprintf(out, "MANIFEST:\n%s\n", rel.Manifest)
++		// Hooks and resources are rendered as a single, unified manifest stream
++		_, _ = fmt.Fprint(out, "MANIFEST:\n", unifiedManifestStream(rel.Manifest, v1HookManifests(rel.Hooks)))
+ 	}
+ 
+ 	// Hide notes from output - option in install and upgrades
+diff --git a/pkg/cmd/template.go b/pkg/cmd/template.go
+index 047fd60d..11bf959f 100644
+--- a/pkg/cmd/template.go
++++ b/pkg/cmd/template.go
+@@ -17,16 +17,13 @@ limitations under the License.
+ package cmd
+ 
+ import (
+-	"bytes"
+ 	"errors"
+ 	"fmt"
+ 	"io"
+ 	"io/fs"
+ 	"os"
+ 	"path/filepath"
+-	"regexp"
+ 	"slices"
+-	"sort"
+ 	"strings"
+ 
+ 	release "helm.sh/helm/v4/pkg/release/v1"
+@@ -37,12 +34,15 @@ import (
+ 	"helm.sh/helm/v4/pkg/chart/common"
+ 	"helm.sh/helm/v4/pkg/cli/values"
+ 	"helm.sh/helm/v4/pkg/cmd/require"
+-	releaseutil "helm.sh/helm/v4/pkg/release/v1/util"
+ )
+ 
+ const templateDesc = `
+ Render chart templates locally and display the output.
+ 
++The rendered documents, hooks included, are written as a single manifest stream
++ordered by the path of the template each document was rendered from. Documents
++rendered from the same template keep the order in which they appear in it.
++
+ Any values that would normally be looked up or retrieved in-cluster will be
+ faked locally. Additionally, none of the server-side testing of chart validity
+ (e.g. whether an API is supported) is done.
+@@ -117,85 +117,30 @@ func newTemplateCmd(cfg *action.Configuration, out io.Writer) *cobra.Command {
+ 			// We ignore a potential error here because, when the --debug flag was specified,
+ 			// we always want to print the YAML, even if it is not valid. The error is still returned afterwards.
+ 			if rel != nil {
+-				var manifests bytes.Buffer
+-				fmt.Fprintln(&manifests, strings.TrimSpace(rel.Manifest))
+-				if !client.DisableHooks {
+-					fileWritten := make(map[string]bool)
+-					for _, m := range rel.Hooks {
+-						if skipTests && isTestHook(m) {
+-							continue
+-						}
+-						if client.OutputDir == "" {
+-							fmt.Fprintf(&manifests, "---\n# Source: %s\n%s\n", m.Path, m.Manifest)
+-						} else {
+-							newDir := client.OutputDir
+-							if client.UseReleaseName {
+-								newDir = filepath.Join(client.OutputDir, client.ReleaseName)
+-							}
+-							_, err := os.Stat(filepath.Join(newDir, m.Path))
+-							if err == nil {
+-								fileWritten[m.Path] = true
+-							}
+-
+-							err = writeToFile(newDir, m.Path, m.Manifest, fileWritten[m.Path])
+-							if err != nil {
+-								return err
+-							}
+-						}
++				hooks := templateHooks(client, rel, skipTests)
+ 
++				// When an output directory is used, the resources are written to files by
++				// the install action. Only the hooks still have to be written here.
++				if client.OutputDir != "" {
++					if err := writeHookFiles(client, hooks); err != nil {
++						return err
+ 					}
+ 				}
+ 
++				// Render the manifests and hooks as a single, unified stream ordered by
++				// source path.
++				entries := releaseManifestEntries(rel.Manifest, hooks)
++
+ 				// if we have a list of files to render, then check that each of the
+ 				// provided files exists in the chart.
+ 				if len(showFiles) > 0 {
+-					// This is necessary to ensure consistent manifest ordering when using --show-only
+-					// with globs or directory names.
+-					splitManifests := releaseutil.SplitManifests(manifests.String())
+-					manifestsKeys := make([]string, 0, len(splitManifests))
+-					for k := range splitManifests {
+-						manifestsKeys = append(manifestsKeys, k)
+-					}
+-					sort.Sort(releaseutil.BySplitManifestsOrder(manifestsKeys))
+-
+-					manifestNameRegex := regexp.MustCompile("# Source: [^/]+/(.+)")
+-					var manifestsToRender []string
+-					for _, f := range showFiles {
+-						missing := true
+-						// Use linux-style filepath separators to unify user's input path
+-						f = filepath.ToSlash(f)
+-						for _, manifestKey := range manifestsKeys {
+-							manifest := splitManifests[manifestKey]
+-							submatch := manifestNameRegex.FindStringSubmatch(manifest)
+-							if len(submatch) == 0 {
+-								continue
+-							}
+-							manifestName := submatch[1]
+-							// manifest.Name is rendered using linux-style filepath separators on Windows as
+-							// well as macOS/linux.
+-							manifestPathSplit := strings.Split(manifestName, "/")
+-							// manifest.Path is connected using linux-style filepath separators on Windows as
+-							// well as macOS/linux
+-							manifestPath := strings.Join(manifestPathSplit, "/")
+-
+-							// if the filepath provided matches a manifest path in the
+-							// chart, render that manifest
+-							if matched, _ := filepath.Match(f, manifestPath); !matched {
+-								continue
+-							}
+-							manifestsToRender = append(manifestsToRender, manifest)
+-							missing = false
+-						}
+-						if missing {
+-							return fmt.Errorf("could not find template %s in chart", f)
+-						}
++					entries, err = filterManifestEntries(entries, showFiles)
++					if err != nil {
++						return err
+ 					}
+-					for _, m := range manifestsToRender {
+-						fmt.Fprintf(out, "---\n%s\n", m)
+-					}
+-				} else {
+-					fmt.Fprintf(out, "%s", manifests.String())
+ 				}
++
++				writeManifestEntries(out, entries)
+ 			}
+ 
+ 			return err
+@@ -225,6 +170,78 @@ func newTemplateCmd(cfg *action.Configuration, out io.Writer) *cobra.Command {
+ 	return cmd
+ }
+ 
++// templateHooks returns the hooks of a release that should be part of the
++// output of `helm template`.
++func templateHooks(client *action.Install, rel *release.Release, skipTests bool) []manifestHook {
++	if client.DisableHooks {
++		return nil
++	}
++	hooks := make([]manifestHook, 0, len(rel.Hooks))
++	for _, h := range rel.Hooks {
++		if skipTests && isTestHook(h) {
++			continue
++		}
++		hooks = append(hooks, manifestHook{path: h.Path, manifest: h.Manifest})
++	}
++	return hooks
++}
++
++// writeHookFiles writes the given hooks to the output directory of the
++// install action.
++func writeHookFiles(client *action.Install, hooks []manifestHook) error {
++	newDir := client.OutputDir
++	if client.UseReleaseName {
++		newDir = filepath.Join(client.OutputDir, client.ReleaseName)
++	}
++
++	fileWritten := make(map[string]bool)
++	for _, hook := range hooks {
++		if _, err := os.Stat(filepath.Join(newDir, hook.path)); err == nil {
++			fileWritten[hook.path] = true
++		}
++		if err := writeToFile(newDir, hook.path, hook.manifest, fileWritten[hook.path]); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++// filterManifestEntries keeps only the manifest entries whose source path
++// matches one of the given patterns. The patterns are matched against the path
++// of the template relative to the chart it belongs to.
++func filterManifestEntries(entries []manifestEntry, patterns []string) ([]manifestEntry, error) {
++	selected := make([]manifestEntry, 0, len(entries))
++	for _, pattern := range patterns {
++		missing := true
++		// Use linux-style filepath separators to unify user's input path
++		pattern = filepath.ToSlash(pattern)
++		for _, entry := range entries {
++			// manifest source paths are rendered using linux-style filepath separators
++			// on Windows as well as macOS/linux
++			matched, _ := filepath.Match(pattern, chartRelativePath(entry.source))
++			if !matched {
++				continue
++			}
++			selected = append(selected, entry)
++			missing = false
++		}
++		if missing {
++			return nil, fmt.Errorf("could not find template %s in chart", pattern)
++		}
++	}
++	return selected, nil
++}
++
++// chartRelativePath returns the source path of a manifest relative to the chart
++// it was rendered from, e.g. "mychart/templates/service.yaml" becomes
++// "templates/service.yaml".
++func chartRelativePath(source string) string {
++	if i := strings.Index(source, "/"); i >= 0 {
++		return source[i+1:]
++	}
++	return source
++}
++
+ func isTestHook(h *release.Hook) bool {
+ 	return slices.Contains(h.Events, release.HookTest)
+ }
+diff --git a/pkg/cmd/testdata/output/get-manifest.txt b/pkg/cmd/testdata/output/get-manifest.txt
+index 88937e08..750b5d23 100644
+--- a/pkg/cmd/testdata/output/get-manifest.txt
++++ b/pkg/cmd/testdata/output/get-manifest.txt
+@@ -1,5 +1,12 @@
++---
+ apiVersion: v1
+ kind: Secret
+ metadata:
+   name: fixture
+-
++---
++# Source: pre-install-hook.yaml
++apiVersion: v1
++kind: Job
++metadata:
++  annotations:
++    "helm.sh/hook": pre-install
+diff --git a/pkg/cmd/testdata/output/get-release.txt b/pkg/cmd/testdata/output/get-release.txt
+index dbca662c..460ed3a7 100644
+--- a/pkg/cmd/testdata/output/get-release.txt
++++ b/pkg/cmd/testdata/output/get-release.txt
+@@ -14,7 +14,12 @@ name: value
+ COMPUTED VALUES:
+ name: value
+ 
+-HOOKS:
++MANIFEST:
++---
++apiVersion: v1
++kind: Secret
++metadata:
++  name: fixture
+ ---
+ # Source: pre-install-hook.yaml
+ apiVersion: v1
+@@ -22,12 +27,5 @@ kind: Job
+ metadata:
+   annotations:
+     "helm.sh/hook": pre-install
+-
+-MANIFEST:
+-apiVersion: v1
+-kind: Secret
+-metadata:
+-  name: fixture
+-
+ NOTES:
+ Some mock release notes!
+diff --git a/pkg/cmd/testdata/output/install-dry-run-object-order.txt b/pkg/cmd/testdata/output/install-dry-run-object-order.txt
+new file mode 100644
+index 00000000..ec1b92f4
+--- /dev/null
++++ b/pkg/cmd/testdata/output/install-dry-run-object-order.txt
+@@ -0,0 +1,199 @@
++NAME: objects
++LAST DEPLOYED: Fri Sep  2 22:04:05 1977
++NAMESPACE: default
++STATUS: pending-install
++REVISION: 1
++DESCRIPTION: Dry run complete
++TEST SUITE: None
++MANIFEST:
++---
++# Source: object-order/templates/01-a.yml
++# 1
++kind: NetworkPolicy
++apiVersion: networking.k8s.io/v1
++metadata:
++  name: first
++spec:
++  podSelector: {}
++  policyTypes:
++    - Egress
++    - Ingress
++---
++# Source: object-order/templates/01-a.yml
++# 2
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: second
++spec:
++  podSelector: {}
++  policyTypes:
++    - Egress
++    - Ingress
++---
++# Source: object-order/templates/01-a.yml
++# 3
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: third
++spec:
++  podSelector: {}
++  policyTypes:
++    - Egress
++    - Ingress
++---
++# Source: object-order/templates/01-a.yml
++# 4 (Deployment should come after all NetworkPolicy manifests, since 'helm template' outputs in install order)
++apiVersion: apps/v1
++kind: Deployment
++metadata:
++  name: fourth
++spec:
++  selector:
++    matchLabels:
++      pod: fourth
++  replicas: 1
++  template:
++    metadata:
++      labels:
++        pod: fourth
++    spec:
++      containers:
++        - name: hello-world
++          image: gcr.io/google-samples/node-hello:1.0
++---
++# Source: object-order/templates/02-b.yml
++# 6 (implementation detail: currently, 'helm template' outputs hook manifests last; and yes, NetworkPolicy won't make a reasonable hook, this is just a dummy unit test manifest)
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  annotations:
++    "helm.sh/hook": pre-install
++  name: sixth
++spec:
++  podSelector: {}
++  policyTypes:
++    - Egress
++    - Ingress
++---
++# Source: object-order/templates/02-b.yml
++# 5
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: fifth
++spec:
++  podSelector: {}
++  policyTypes:
++    - Egress
++    - Ingress
++---
++# Source: object-order/templates/02-b.yml
++# 7
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: seventh
++spec:
++  podSelector: {}
++  policyTypes:
++    - Egress
++    - Ingress
++---
++# Source: object-order/templates/02-b.yml
++# 8
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: eighth
++spec:
++  podSelector: {}
++  policyTypes:
++    - Egress
++    - Ingress
++---
++# Source: object-order/templates/02-b.yml
++# 9
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: ninth
++spec:
++  podSelector: {}
++  policyTypes:
++    - Egress
++    - Ingress
++---
++# Source: object-order/templates/02-b.yml
++# 10
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: tenth
++spec:
++  podSelector: {}
++  policyTypes:
++    - Egress
++    - Ingress
++---
++# Source: object-order/templates/02-b.yml
++# 11
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: eleventh
++spec:
++  podSelector: {}
++  policyTypes:
++    - Egress
++    - Ingress
++---
++# Source: object-order/templates/02-b.yml
++# 12
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: twelfth
++spec:
++  podSelector: {}
++  policyTypes:
++    - Egress
++    - Ingress
++---
++# Source: object-order/templates/02-b.yml
++# 13
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: thirteenth
++spec:
++  podSelector: {}
++  policyTypes:
++    - Egress
++    - Ingress
++---
++# Source: object-order/templates/02-b.yml
++# 14
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: fourteenth
++spec:
++  podSelector: {}
++  policyTypes:
++    - Egress
++    - Ingress
++---
++# Source: object-order/templates/02-b.yml
++# 15 (11th object within 02-b.yml, in order to test `SplitManifests` which assigns `manifest-10`
++# to this object which should then come *after* `manifest-9`)
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: fifteenth
++spec:
++  podSelector: {}
++  policyTypes:
++    - Egress
++    - Ingress
+diff --git a/pkg/cmd/testdata/output/install-dry-run-with-secret-hidden.txt b/pkg/cmd/testdata/output/install-dry-run-with-secret-hidden.txt
+index eb770967..3508c103 100644
+--- a/pkg/cmd/testdata/output/install-dry-run-with-secret-hidden.txt
++++ b/pkg/cmd/testdata/output/install-dry-run-with-secret-hidden.txt
+@@ -5,12 +5,8 @@ STATUS: pending-install
+ REVISION: 1
+ DESCRIPTION: Dry run complete
+ TEST SUITE: None
+-HOOKS:
+ MANIFEST:
+ ---
+-# Source: chart-with-secret/templates/secret.yaml
+-# HIDDEN: The Secret output has been suppressed
+----
+ # Source: chart-with-secret/templates/configmap.yaml
+ apiVersion: v1
+ kind: ConfigMap
+@@ -18,4 +14,6 @@ metadata:
+   name: test-configmap
+ data:
+   foo: bar
+-
++---
++# Source: chart-with-secret/templates/secret.yaml
++# HIDDEN: The Secret output has been suppressed
+diff --git a/pkg/cmd/testdata/output/install-dry-run-with-secret.txt b/pkg/cmd/testdata/output/install-dry-run-with-secret.txt
+index d22c1437..54626847 100644
+--- a/pkg/cmd/testdata/output/install-dry-run-with-secret.txt
++++ b/pkg/cmd/testdata/output/install-dry-run-with-secret.txt
+@@ -5,17 +5,8 @@ STATUS: pending-install
+ REVISION: 1
+ DESCRIPTION: Dry run complete
+ TEST SUITE: None
+-HOOKS:
+ MANIFEST:
+ ---
+-# Source: chart-with-secret/templates/secret.yaml
+-apiVersion: v1
+-kind: Secret
+-metadata:
+-  name: test-secret
+-stringData:
+-  foo: bar
+----
+ # Source: chart-with-secret/templates/configmap.yaml
+ apiVersion: v1
+ kind: ConfigMap
+@@ -23,4 +14,11 @@ metadata:
+   name: test-configmap
+ data:
+   foo: bar
+-
++---
++# Source: chart-with-secret/templates/secret.yaml
++apiVersion: v1
++kind: Secret
++metadata:
++  name: test-secret
++stringData:
++  foo: bar
+diff --git a/pkg/cmd/testdata/output/object-order.txt b/pkg/cmd/testdata/output/object-order.txt
+index 307f928f..eb483220 100644
+--- a/pkg/cmd/testdata/output/object-order.txt
++++ b/pkg/cmd/testdata/output/object-order.txt
+@@ -35,6 +35,40 @@ spec:
+     - Egress
+     - Ingress
+ ---
++# Source: object-order/templates/01-a.yml
++# 4 (Deployment should come after all NetworkPolicy manifests, since 'helm template' outputs in install order)
++apiVersion: apps/v1
++kind: Deployment
++metadata:
++  name: fourth
++spec:
++  selector:
++    matchLabels:
++      pod: fourth
++  replicas: 1
++  template:
++    metadata:
++      labels:
++        pod: fourth
++    spec:
++      containers:
++        - name: hello-world
++          image: gcr.io/google-samples/node-hello:1.0
++---
++# Source: object-order/templates/02-b.yml
++# 6 (implementation detail: currently, 'helm template' outputs hook manifests last; and yes, NetworkPolicy won't make a reasonable hook, this is just a dummy unit test manifest)
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  annotations:
++    "helm.sh/hook": pre-install
++  name: sixth
++spec:
++  podSelector: {}
++  policyTypes:
++    - Egress
++    - Ingress
++---
+ # Source: object-order/templates/02-b.yml
+ # 5
+ apiVersion: networking.k8s.io/v1
+@@ -155,37 +189,3 @@ spec:
+   policyTypes:
+     - Egress
+     - Ingress
+----
+-# Source: object-order/templates/01-a.yml
+-# 4 (Deployment should come after all NetworkPolicy manifests, since 'helm template' outputs in install order)
+-apiVersion: apps/v1
+-kind: Deployment
+-metadata:
+-  name: fourth
+-spec:
+-  selector:
+-    matchLabels:
+-      pod: fourth
+-  replicas: 1
+-  template:
+-    metadata:
+-      labels:
+-        pod: fourth
+-    spec:
+-      containers:
+-        - name: hello-world
+-          image: gcr.io/google-samples/node-hello:1.0
+----
+-# Source: object-order/templates/02-b.yml
+-# 6 (implementation detail: currently, 'helm template' outputs hook manifests last; and yes, NetworkPolicy won't make a reasonable hook, this is just a dummy unit test manifest)
+-apiVersion: networking.k8s.io/v1
+-kind: NetworkPolicy
+-metadata:
+-  annotations:
+-    "helm.sh/hook": pre-install
+-  name: sixth
+-spec:
+-  podSelector: {}
+-  policyTypes:
+-    - Egress
+-    - Ingress
+diff --git a/pkg/cmd/testdata/output/template-chart-with-template-lib-archive-dep.txt b/pkg/cmd/testdata/output/template-chart-with-template-lib-archive-dep.txt
+index c954b8e1..f461806c 100644
+--- a/pkg/cmd/testdata/output/template-chart-with-template-lib-archive-dep.txt
++++ b/pkg/cmd/testdata/output/template-chart-with-template-lib-archive-dep.txt
+@@ -1,24 +1,4 @@
+ ---
+-# Source: chart-with-template-lib-archive-dep/templates/service.yaml
+-apiVersion: v1
+-kind: Service
+-metadata:
+-  labels:
+-    app: chart-with-template-lib-archive-dep
+-    chart: chart-with-template-lib-archive-dep-0.1.0
+-    heritage: Helm
+-    release: release-name
+-  name: release-name-chart-with-template-lib-archive-dep
+-spec:
+-  ports:
+-  - name: http
+-    port: 80
+-    targetPort: http
+-  selector:
+-    app: chart-with-template-lib-archive-dep
+-    release: release-name
+-  type: ClusterIP
+----
+ # Source: chart-with-template-lib-archive-dep/templates/deployment.yaml
+ apiVersion: apps/v1
+ kind: Deployment
+@@ -59,3 +39,23 @@ spec:
+               port: http
+           resources:
+             {}
++---
++# Source: chart-with-template-lib-archive-dep/templates/service.yaml
++apiVersion: v1
++kind: Service
++metadata:
++  labels:
++    app: chart-with-template-lib-archive-dep
++    chart: chart-with-template-lib-archive-dep-0.1.0
++    heritage: Helm
++    release: release-name
++  name: release-name-chart-with-template-lib-archive-dep
++spec:
++  ports:
++  - name: http
++    port: 80
++    targetPort: http
++  selector:
++    app: chart-with-template-lib-archive-dep
++    release: release-name
++  type: ClusterIP
+diff --git a/pkg/cmd/testdata/output/template-chart-with-template-lib-dep.txt b/pkg/cmd/testdata/output/template-chart-with-template-lib-dep.txt
+index 74a2a2df..e9aa25c0 100644
+--- a/pkg/cmd/testdata/output/template-chart-with-template-lib-dep.txt
++++ b/pkg/cmd/testdata/output/template-chart-with-template-lib-dep.txt
+@@ -1,24 +1,4 @@
+ ---
+-# Source: chart-with-template-lib-dep/templates/service.yaml
+-apiVersion: v1
+-kind: Service
+-metadata:
+-  labels:
+-    app: chart-with-template-lib-dep
+-    chart: chart-with-template-lib-dep-0.1.0
+-    heritage: Helm
+-    release: release-name
+-  name: release-name-chart-with-template-lib-dep
+-spec:
+-  ports:
+-  - name: http
+-    port: 80
+-    targetPort: http
+-  selector:
+-    app: chart-with-template-lib-dep
+-    release: release-name
+-  type: ClusterIP
+----
+ # Source: chart-with-template-lib-dep/templates/deployment.yaml
+ apiVersion: apps/v1
+ kind: Deployment
+@@ -59,3 +39,23 @@ spec:
+               port: http
+           resources:
+             {}
++---
++# Source: chart-with-template-lib-dep/templates/service.yaml
++apiVersion: v1
++kind: Service
++metadata:
++  labels:
++    app: chart-with-template-lib-dep
++    chart: chart-with-template-lib-dep-0.1.0
++    heritage: Helm
++    release: release-name
++  name: release-name-chart-with-template-lib-dep
++spec:
++  ports:
++  - name: http
++    port: 80
++    targetPort: http
++  selector:
++    app: chart-with-template-lib-dep
++    release: release-name
++  type: ClusterIP
+diff --git a/pkg/cmd/testdata/output/template-name-template.txt b/pkg/cmd/testdata/output/template-name-template.txt
+index 9406048d..bc23022e 100644
+--- a/pkg/cmd/testdata/output/template-name-template.txt
++++ b/pkg/cmd/testdata/output/template-name-template.txt
+@@ -1,34 +1,4 @@
+ ---
+-# Source: subchart/templates/subdir/serviceaccount.yaml
+-apiVersion: v1
+-kind: ServiceAccount
+-metadata:
+-  name: subchart-sa
+----
+-# Source: subchart/templates/subdir/role.yaml
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: Role
+-metadata:
+-  name: subchart-role
+-rules:
+-- apiGroups: [""]
+-  resources: ["pods"]
+-  verbs: ["get","list","watch"]
+----
+-# Source: subchart/templates/subdir/rolebinding.yaml
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: RoleBinding
+-metadata:
+-  name: subchart-binding
+-roleRef:
+-  apiGroup: rbac.authorization.k8s.io
+-  kind: Role
+-  name: subchart-role
+-subjects:
+-- kind: ServiceAccount
+-  name: subchart-sa
+-  namespace: default
+----
+ # Source: subchart/charts/subcharta/templates/service.yaml
+ apiVersion: v1
+ kind: Service
+@@ -84,6 +54,36 @@ spec:
+   selector:
+     app.kubernetes.io/name: subchart
+ ---
++# Source: subchart/templates/subdir/role.yaml
++apiVersion: rbac.authorization.k8s.io/v1
++kind: Role
++metadata:
++  name: subchart-role
++rules:
++- apiGroups: [""]
++  resources: ["pods"]
++  verbs: ["get","list","watch"]
++---
++# Source: subchart/templates/subdir/rolebinding.yaml
++apiVersion: rbac.authorization.k8s.io/v1
++kind: RoleBinding
++metadata:
++  name: subchart-binding
++roleRef:
++  apiGroup: rbac.authorization.k8s.io
++  kind: Role
++  name: subchart-role
++subjects:
++- kind: ServiceAccount
++  name: subchart-sa
++  namespace: default
++---
++# Source: subchart/templates/subdir/serviceaccount.yaml
++apiVersion: v1
++kind: ServiceAccount
++metadata:
++  name: subchart-sa
++---
+ # Source: subchart/templates/tests/test-config.yaml
+ apiVersion: v1
+ kind: ConfigMap
+diff --git a/pkg/cmd/testdata/output/template-set.txt b/pkg/cmd/testdata/output/template-set.txt
+index 4040991c..35d8d7a1 100644
+--- a/pkg/cmd/testdata/output/template-set.txt
++++ b/pkg/cmd/testdata/output/template-set.txt
+@@ -1,34 +1,4 @@
+ ---
+-# Source: subchart/templates/subdir/serviceaccount.yaml
+-apiVersion: v1
+-kind: ServiceAccount
+-metadata:
+-  name: subchart-sa
+----
+-# Source: subchart/templates/subdir/role.yaml
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: Role
+-metadata:
+-  name: subchart-role
+-rules:
+-- apiGroups: [""]
+-  resources: ["pods"]
+-  verbs: ["get","list","watch"]
+----
+-# Source: subchart/templates/subdir/rolebinding.yaml
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: RoleBinding
+-metadata:
+-  name: subchart-binding
+-roleRef:
+-  apiGroup: rbac.authorization.k8s.io
+-  kind: Role
+-  name: subchart-role
+-subjects:
+-- kind: ServiceAccount
+-  name: subchart-sa
+-  namespace: default
+----
+ # Source: subchart/charts/subcharta/templates/service.yaml
+ apiVersion: v1
+ kind: Service
+@@ -84,6 +54,36 @@ spec:
+   selector:
+     app.kubernetes.io/name: subchart
+ ---
++# Source: subchart/templates/subdir/role.yaml
++apiVersion: rbac.authorization.k8s.io/v1
++kind: Role
++metadata:
++  name: subchart-role
++rules:
++- apiGroups: [""]
++  resources: ["pods"]
++  verbs: ["get","list","watch"]
++---
++# Source: subchart/templates/subdir/rolebinding.yaml
++apiVersion: rbac.authorization.k8s.io/v1
++kind: RoleBinding
++metadata:
++  name: subchart-binding
++roleRef:
++  apiGroup: rbac.authorization.k8s.io
++  kind: Role
++  name: subchart-role
++subjects:
++- kind: ServiceAccount
++  name: subchart-sa
++  namespace: default
++---
++# Source: subchart/templates/subdir/serviceaccount.yaml
++apiVersion: v1
++kind: ServiceAccount
++metadata:
++  name: subchart-sa
++---
+ # Source: subchart/templates/tests/test-config.yaml
+ apiVersion: v1
+ kind: ConfigMap
+diff --git a/pkg/cmd/testdata/output/template-skip-tests.txt b/pkg/cmd/testdata/output/template-skip-tests.txt
+index 5c907b56..213c9d4c 100644
+--- a/pkg/cmd/testdata/output/template-skip-tests.txt
++++ b/pkg/cmd/testdata/output/template-skip-tests.txt
+@@ -1,34 +1,4 @@
+ ---
+-# Source: subchart/templates/subdir/serviceaccount.yaml
+-apiVersion: v1
+-kind: ServiceAccount
+-metadata:
+-  name: subchart-sa
+----
+-# Source: subchart/templates/subdir/role.yaml
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: Role
+-metadata:
+-  name: subchart-role
+-rules:
+-- apiGroups: [""]
+-  resources: ["pods"]
+-  verbs: ["get","list","watch"]
+----
+-# Source: subchart/templates/subdir/rolebinding.yaml
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: RoleBinding
+-metadata:
+-  name: subchart-binding
+-roleRef:
+-  apiGroup: rbac.authorization.k8s.io
+-  kind: Role
+-  name: subchart-role
+-subjects:
+-- kind: ServiceAccount
+-  name: subchart-sa
+-  namespace: default
+----
+ # Source: subchart/charts/subcharta/templates/service.yaml
+ apiVersion: v1
+ kind: Service
+@@ -83,3 +53,33 @@ spec:
+     name: nginx
+   selector:
+     app.kubernetes.io/name: subchart
++---
++# Source: subchart/templates/subdir/role.yaml
++apiVersion: rbac.authorization.k8s.io/v1
++kind: Role
++metadata:
++  name: subchart-role
++rules:
++- apiGroups: [""]
++  resources: ["pods"]
++  verbs: ["get","list","watch"]
++---
++# Source: subchart/templates/subdir/rolebinding.yaml
++apiVersion: rbac.authorization.k8s.io/v1
++kind: RoleBinding
++metadata:
++  name: subchart-binding
++roleRef:
++  apiGroup: rbac.authorization.k8s.io
++  kind: Role
++  name: subchart-role
++subjects:
++- kind: ServiceAccount
++  name: subchart-sa
++  namespace: default
++---
++# Source: subchart/templates/subdir/serviceaccount.yaml
++apiVersion: v1
++kind: ServiceAccount
++metadata:
++  name: subchart-sa
+diff --git a/pkg/cmd/testdata/output/template-subchart-cm-set-file.txt b/pkg/cmd/testdata/output/template-subchart-cm-set-file.txt
+index 56844e29..07bf22f1 100644
+--- a/pkg/cmd/testdata/output/template-subchart-cm-set-file.txt
++++ b/pkg/cmd/testdata/output/template-subchart-cm-set-file.txt
+@@ -1,42 +1,4 @@
+ ---
+-# Source: subchart/templates/subdir/serviceaccount.yaml
+-apiVersion: v1
+-kind: ServiceAccount
+-metadata:
+-  name: subchart-sa
+----
+-# Source: subchart/templates/subdir/configmap.yaml
+-apiVersion: v1
+-kind: ConfigMap
+-metadata:
+-  name: subchart-cm
+-data:
+-  value: qux
+----
+-# Source: subchart/templates/subdir/role.yaml
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: Role
+-metadata:
+-  name: subchart-role
+-rules:
+-- apiGroups: [""]
+-  resources: ["pods"]
+-  verbs: ["get","list","watch"]
+----
+-# Source: subchart/templates/subdir/rolebinding.yaml
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: RoleBinding
+-metadata:
+-  name: subchart-binding
+-roleRef:
+-  apiGroup: rbac.authorization.k8s.io
+-  kind: Role
+-  name: subchart-role
+-subjects:
+-- kind: ServiceAccount
+-  name: subchart-sa
+-  namespace: default
+----
+ # Source: subchart/charts/subcharta/templates/service.yaml
+ apiVersion: v1
+ kind: Service
+@@ -92,6 +54,44 @@ spec:
+   selector:
+     app.kubernetes.io/name: subchart
+ ---
++# Source: subchart/templates/subdir/configmap.yaml
++apiVersion: v1
++kind: ConfigMap
++metadata:
++  name: subchart-cm
++data:
++  value: qux
++---
++# Source: subchart/templates/subdir/role.yaml
++apiVersion: rbac.authorization.k8s.io/v1
++kind: Role
++metadata:
++  name: subchart-role
++rules:
++- apiGroups: [""]
++  resources: ["pods"]
++  verbs: ["get","list","watch"]
++---
++# Source: subchart/templates/subdir/rolebinding.yaml
++apiVersion: rbac.authorization.k8s.io/v1
++kind: RoleBinding
++metadata:
++  name: subchart-binding
++roleRef:
++  apiGroup: rbac.authorization.k8s.io
++  kind: Role
++  name: subchart-role
++subjects:
++- kind: ServiceAccount
++  name: subchart-sa
++  namespace: default
++---
++# Source: subchart/templates/subdir/serviceaccount.yaml
++apiVersion: v1
++kind: ServiceAccount
++metadata:
++  name: subchart-sa
++---
+ # Source: subchart/templates/tests/test-config.yaml
+ apiVersion: v1
+ kind: ConfigMap
+diff --git a/pkg/cmd/testdata/output/template-subchart-cm-set.txt b/pkg/cmd/testdata/output/template-subchart-cm-set.txt
+index e52f7c23..118e24b6 100644
+--- a/pkg/cmd/testdata/output/template-subchart-cm-set.txt
++++ b/pkg/cmd/testdata/output/template-subchart-cm-set.txt
+@@ -1,42 +1,4 @@
+ ---
+-# Source: subchart/templates/subdir/serviceaccount.yaml
+-apiVersion: v1
+-kind: ServiceAccount
+-metadata:
+-  name: subchart-sa
+----
+-# Source: subchart/templates/subdir/configmap.yaml
+-apiVersion: v1
+-kind: ConfigMap
+-metadata:
+-  name: subchart-cm
+-data:
+-  value: baz
+----
+-# Source: subchart/templates/subdir/role.yaml
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: Role
+-metadata:
+-  name: subchart-role
+-rules:
+-- apiGroups: [""]
+-  resources: ["pods"]
+-  verbs: ["get","list","watch"]
+----
+-# Source: subchart/templates/subdir/rolebinding.yaml
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: RoleBinding
+-metadata:
+-  name: subchart-binding
+-roleRef:
+-  apiGroup: rbac.authorization.k8s.io
+-  kind: Role
+-  name: subchart-role
+-subjects:
+-- kind: ServiceAccount
+-  name: subchart-sa
+-  namespace: default
+----
+ # Source: subchart/charts/subcharta/templates/service.yaml
+ apiVersion: v1
+ kind: Service
+@@ -92,6 +54,44 @@ spec:
+   selector:
+     app.kubernetes.io/name: subchart
+ ---
++# Source: subchart/templates/subdir/configmap.yaml
++apiVersion: v1
++kind: ConfigMap
++metadata:
++  name: subchart-cm
++data:
++  value: baz
++---
++# Source: subchart/templates/subdir/role.yaml
++apiVersion: rbac.authorization.k8s.io/v1
++kind: Role
++metadata:
++  name: subchart-role
++rules:
++- apiGroups: [""]
++  resources: ["pods"]
++  verbs: ["get","list","watch"]
++---
++# Source: subchart/templates/subdir/rolebinding.yaml
++apiVersion: rbac.authorization.k8s.io/v1
++kind: RoleBinding
++metadata:
++  name: subchart-binding
++roleRef:
++  apiGroup: rbac.authorization.k8s.io
++  kind: Role
++  name: subchart-role
++subjects:
++- kind: ServiceAccount
++  name: subchart-sa
++  namespace: default
++---
++# Source: subchart/templates/subdir/serviceaccount.yaml
++apiVersion: v1
++kind: ServiceAccount
++metadata:
++  name: subchart-sa
++---
+ # Source: subchart/templates/tests/test-config.yaml
+ apiVersion: v1
+ kind: ConfigMap
+diff --git a/pkg/cmd/testdata/output/template-subchart-cm.txt b/pkg/cmd/testdata/output/template-subchart-cm.txt
+index 9cc9e229..0c15ca46 100644
+--- a/pkg/cmd/testdata/output/template-subchart-cm.txt
++++ b/pkg/cmd/testdata/output/template-subchart-cm.txt
+@@ -1,42 +1,4 @@
+ ---
+-# Source: subchart/templates/subdir/serviceaccount.yaml
+-apiVersion: v1
+-kind: ServiceAccount
+-metadata:
+-  name: subchart-sa
+----
+-# Source: subchart/templates/subdir/configmap.yaml
+-apiVersion: v1
+-kind: ConfigMap
+-metadata:
+-  name: subchart-cm
+-data:
+-  value: foo
+----
+-# Source: subchart/templates/subdir/role.yaml
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: Role
+-metadata:
+-  name: subchart-role
+-rules:
+-- apiGroups: [""]
+-  resources: ["pods"]
+-  verbs: ["get","list","watch"]
+----
+-# Source: subchart/templates/subdir/rolebinding.yaml
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: RoleBinding
+-metadata:
+-  name: subchart-binding
+-roleRef:
+-  apiGroup: rbac.authorization.k8s.io
+-  kind: Role
+-  name: subchart-role
+-subjects:
+-- kind: ServiceAccount
+-  name: subchart-sa
+-  namespace: default
+----
+ # Source: subchart/charts/subcharta/templates/service.yaml
+ apiVersion: v1
+ kind: Service
+@@ -92,6 +54,44 @@ spec:
+   selector:
+     app.kubernetes.io/name: subchart
+ ---
++# Source: subchart/templates/subdir/configmap.yaml
++apiVersion: v1
++kind: ConfigMap
++metadata:
++  name: subchart-cm
++data:
++  value: foo
++---
++# Source: subchart/templates/subdir/role.yaml
++apiVersion: rbac.authorization.k8s.io/v1
++kind: Role
++metadata:
++  name: subchart-role
++rules:
++- apiGroups: [""]
++  resources: ["pods"]
++  verbs: ["get","list","watch"]
++---
++# Source: subchart/templates/subdir/rolebinding.yaml
++apiVersion: rbac.authorization.k8s.io/v1
++kind: RoleBinding
++metadata:
++  name: subchart-binding
++roleRef:
++  apiGroup: rbac.authorization.k8s.io
++  kind: Role
++  name: subchart-role
++subjects:
++- kind: ServiceAccount
++  name: subchart-sa
++  namespace: default
++---
++# Source: subchart/templates/subdir/serviceaccount.yaml
++apiVersion: v1
++kind: ServiceAccount
++metadata:
++  name: subchart-sa
++---
+ # Source: subchart/templates/tests/test-config.yaml
+ apiVersion: v1
+ kind: ConfigMap
+diff --git a/pkg/cmd/testdata/output/template-values-files.txt b/pkg/cmd/testdata/output/template-values-files.txt
+index 4040991c..35d8d7a1 100644
+--- a/pkg/cmd/testdata/output/template-values-files.txt
++++ b/pkg/cmd/testdata/output/template-values-files.txt
+@@ -1,34 +1,4 @@
+ ---
+-# Source: subchart/templates/subdir/serviceaccount.yaml
+-apiVersion: v1
+-kind: ServiceAccount
+-metadata:
+-  name: subchart-sa
+----
+-# Source: subchart/templates/subdir/role.yaml
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: Role
+-metadata:
+-  name: subchart-role
+-rules:
+-- apiGroups: [""]
+-  resources: ["pods"]
+-  verbs: ["get","list","watch"]
+----
+-# Source: subchart/templates/subdir/rolebinding.yaml
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: RoleBinding
+-metadata:
+-  name: subchart-binding
+-roleRef:
+-  apiGroup: rbac.authorization.k8s.io
+-  kind: Role
+-  name: subchart-role
+-subjects:
+-- kind: ServiceAccount
+-  name: subchart-sa
+-  namespace: default
+----
+ # Source: subchart/charts/subcharta/templates/service.yaml
+ apiVersion: v1
+ kind: Service
+@@ -84,6 +54,36 @@ spec:
+   selector:
+     app.kubernetes.io/name: subchart
+ ---
++# Source: subchart/templates/subdir/role.yaml
++apiVersion: rbac.authorization.k8s.io/v1
++kind: Role
++metadata:
++  name: subchart-role
++rules:
++- apiGroups: [""]
++  resources: ["pods"]
++  verbs: ["get","list","watch"]
++---
++# Source: subchart/templates/subdir/rolebinding.yaml
++apiVersion: rbac.authorization.k8s.io/v1
++kind: RoleBinding
++metadata:
++  name: subchart-binding
++roleRef:
++  apiGroup: rbac.authorization.k8s.io
++  kind: Role
++  name: subchart-role
++subjects:
++- kind: ServiceAccount
++  name: subchart-sa
++  namespace: default
++---
++# Source: subchart/templates/subdir/serviceaccount.yaml
++apiVersion: v1
++kind: ServiceAccount
++metadata:
++  name: subchart-sa
++---
+ # Source: subchart/templates/tests/test-config.yaml
+ apiVersion: v1
+ kind: ConfigMap
+diff --git a/pkg/cmd/testdata/output/template-with-api-version.txt b/pkg/cmd/testdata/output/template-with-api-version.txt
+index 8b6074cd..19edbcb9 100644
+--- a/pkg/cmd/testdata/output/template-with-api-version.txt
++++ b/pkg/cmd/testdata/output/template-with-api-version.txt
+@@ -1,34 +1,4 @@
+ ---
+-# Source: subchart/templates/subdir/serviceaccount.yaml
+-apiVersion: v1
+-kind: ServiceAccount
+-metadata:
+-  name: subchart-sa
+----
+-# Source: subchart/templates/subdir/role.yaml
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: Role
+-metadata:
+-  name: subchart-role
+-rules:
+-- apiGroups: [""]
+-  resources: ["pods"]
+-  verbs: ["get","list","watch"]
+----
+-# Source: subchart/templates/subdir/rolebinding.yaml
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: RoleBinding
+-metadata:
+-  name: subchart-binding
+-roleRef:
+-  apiGroup: rbac.authorization.k8s.io
+-  kind: Role
+-  name: subchart-role
+-subjects:
+-- kind: ServiceAccount
+-  name: subchart-sa
+-  namespace: default
+----
+ # Source: subchart/charts/subcharta/templates/service.yaml
+ apiVersion: v1
+ kind: Service
+@@ -86,6 +56,36 @@ spec:
+   selector:
+     app.kubernetes.io/name: subchart
+ ---
++# Source: subchart/templates/subdir/role.yaml
++apiVersion: rbac.authorization.k8s.io/v1
++kind: Role
++metadata:
++  name: subchart-role
++rules:
++- apiGroups: [""]
++  resources: ["pods"]
++  verbs: ["get","list","watch"]
++---
++# Source: subchart/templates/subdir/rolebinding.yaml
++apiVersion: rbac.authorization.k8s.io/v1
++kind: RoleBinding
++metadata:
++  name: subchart-binding
++roleRef:
++  apiGroup: rbac.authorization.k8s.io
++  kind: Role
++  name: subchart-role
++subjects:
++- kind: ServiceAccount
++  name: subchart-sa
++  namespace: default
++---
++# Source: subchart/templates/subdir/serviceaccount.yaml
++apiVersion: v1
++kind: ServiceAccount
++metadata:
++  name: subchart-sa
++---
+ # Source: subchart/templates/tests/test-config.yaml
+ apiVersion: v1
+ kind: ConfigMap
+diff --git a/pkg/cmd/testdata/output/template-with-crds.txt b/pkg/cmd/testdata/output/template-with-crds.txt
+index 256fc7c3..f05f945b 100644
+--- a/pkg/cmd/testdata/output/template-with-crds.txt
++++ b/pkg/cmd/testdata/output/template-with-crds.txt
+@@ -1,51 +1,4 @@
+ ---
+-# Source: subchart/crds/crdA.yaml
+-apiVersion: apiextensions.k8s.io/v1beta1
+-kind: CustomResourceDefinition
+-metadata:
+-  name: testcrds.testcrdgroups.example.com
+-spec:
+-  group: testcrdgroups.example.com
+-  version: v1alpha1
+-  names:
+-    kind: TestCRD
+-    listKind: TestCRDList
+-    plural: testcrds
+-    shortNames:
+-      - tc
+-    singular: authconfig
+-
+----
+-# Source: subchart/templates/subdir/serviceaccount.yaml
+-apiVersion: v1
+-kind: ServiceAccount
+-metadata:
+-  name: subchart-sa
+----
+-# Source: subchart/templates/subdir/role.yaml
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: Role
+-metadata:
+-  name: subchart-role
+-rules:
+-- apiGroups: [""]
+-  resources: ["pods"]
+-  verbs: ["get","list","watch"]
+----
+-# Source: subchart/templates/subdir/rolebinding.yaml
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: RoleBinding
+-metadata:
+-  name: subchart-binding
+-roleRef:
+-  apiGroup: rbac.authorization.k8s.io
+-  kind: Role
+-  name: subchart-role
+-subjects:
+-- kind: ServiceAccount
+-  name: subchart-sa
+-  namespace: default
+----
+ # Source: subchart/charts/subcharta/templates/service.yaml
+ apiVersion: v1
+ kind: Service
+@@ -80,6 +33,22 @@ spec:
+   selector:
+     app.kubernetes.io/name: subchartb
+ ---
++# Source: subchart/crds/crdA.yaml
++apiVersion: apiextensions.k8s.io/v1beta1
++kind: CustomResourceDefinition
++metadata:
++  name: testcrds.testcrdgroups.example.com
++spec:
++  group: testcrdgroups.example.com
++  version: v1alpha1
++  names:
++    kind: TestCRD
++    listKind: TestCRDList
++    plural: testcrds
++    shortNames:
++      - tc
++    singular: authconfig
++---
+ # Source: subchart/templates/service.yaml
+ apiVersion: v1
+ kind: Service
+@@ -101,6 +70,36 @@ spec:
+   selector:
+     app.kubernetes.io/name: subchart
+ ---
++# Source: subchart/templates/subdir/role.yaml
++apiVersion: rbac.authorization.k8s.io/v1
++kind: Role
++metadata:
++  name: subchart-role
++rules:
++- apiGroups: [""]
++  resources: ["pods"]
++  verbs: ["get","list","watch"]
++---
++# Source: subchart/templates/subdir/rolebinding.yaml
++apiVersion: rbac.authorization.k8s.io/v1
++kind: RoleBinding
++metadata:
++  name: subchart-binding
++roleRef:
++  apiGroup: rbac.authorization.k8s.io
++  kind: Role
++  name: subchart-role
++subjects:
++- kind: ServiceAccount
++  name: subchart-sa
++  namespace: default
++---
++# Source: subchart/templates/subdir/serviceaccount.yaml
++apiVersion: v1
++kind: ServiceAccount
++metadata:
++  name: subchart-sa
++---
+ # Source: subchart/templates/tests/test-config.yaml
+ apiVersion: v1
+ kind: ConfigMap
+diff --git a/pkg/cmd/testdata/output/template-with-kube-version.txt b/pkg/cmd/testdata/output/template-with-kube-version.txt
+index 9d326f32..3375d344 100644
+--- a/pkg/cmd/testdata/output/template-with-kube-version.txt
++++ b/pkg/cmd/testdata/output/template-with-kube-version.txt
+@@ -1,34 +1,4 @@
+ ---
+-# Source: subchart/templates/subdir/serviceaccount.yaml
+-apiVersion: v1
+-kind: ServiceAccount
+-metadata:
+-  name: subchart-sa
+----
+-# Source: subchart/templates/subdir/role.yaml
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: Role
+-metadata:
+-  name: subchart-role
+-rules:
+-- apiGroups: [""]
+-  resources: ["pods"]
+-  verbs: ["get","list","watch"]
+----
+-# Source: subchart/templates/subdir/rolebinding.yaml
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: RoleBinding
+-metadata:
+-  name: subchart-binding
+-roleRef:
+-  apiGroup: rbac.authorization.k8s.io
+-  kind: Role
+-  name: subchart-role
+-subjects:
+-- kind: ServiceAccount
+-  name: subchart-sa
+-  namespace: default
+----
+ # Source: subchart/charts/subcharta/templates/service.yaml
+ apiVersion: v1
+ kind: Service
+@@ -84,6 +54,36 @@ spec:
+   selector:
+     app.kubernetes.io/name: subchart
+ ---
++# Source: subchart/templates/subdir/role.yaml
++apiVersion: rbac.authorization.k8s.io/v1
++kind: Role
++metadata:
++  name: subchart-role
++rules:
++- apiGroups: [""]
++  resources: ["pods"]
++  verbs: ["get","list","watch"]
++---
++# Source: subchart/templates/subdir/rolebinding.yaml
++apiVersion: rbac.authorization.k8s.io/v1
++kind: RoleBinding
++metadata:
++  name: subchart-binding
++roleRef:
++  apiGroup: rbac.authorization.k8s.io
++  kind: Role
++  name: subchart-role
++subjects:
++- kind: ServiceAccount
++  name: subchart-sa
++  namespace: default
++---
++# Source: subchart/templates/subdir/serviceaccount.yaml
++apiVersion: v1
++kind: ServiceAccount
++metadata:
++  name: subchart-sa
++---
+ # Source: subchart/templates/tests/test-config.yaml
+ apiVersion: v1
+ kind: ConfigMap
+diff --git a/pkg/cmd/testdata/output/template.txt b/pkg/cmd/testdata/output/template.txt
+index 58c480b4..b0822db4 100644
+--- a/pkg/cmd/testdata/output/template.txt
++++ b/pkg/cmd/testdata/output/template.txt
+@@ -1,34 +1,4 @@
+ ---
+-# Source: subchart/templates/subdir/serviceaccount.yaml
+-apiVersion: v1
+-kind: ServiceAccount
+-metadata:
+-  name: subchart-sa
+----
+-# Source: subchart/templates/subdir/role.yaml
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: Role
+-metadata:
+-  name: subchart-role
+-rules:
+-- apiGroups: [""]
+-  resources: ["pods"]
+-  verbs: ["get","list","watch"]
+----
+-# Source: subchart/templates/subdir/rolebinding.yaml
+-apiVersion: rbac.authorization.k8s.io/v1
+-kind: RoleBinding
+-metadata:
+-  name: subchart-binding
+-roleRef:
+-  apiGroup: rbac.authorization.k8s.io
+-  kind: Role
+-  name: subchart-role
+-subjects:
+-- kind: ServiceAccount
+-  name: subchart-sa
+-  namespace: default
+----
+ # Source: subchart/charts/subcharta/templates/service.yaml
+ apiVersion: v1
+ kind: Service
+@@ -84,6 +54,36 @@ spec:
+   selector:
+     app.kubernetes.io/name: subchart
+ ---
++# Source: subchart/templates/subdir/role.yaml
++apiVersion: rbac.authorization.k8s.io/v1
++kind: Role
++metadata:
++  name: subchart-role
++rules:
++- apiGroups: [""]
++  resources: ["pods"]
++  verbs: ["get","list","watch"]
++---
++# Source: subchart/templates/subdir/rolebinding.yaml
++apiVersion: rbac.authorization.k8s.io/v1
++kind: RoleBinding
++metadata:
++  name: subchart-binding
++roleRef:
++  apiGroup: rbac.authorization.k8s.io
++  kind: Role
++  name: subchart-role
++subjects:
++- kind: ServiceAccount
++  name: subchart-sa
++  namespace: default
++---
++# Source: subchart/templates/subdir/serviceaccount.yaml
++apiVersion: v1
++kind: ServiceAccount
++metadata:
++  name: subchart-sa
++---
+ # Source: subchart/templates/tests/test-config.yaml
+ apiVersion: v1
+ kind: ConfigMap
+diff --git a/pkg/cmd/upgrade.go b/pkg/cmd/upgrade.go
+index b71c4ae2..61060c7a 100644
+--- a/pkg/cmd/upgrade.go
++++ b/pkg/cmd/upgrade.go
+@@ -255,7 +255,7 @@ func newUpgradeCmd(cfg *action.Configuration, out io.Writer) *cobra.Command {
+ 				return fmt.Errorf("UPGRADE FAILED: %w", err)
+ 			}
+ 
+-			if outfmt == output.Table {
++			if outfmt == output.Table && client.DryRunStrategy == action.DryRunNone {
+ 				fmt.Fprintf(out, "Release %q has been upgraded. Happy Helming!\n", args[0])
+ 			}
+ 
+diff --git a/pkg/cmd/upgrade_test.go b/pkg/cmd/upgrade_test.go
+index f96f6ec0..7aed8651 100644
+--- a/pkg/cmd/upgrade_test.go
++++ b/pkg/cmd/upgrade_test.go
+@@ -581,6 +581,18 @@ func TestUpgradeWithDryRun(t *testing.T) {
+ 		t.Error("expected secret in output from --dry-run but found none")
+ 	}
+ 
++	// The dry run output presents a single manifest section and no success
++	// message, as nothing was upgraded.
++	if strings.Contains(out, "Happy Helming!") {
++		t.Error("did not expect a success message in the output of --dry-run")
++	}
++	if strings.Contains(out, "HOOKS:") {
++		t.Error("did not expect a separate hooks section in the output of --dry-run")
++	}
++	if n := strings.Count(out, "MANIFEST:"); n != 1 {
++		t.Errorf("expected a single manifest section in the output of --dry-run, got %d", n)
++	}
++
+ 	// Ensure the secret is not in the output
+ 	cmd = fmt.Sprintf("upgrade %s --dry-run --hide-secret '%s'", releaseName, chartPath)
+ 	_, out, err = executeActionCommandC(store, cmd)

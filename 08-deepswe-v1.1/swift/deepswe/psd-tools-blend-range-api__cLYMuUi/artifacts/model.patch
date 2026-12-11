@@ -1,0 +1,1268 @@
+diff --git a/docs/changelog.rst b/docs/changelog.rst
+index 8ec0b61..fe7cfe0 100644
+--- a/docs/changelog.rst
++++ b/docs/changelog.rst
+@@ -1,6 +1,14 @@
+ Changelog
+ =========
+ 
++Unreleased
++----------
++
++- [api] Add ``Layer.blend_ranges`` property and the ``psd_tools.api.blend_range``
++  module to read and write layer blend ranges (the "Blend If" sliders) (#591)
++- [composite] Apply blend-if conditions during layer composition (#591)
++- [psd] Validate blend range structure when writing ``LayerBlendingRanges`` (#591)
++
+ 1.14.0 (2026-03-03)
+ -------------------
+ 
+diff --git a/docs/index.rst b/docs/index.rst
+index 9235718..6995ecc 100644
+--- a/docs/index.rst
++++ b/docs/index.rst
+@@ -92,6 +92,7 @@ Not supported:
+     reference/psd_tools
+     reference/psd_tools.api
+     reference/psd_tools.api.adjustments
++    reference/psd_tools.api.blend_range
+     reference/psd_tools.api.effects
+     reference/psd_tools.api.layers
+     reference/psd_tools.api.mask
+diff --git a/docs/reference/psd_tools.api.blend_range.rst b/docs/reference/psd_tools.api.blend_range.rst
+new file mode 100644
+index 0000000..5de7b2d
+--- /dev/null
++++ b/docs/reference/psd_tools.api.blend_range.rst
+@@ -0,0 +1,20 @@
++psd\_tools\.api\.blend\_range
++=============================
++
++.. automodule:: psd_tools.api.blend_range
++
++Blend ranges are the "Blend If" sliders of the layer style dialog. They are
++accessible from a layer with the
++:py:attr:`~psd_tools.api.layers.Layer.blend_ranges` property.
++
++BlendRangeChannel
++-----------------
++
++.. autoclass:: psd_tools.api.blend_range.BlendRangeChannel
++    :members:
++
++BlendRanges
++-----------
++
++.. autoclass:: psd_tools.api.blend_range.BlendRanges
++    :members:
+diff --git a/src/psd_tools/api/__init__.py b/src/psd_tools/api/__init__.py
+index 4f9c078..d046190 100644
+--- a/src/psd_tools/api/__init__.py
++++ b/src/psd_tools/api/__init__.py
+@@ -16,6 +16,7 @@ Key modules:
+ - :py:mod:`psd_tools.api.layers`: Layer type hierarchy (Layer, GroupMixin, etc.)
+ - :py:mod:`psd_tools.api.adjustments`: Adjustment layer types
+ - :py:mod:`psd_tools.api.mask`: Layer mask operations
++- :py:mod:`psd_tools.api.blend_range`: Layer blend ranges (Blend If sliders)
+ - :py:mod:`psd_tools.api.shape`: Vector shape and stroke operations
+ - :py:mod:`psd_tools.api.effects`: Layer effects (shadows, glows, etc.)
+ - :py:mod:`psd_tools.api.pil_io`: PIL/Pillow image I/O utilities
+diff --git a/src/psd_tools/api/blend_range.py b/src/psd_tools/api/blend_range.py
+new file mode 100644
+index 0000000..3486724
+--- /dev/null
++++ b/src/psd_tools/api/blend_range.py
+@@ -0,0 +1,720 @@
++"""
++Blend range module.
++
++Blend ranges are the per-layer "Blend If" sliders found in the Photoshop
++*Layer Style* dialog (Advanced blending section). They control the visibility
++of a layer depending on the tonal value of the layer itself ("This Layer") and
++of the layers below it ("Underlying Layer").
++
++Blend ranges are stored in the :py:class:`~psd_tools.psd.layer_and_mask.LayerBlendingRanges`
++structure as raw uint16 tuples, and this module wraps them with a typed and
++usable interface::
++
++    from psd_tools import PSDImage
++
++    psd = PSDImage.open('example.psd')
++    layer = psd[0]
++    blend_ranges = layer.blend_ranges
++
++    # Hide the dark parts of the layer.
++    layer.blend_ranges.composite.this_layer_black = (32, 64)
++    print(layer.blend_ranges.describe())
++
++Blend ranges consist of a composite gray range and one range per color channel.
++Each range has four sliders, and each slider is a pair of handles that may be
++split apart with Alt/Option-drag in Photoshop::
++
++        this_layer_black      Black slider of "This Layer"
++        this_layer_white      White slider of "This Layer"
++        underlying_black      Black slider of "Underlying Layer"
++        underlying_white      White slider of "Underlying Layer"
++
++Each slider is expressed as a ``(left_handle, right_handle)`` tuple in the
++0-255 range. Both handles are equal for unsplit sliders, e.g. ``(0, 0)`` for
++the default black slider and ``(255, 255)`` for the default white slider.
++Split sliders fade the layer visibility linearly between the two handles.
++"""
++
++from __future__ import annotations
++
++import logging
++from typing import Any, Callable, Iterable, Iterator, Sequence
++
++import numpy as np
++from PIL import Image
++
++from psd_tools.psd.layer_and_mask import LayerBlendingRanges
++
++logger = logging.getLogger(__name__)
++
++__all__ = ["BlendRangeChannel", "BlendRanges"]
++
++#: Maximum value of a slider handle.
++SLIDER_MAX = 255
++
++#: Default (full range) positions of the black and white sliders.
++DEFAULT_BLACK = (0, 0)
++DEFAULT_WHITE = (SLIDER_MAX, SLIDER_MAX)
++
++#: Weights used to compute the luminosity of the composite gray range.
++LUMINOSITY_WEIGHTS = (0.299, 0.587, 0.114)
++
++
++def _normalize_handles(value: Any, name: str) -> tuple[int, int]:
++    """Validate and normalize a slider handle pair."""
++    if isinstance(value, (int, float, np.number)) and not isinstance(value, bool):
++        value = (value, value)
++    try:
++        items = list(value)
++    except TypeError:
++        items = []
++    if len(items) != 2:
++        raise ValueError(
++            "%s must be a (left_handle, right_handle) pair, got %r" % (name, value)
++        )
++    result: list[int] = []
++    for item in items:
++        if isinstance(item, bool) or not isinstance(item, (int, float, np.number)):
++            raise ValueError("%s must consist of numbers, got %r" % (name, value))
++        item = int(item)
++        if not (0 <= item <= SLIDER_MAX):
++            raise ValueError("%s must be in the [0, 255] range, got %r" % (name, value))
++        result.append(item)
++    left, right = result
++    return (left, right)
++
++
++def _unpack_slider(value: int) -> tuple[int, int]:
++    """Unpack a raw uint16 into a ``(left_handle, right_handle)`` tuple."""
++    value = int(value) & 0xFFFF
++    return (value & 0xFF, (value >> 8) & 0xFF)
++
++
++def _pack_slider(handles: Sequence[int]) -> int:
++    """Pack a ``(left_handle, right_handle)`` tuple into a raw uint16."""
++    left, right = int(handles[0]), int(handles[1])
++    return (left & 0xFF) | ((right & 0xFF) << 8)
++
++
++def _black_visibility(values: np.ndarray, handles: Sequence[int]) -> np.ndarray:
++    """Visibility weight of the given values for a black slider.
++
++    Values below the left handle are hidden, and values above the right handle
++    are fully visible. Split sliders fade linearly in between.
++    """
++    left, right = float(handles[0]), float(handles[1])
++    if right <= left:
++        # Unsplit slider: hard cut.
++        return (values >= left).astype(np.float32)
++    return np.clip((values - left) / (right - left), 0.0, 1.0).astype(np.float32)
++
++
++def _white_visibility(values: np.ndarray, handles: Sequence[int]) -> np.ndarray:
++    """Visibility weight of the given values for a white slider.
++
++    Values below the left handle are fully visible, and values above the right
++    handle are hidden. Split sliders fade linearly in between.
++    """
++    left, right = float(handles[0]), float(handles[1])
++    if right <= left:
++        # Unsplit slider: hard cut.
++        return (values <= left).astype(np.float32)
++    return np.clip((right - values) / (right - left), 0.0, 1.0).astype(np.float32)
++
++
++def _prepare_color(color: Any) -> np.ndarray:
++    """Normalize the given color to a float32 array in the [0, 1] range.
++
++    The result always has at least three dimensions, i.e.,
++    ``(height, width, channels)``.
++    """
++    array = np.asarray(color, dtype=np.float32)
++    if array.ndim == 0:
++        array = array.reshape((1, 1, 1))
++    elif array.ndim == 1:
++        array = array.reshape((1, 1, -1))
++    elif array.ndim == 2:
++        array = array[:, :, np.newaxis]
++    elif array.ndim > 3:
++        raise ValueError(
++            "Color array must be at most 3-dimensional, got %d" % array.ndim
++        )
++    return np.clip(array, 0.0, 1.0)
++
++
++def _luminosity(color: np.ndarray) -> np.ndarray:
++    """Return the luminosity of the given color as a ``(..., 1)`` array."""
++    if color.shape[-1] >= 3:
++        r, g, b = LUMINOSITY_WEIGHTS
++        gray = r * color[..., 0:1] + g * color[..., 1:2] + b * color[..., 2:3]
++    else:
++        gray = color[..., 0:1]
++    return gray * float(SLIDER_MAX)
++
++
++def _format_slider(handles: Sequence[int]) -> str:
++    left, right = handles
++    if left == right:
++        return "%d" % left
++    return "%d/%d" % (left, right)
++
++
++class BlendRangeChannel:
++    """
++    Blend range of a single channel, aka. the Blend If sliders.
++
++    There are four sliders, each expressed as a ``(left_handle, right_handle)``
++    tuple in the [0, 255] range. All the attributes are writable.
++
++    Example::
++
++        from psd_tools.api.blend_range import BlendRangeChannel
++
++        channel = BlendRangeChannel.default()
++        channel.this_layer_black = (0, 128)  # Split black slider.
++        print(channel.is_default)  # False
++
++    :param this_layer_black: Black slider of this layer.
++    :param this_layer_white: White slider of this layer.
++    :param underlying_black: Black slider of the underlying layer.
++    :param underlying_white: White slider of the underlying layer.
++    """
++
++    def __init__(
++        self,
++        this_layer_black: Sequence[int] = DEFAULT_BLACK,
++        this_layer_white: Sequence[int] = DEFAULT_WHITE,
++        underlying_black: Sequence[int] = DEFAULT_BLACK,
++        underlying_white: Sequence[int] = DEFAULT_WHITE,
++        on_change: Callable[["BlendRangeChannel"], None] | None = None,
++    ):
++        self._on_change = on_change
++        self._this_layer_black = DEFAULT_BLACK
++        self._this_layer_white = DEFAULT_WHITE
++        self._underlying_black = DEFAULT_BLACK
++        self._underlying_white = DEFAULT_WHITE
++        self.this_layer_black = this_layer_black
++        self.this_layer_white = this_layer_white
++        self.underlying_black = underlying_black
++        self.underlying_white = underlying_white
++
++    # Attributes.
++
++    @property
++    def this_layer_black(self) -> tuple[int, int]:
++        """
++        Black slider of this layer, as a ``(left_handle, right_handle)`` pair.
++
++        :return: `tuple` of `int` in the [0, 255] range.
++        """
++        return self._this_layer_black
++
++    @this_layer_black.setter
++    def this_layer_black(self, value: Sequence[int]) -> None:
++        self._this_layer_black = _normalize_handles(value, "this_layer_black")
++        self._notify()
++
++    @property
++    def this_layer_white(self) -> tuple[int, int]:
++        """
++        White slider of this layer, as a ``(left_handle, right_handle)`` pair.
++
++        :return: `tuple` of `int` in the [0, 255] range.
++        """
++        return self._this_layer_white
++
++    @this_layer_white.setter
++    def this_layer_white(self, value: Sequence[int]) -> None:
++        self._this_layer_white = _normalize_handles(value, "this_layer_white")
++        self._notify()
++
++    @property
++    def underlying_black(self) -> tuple[int, int]:
++        """
++        Black slider of the underlying layer.
++
++        :return: `tuple` of `int` in the [0, 255] range.
++        """
++        return self._underlying_black
++
++    @underlying_black.setter
++    def underlying_black(self, value: Sequence[int]) -> None:
++        self._underlying_black = _normalize_handles(value, "underlying_black")
++        self._notify()
++
++    @property
++    def underlying_white(self) -> tuple[int, int]:
++        """
++        White slider of the underlying layer.
++
++        :return: `tuple` of `int` in the [0, 255] range.
++        """
++        return self._underlying_white
++
++    @underlying_white.setter
++    def underlying_white(self, value: Sequence[int]) -> None:
++        self._underlying_white = _normalize_handles(value, "underlying_white")
++        self._notify()
++
++    # Split flags.
++
++    @property
++    def this_layer_black_split(self) -> bool:
++        """Whether the black slider of this layer is split. :return: `bool`"""
++        left, right = self._this_layer_black
++        return left != right
++
++    @property
++    def this_layer_white_split(self) -> bool:
++        """Whether the white slider of this layer is split. :return: `bool`"""
++        left, right = self._this_layer_white
++        return left != right
++
++    @property
++    def underlying_black_split(self) -> bool:
++        """Whether the black slider of the underlying layer is split. :return: `bool`"""
++        left, right = self._underlying_black
++        return left != right
++
++    @property
++    def underlying_white_split(self) -> bool:
++        """Whether the white slider of the underlying layer is split. :return: `bool`"""
++        left, right = self._underlying_white
++        return left != right
++
++    # Constructors.
++
++    @classmethod
++    def default(cls) -> "BlendRangeChannel":
++        """
++        Return a channel with all the sliders in the default positions.
++
++        :return: :py:class:`~psd_tools.api.blend_range.BlendRangeChannel`
++        """
++        return cls()
++
++    @classmethod
++    def from_values(
++        cls,
++        this_layer_black: int = DEFAULT_BLACK[0],
++        this_layer_white: int = DEFAULT_WHITE[0],
++        underlying_black: int = DEFAULT_BLACK[0],
++        underlying_white: int = DEFAULT_WHITE[0],
++        on_change: Callable[["BlendRangeChannel"], None] | None = None,
++    ) -> "BlendRangeChannel":
++        """
++        Create a channel with unsplit sliders from the given positions.
++
++        Arguments default to the full range, i.e., the default state.
++
++        :param this_layer_black: Position of the black slider of this layer.
++        :param this_layer_white: Position of the white slider of this layer.
++        :param underlying_black: Position of the black slider of the underlying layer.
++        :param underlying_white: Position of the white slider of the underlying layer.
++        :return: :py:class:`~psd_tools.api.blend_range.BlendRangeChannel`
++        """
++        return cls(
++            this_layer_black=(this_layer_black, this_layer_black),
++            this_layer_white=(this_layer_white, this_layer_white),
++            underlying_black=(underlying_black, underlying_black),
++            underlying_white=(underlying_white, underlying_white),
++            on_change=on_change,
++        )
++
++    @classmethod
++    def from_raw(
++        cls,
++        raw_pair: Sequence[Sequence[int]] | None,
++        on_change: Callable[["BlendRangeChannel"], None] | None = None,
++    ) -> "BlendRangeChannel":
++        """
++        Create a channel from the raw blend range pair.
++
++        The raw data is a two-element list of ``(black, white)`` uint16 pairs;
++        the first element holds the sliders of this layer and the second one
++        holds the sliders of the underlying layer. Each uint16 packs a split
++        slider where the low byte is the left handle and the high byte is the
++        right handle.
++
++        :param raw_pair: Raw blend range data.
++        :return: :py:class:`~psd_tools.api.blend_range.BlendRangeChannel`
++        """
++        if raw_pair is None:
++            return cls(on_change=on_change)
++        raw_pair = list(raw_pair)
++        if len(raw_pair) == 4 and all(
++            isinstance(value, (int, float, np.number)) for value in raw_pair
++        ):
++            # Tolerate a flat list of four uint16 values.
++            raw_pair = [raw_pair[0:2], raw_pair[2:4]]
++        if len(raw_pair) != 2:
++            raise ValueError(
++                "Raw blend range must have exactly 2 pairs, got %d" % len(raw_pair)
++            )
++        this_layer_black = _unpack_slider(raw_pair[0][0])
++        this_layer_white = _unpack_slider(raw_pair[0][1])
++        underlying_black = _unpack_slider(raw_pair[1][0])
++        underlying_white = _unpack_slider(raw_pair[1][1])
++        return cls(
++            this_layer_black=this_layer_black,
++            this_layer_white=this_layer_white,
++            underlying_black=underlying_black,
++            underlying_white=underlying_white,
++            on_change=on_change,
++        )
++
++    def to_raw(self) -> list[tuple[int, int]]:
++        """
++        Convert the channel back to the raw blend range pair.
++
++        :return: `list` of two ``(black, white)`` uint16 `tuple` pairs.
++        """
++        return [
++            (
++                _pack_slider(self._this_layer_black),
++                _pack_slider(self._this_layer_white),
++            ),
++            (
++                _pack_slider(self._underlying_black),
++                _pack_slider(self._underlying_white),
++            ),
++        ]
++
++    # State.
++
++    @property
++    def is_default(self) -> bool:
++        """
++        Whether all the sliders are in the default positions.
++
++        :return: `bool`
++        """
++        return (
++            self._this_layer_black == DEFAULT_BLACK
++            and self._this_layer_white == DEFAULT_WHITE
++            and self._underlying_black == DEFAULT_BLACK
++            and self._underlying_white == DEFAULT_WHITE
++        )
++
++    # Visibility.
++
++    def compute_visibility(
++        self, source_color: Any, backdrop_color: Any
++    ) -> np.ndarray:
++        """
++        Compute the visibility weight of this channel.
++
++        The black and white sliders of this layer are applied to the source
++        color, whereas the ones of the underlying layer are applied to the
++        backdrop color. The composite gray range uses the luminosity of the
++        given colors.
++
++        :param source_color: Source color in the [0, 1] range.
++        :param backdrop_color: Backdrop color in the [0, 1] range.
++        :return: :py:class:`numpy.ndarray` of shape ``(H, W, 1)`` in [0, 1].
++        """
++        source = _luminosity(_prepare_color(source_color))
++        backdrop = _luminosity(_prepare_color(backdrop_color))
++        weight = _black_visibility(source, self._this_layer_black)
++        weight = weight * _white_visibility(source, self._this_layer_white)
++        weight = weight * _black_visibility(backdrop, self._underlying_black)
++        weight = weight * _white_visibility(backdrop, self._underlying_white)
++        return np.clip(weight, 0.0, 1.0).astype(np.float32)
++
++    # Misc.
++
++    def describe(self) -> str:
++        """
++        Return a human-readable description of the channel.
++
++        :return: `str`
++        """
++        parts = [
++            "This Layer: black %s, white %s"
++            % (
++                _format_slider(self._this_layer_black),
++                _format_slider(self._this_layer_white),
++            ),
++            "Underlying Layer: black %s, white %s"
++            % (
++                _format_slider(self._underlying_black),
++                _format_slider(self._underlying_white),
++            ),
++        ]
++        return ", ".join(parts)
++
++    def _as_tuple(self) -> tuple[tuple[int, int], ...]:
++        return (
++            self._this_layer_black,
++            self._this_layer_white,
++            self._underlying_black,
++            self._underlying_white,
++        )
++
++    def _notify(self) -> None:
++        if self._on_change is not None:
++            self._on_change(self)
++
++    def __eq__(self, other: object) -> bool:
++        if not isinstance(other, BlendRangeChannel):
++            return NotImplemented
++        return self._as_tuple() == other._as_tuple()
++
++    def __repr__(self) -> str:
++        return "%s(%s)" % (self.__class__.__name__, self.describe())
++
++
++class BlendRanges:
++    """
++    Blend ranges of a layer, aka. the Blend If sliders.
++
++    Blend ranges are a composite gray range plus one range per color channel.
++    Container-like operations such as :py:func:`len`, indexing, and iteration
++    only consider the per-channel ranges.
++
++    Example::
++
++        from psd_tools.api.blend_range import BlendRanges
++
++        blend_ranges = BlendRanges.from_channels(
++            BlendRangeChannel.default(), [BlendRangeChannel.default()] * 3
++        )
++        print(blend_ranges.channel_count)  # 3
++
++    :param composite: Composite gray blend range.
++    :param channels: List of per-channel blend ranges.
++    """
++
++    def __init__(
++        self,
++        composite: BlendRangeChannel | None = None,
++        channels: Iterable[BlendRangeChannel] | None = None,
++        on_change: Callable[["BlendRanges"], None] | None = None,
++    ):
++        self._on_change = on_change
++        self._channels: list[BlendRangeChannel] = []
++        self._composite = BlendRangeChannel()
++        self.composite = (
++            composite if composite is not None else BlendRangeChannel.default()
++        )
++        if channels is not None:
++            self._channels = [
++                _bind_channel(channel, self._notify) for channel in channels
++            ]
++
++    # Attributes.
++
++    @property
++    def composite(self) -> BlendRangeChannel:
++        """
++        Composite gray blend range. Writable.
++
++        :return: :py:class:`~psd_tools.api.blend_range.BlendRangeChannel`
++        """
++        return self._composite
++
++    @composite.setter
++    def composite(self, value: BlendRangeChannel) -> None:
++        if not isinstance(value, BlendRangeChannel):
++            raise ValueError("Composite must be a BlendRangeChannel")
++        self._composite = value
++        value._on_change = self._notify
++        self._notify()
++
++    @property
++    def channels(self) -> list[BlendRangeChannel]:
++        """
++        List of per-channel blend ranges. Writable.
++
++        :return: `list` of :py:class:`~psd_tools.api.blend_range.BlendRangeChannel`
++        """
++        return self._channels
++
++    @channels.setter
++    def channels(self, value: Iterable[BlendRangeChannel]) -> None:
++        channels = list(value)
++        for channel in channels:
++            if not isinstance(channel, BlendRangeChannel):
++                raise ValueError("Channel must be a BlendRangeChannel")
++        self._channels = channels
++        self._notify()
++
++    @property
++    def channel_count(self) -> int:
++        """
++        Number of per-channel blend ranges.
++
++        :return: `int`
++        """
++        return len(self._channels)
++
++    # Constructors.
++
++    @classmethod
++    def from_raw(
++        cls,
++        raw_blending_ranges: LayerBlendingRanges | None,
++        on_change: Callable[["BlendRanges"], None] | None = None,
++    ) -> "BlendRanges":
++        """
++        Create blend ranges from the given raw blending ranges.
++
++        When the raw blending ranges are empty, the per-channel list is empty
++        and the composite range is the default full range.
++
++        :param raw_blending_ranges:
++            :py:class:`~psd_tools.psd.layer_and_mask.LayerBlendingRanges` or `None`.
++        :return: :py:class:`~psd_tools.api.blend_range.BlendRanges`
++        """
++        if raw_blending_ranges is None:
++            return cls(on_change=on_change)
++        raw_composite = getattr(raw_blending_ranges, "composite_ranges", None)
++        composite = BlendRangeChannel.from_raw(raw_composite)
++        raw_channels = getattr(raw_blending_ranges, "channel_ranges", None) or []
++        channels = [
++            BlendRangeChannel.from_raw(raw_channel)
++            for raw_channel in raw_channels
++            if raw_channel is not None
++        ]
++        return cls(composite, channels, on_change=on_change)
++
++    @classmethod
++    def from_channels(
++        cls,
++        composite: BlendRangeChannel | None = None,
++        channels: Iterable[BlendRangeChannel] | None = None,
++        on_change: Callable[["BlendRanges"], None] | None = None,
++    ) -> "BlendRanges":
++        """
++        Create blend ranges from the given channel objects.
++
++        :param composite: Composite gray blend range.
++        :param channels: List of per-channel blend ranges.
++        :return: :py:class:`~psd_tools.api.blend_range.BlendRanges`
++        """
++        return cls(composite, channels, on_change=on_change)
++
++    def apply_to_raw(
++        self, raw_blending_ranges: LayerBlendingRanges | None = None
++    ) -> LayerBlendingRanges:
++        """
++        Write the blend ranges back to the given raw blending ranges.
++
++        :param raw_blending_ranges:
++            :py:class:`~psd_tools.psd.layer_and_mask.LayerBlendingRanges` to
++            modify. A new instance is created when `None` is given.
++        :return: The updated
++            :py:class:`~psd_tools.psd.layer_and_mask.LayerBlendingRanges`.
++        """
++        if raw_blending_ranges is None:
++            raw_blending_ranges = LayerBlendingRanges()
++        raw_blending_ranges.composite_ranges = self._composite.to_raw()
++        raw_blending_ranges.channel_ranges = [
++            channel.to_raw() for channel in self._channels
++        ]
++        return raw_blending_ranges
++
++    # State.
++
++    @property
++    def is_default(self) -> bool:
++        """
++        Whether all the ranges, including the composite range, are default.
++
++        :return: `bool`
++        """
++        if not self._composite.is_default:
++            return False
++        return all(channel.is_default for channel in self._channels)
++
++    # Visibility.
++
++    def compute_visibility(
++        self, source_color: Any, backdrop_color: Any
++    ) -> np.ndarray:
++        """
++        Compute the per-pixel visibility weight of the layer.
++
++        The composite gray range modulates the visibility based on the
++        luminosity of the colors, and each per-channel range modulates the
++        visibility based on the individual channel values. The result is the
++        most restrictive weight among all the ranges.
++
++        :param source_color: Source color in the [0, 1] range.
++        :param backdrop_color: Backdrop color in the [0, 1] range.
++        :return: :py:class:`numpy.ndarray` of shape ``(H, W, 1)`` in [0, 1].
++        """
++        source = _prepare_color(source_color)
++        backdrop = _prepare_color(backdrop_color)
++        weight = self._composite.compute_visibility(source, backdrop)
++        channel_count = min(len(self._channels), source.shape[-1], backdrop.shape[-1])
++        for index in range(channel_count):
++            channel_weight = self._channels[index].compute_visibility(
++                source[..., index : index + 1], backdrop[..., index : index + 1]
++            )
++            weight = np.minimum(weight, channel_weight)
++        return np.clip(weight, 0.0, 1.0).astype(np.float32)
++
++    def to_pil_mask(self, source_color: Any, backdrop_color: Any) -> Image.Image:
++        """
++        Compute the visibility of the layer and return it as a PIL mask.
++
++        :param source_color: Source color in the [0, 1] range.
++        :param backdrop_color: Backdrop color in the [0, 1] range.
++        :return: :py:class:`PIL.Image` in the ``L`` mode.
++        """
++        weight = self.compute_visibility(source_color, backdrop_color)
++        array = np.atleast_2d(np.squeeze(weight, axis=-1))
++        array = np.clip(array * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
++        return Image.fromarray(array, mode="L")
++
++    # Misc.
++
++    def describe(self) -> str:
++        """
++        Return a human-readable description of the blend ranges.
++
++        :return: `str`
++        """
++        lines = ["Blend ranges:"]
++        lines.append("  Composite gray: %s" % self._composite.describe())
++        for index, channel in enumerate(self._channels):
++            lines.append("  Channel %d: %s" % (index, channel.describe()))
++        return "\n".join(lines)
++
++    def _as_tuple(self) -> tuple[Any, ...]:
++        return (self._composite,) + tuple(channel for channel in self._channels)
++
++    def _notify(self, _sender: object = None) -> None:
++        if self._on_change is not None:
++            self._on_change(self)
++
++    def __len__(self) -> int:
++        return len(self._channels)
++
++    def __getitem__(self, key: int) -> BlendRangeChannel:
++        return self._channels[key]
++
++    def __iter__(self) -> Iterator[BlendRangeChannel]:
++        return iter(self._channels)
++
++    def __contains__(self, item: object) -> bool:
++        return any(channel == item for channel in self._channels)
++
++    def __eq__(self, other: object) -> bool:
++        if not isinstance(other, BlendRanges):
++            return NotImplemented
++        return self._as_tuple() == other._as_tuple()
++
++    def __repr__(self) -> str:
++        return "BlendRanges(channels=%d, default=%s)" % (
++            len(self._channels),
++            self.is_default,
++        )
++
++
++def _bind_channel(
++    channel: BlendRangeChannel, on_change: Callable[..., None]
++) -> BlendRangeChannel:
++    channel._on_change = on_change
++    return channel
+diff --git a/src/psd_tools/api/layers.py b/src/psd_tools/api/layers.py
+index 5ae185d..15b0099 100644
+--- a/src/psd_tools/api/layers.py
++++ b/src/psd_tools/api/layers.py
+@@ -42,6 +42,7 @@ Common layer properties:
+ - ``width``, ``height``: Dimensions
+ - ``kind``: Layer type string ('pixel', 'group', 'type', etc.)
+ - ``parent``: Parent layer or document
++- ``blend_ranges``: Blend range (Blend If) settings
+ 
+ Layer operations:
+ 
+@@ -106,6 +107,7 @@ from PIL import Image, ImageChops
+ 
+ import psd_tools.psd.engine_data as engine_data
+ from psd_tools.api import pil_io
++from psd_tools.api.blend_range import BlendRanges
+ from psd_tools.api.effects import Effects
+ from psd_tools.api.mask import Mask
+ from psd_tools.api.protocols import GroupMixinProtocol, LayerProtocol, PSDProtocol
+@@ -128,6 +130,7 @@ from psd_tools.psd.layer_and_mask import (
+     ChannelData,
+     ChannelDataList,
+     ChannelInfo,
++    LayerBlendingRanges,
+     LayerRecord,
+     MaskData,
+     MaskFlags,
+@@ -310,6 +313,67 @@ class Layer(LayerProtocol):
+             self._psd._mark_updated()
+         self._record.blend_mode = blend_mode
+ 
++    @property
++    def blend_ranges(self) -> BlendRanges:
++        """
++        Blend ranges of this layer, aka. the Blend If sliders. Writable.
++
++        The returned object is cached, and modifications are persisted when the
++        document is saved.
++
++        Example::
++
++            # Hide the dark areas of the layer.
++            layer.blend_ranges.composite.this_layer_black = (32, 64)
++
++        :return: :py:class:`~psd_tools.api.blend_range.BlendRanges`
++        """
++        if not hasattr(self, "_blend_ranges"):
++            self._blend_ranges = BlendRanges.from_raw(
++                self._record.blending_ranges, on_change=self._sync_blend_ranges
++            )
++        return self._blend_ranges
++
++    @blend_ranges.setter
++    def blend_ranges(self, value: BlendRanges) -> None:
++        if not isinstance(value, BlendRanges):
++            raise ValueError("Blend ranges must be a BlendRanges")
++        self._blend_ranges = value
++        value._on_change = self._sync_blend_ranges
++        self._sync_blend_ranges()
++
++    def _sync_blend_ranges(self, _sender: object = None) -> None:
++        """
++        Write back the blend ranges to the underlying layer record.
++
++        Blend ranges are cached in the high-level API, hence modifications do
++        not reach the layer record until this method is called. Called both on
++        modification and on document save.
++        """
++        if not hasattr(self, "_blend_ranges"):
++            return
++        raw = self._record.blending_ranges
++        if raw is None:
++            self._record.blending_ranges = raw = LayerBlendingRanges()
++        blend_ranges = self._blend_ranges
++        if not hasattr(self, "_blend_ranges_original"):
++            # Remember the state as of the first modification.
++            self._blend_ranges_original = self._snapshot_blend_ranges(raw)
++        original = self._blend_ranges_original
++        if original is None and blend_ranges.is_default:
++            # Keep the null blend range data as is.
++            return
++        if original is None or blend_ranges != original:
++            if self._psd is not None:
++                self._psd._mark_updated()
++        blend_ranges.apply_to_raw(raw)
++
++    def _snapshot_blend_ranges(self, raw: LayerBlendingRanges) -> BlendRanges | None:
++        """Return a snapshot of the given raw blend ranges for comparison."""
++        if raw.composite_ranges is None:
++            return None
++        return BlendRanges.from_raw(raw)
++
+     @property
+     def left(self) -> int:
+         """
+diff --git a/src/psd_tools/api/protocols.py b/src/psd_tools/api/protocols.py
+index d0364ea..9886768 100644
+--- a/src/psd_tools/api/protocols.py
++++ b/src/psd_tools/api/protocols.py
+@@ -9,6 +9,7 @@ to properly type hint their parameters while avoiding circular dependency issues
+ from typing import TYPE_CHECKING, Callable, Iterator, Literal, Protocol
+ 
+ if TYPE_CHECKING:
++    from psd_tools.api.blend_range import BlendRanges
+     from psd_tools.api.layers import Layer
+ 
+ import numpy as np
+@@ -118,6 +119,10 @@ class LayerProtocol(Protocol):
+         Kind of this layer, such as group, pixel, shape, type, smartobject,
+         or psdimage.
+         """
++
++    @property
++    def blend_ranges(self) -> "BlendRanges":
++        """Blend ranges (Blend If sliders) of this layer."""
+         ...
+ 
+     @property
+diff --git a/src/psd_tools/api/psd_image.py b/src/psd_tools/api/psd_image.py
+index 5b5afd0..f437ff0 100644
+--- a/src/psd_tools/api/psd_image.py
++++ b/src/psd_tools/api/psd_image.py
+@@ -239,6 +239,10 @@ class PSDImage(layers.GroupMixin, PSDProtocol):
+             default 'macroman'.
+         :param mode: file open mode, default 'wb'.
+         """
++        # Persist blend range modifications in place.
++        for _layer in self.descendants():
++            _layer._sync_blend_ranges()
++
+         if self.is_updated():
+             # Update the preview image if the layer structure has been changed.
+             # TODO: Set a `has_composite` flag in VersionInfo resource.
+diff --git a/src/psd_tools/composite/composite.py b/src/psd_tools/composite/composite.py
+index 3dba022..1b7b658 100644
+--- a/src/psd_tools/composite/composite.py
++++ b/src/psd_tools/composite/composite.py
+@@ -336,6 +336,11 @@ class Compositor(object):
+         shape *= shape_mask
+         alpha *= shape_mask * opacity_mask * opacity_const
+ 
++        # Apply blend-if (blend ranges).
++        blend_if = self._get_blend_if(layer, color)
++        shape *= blend_if
++        alpha *= blend_if
++
+         # TODO: Tag.BLEND_INTERIOR_ELEMENTS controls how inner effects apply.
+ 
+         # TODO: Apply before effects
+@@ -550,6 +555,27 @@ class Compositor(object):
+         assert opacity is not None
+         return shape, opacity
+ 
++    def _get_blend_if(self, layer: Layer, color: np.ndarray) -> float | np.ndarray:
++        """
++        Get the blend-if (blend range) visibility weight of the layer.
++
++        The weight is computed from the blend ranges of the layer against the
++        current backdrop color, and returns 1.0 when the blend ranges are in
++        their default state.
++        """
++        blend_ranges = getattr(layer, "blend_ranges", None)
++        if blend_ranges is None or blend_ranges.is_default:
++            return 1.0
++        backdrop = self._color
++        try:
++            weight = blend_ranges.compute_visibility(color, backdrop)
++        except ValueError:
++            logger.warning("Failed to apply blend ranges of %s" % layer)
++            return 1.0
++        if weight.shape[:2] != (self.height, self.width):
++            weight = np.broadcast_to(weight, (self.height, self.width, 1))
++        return weight
++
+     def _get_const(self, layer: Layer) -> tuple[float, float]:
+         """Get constant attributes."""
+         shape = layer.tagged_blocks.get_data(Tag.BLEND_FILL_OPACITY, 255) / 255.0
+diff --git a/src/psd_tools/psd/layer_and_mask.py b/src/psd_tools/psd/layer_and_mask.py
+index 6cbac59..3f97a6a 100644
+--- a/src/psd_tools/psd/layer_and_mask.py
++++ b/src/psd_tools/psd/layer_and_mask.py
+@@ -471,8 +471,32 @@ class LayerBlendingRanges(BaseElement):
+         return cls(composite_ranges, channel_ranges)  # type: ignore[arg-type]
+ 
+     def write(self, fp: BinaryIO, **kwargs: Any) -> int:
++        self._validate_ranges()
+         return write_length_block(fp, lambda f: self._write_body(f))
+ 
++    def _validate_ranges(self) -> None:
++        """
++        Validate the structure of the blend ranges.
++
++        The composite gray range must contain exactly two ``(black, white)``
++        pairs, and so must each of the channel ranges.
++
++        :raise ValueError: When the structure is invalid.
++        """
++        if self.composite_ranges is not None and len(self.composite_ranges) != 2:
++            raise ValueError(
++                "Composite ranges must contain exactly 2 pairs, got %d: %r"
++                % (len(self.composite_ranges), self.composite_ranges)
++            )
++        for index, channel_ranges in enumerate(self.channel_ranges or []):
++            if channel_ranges is None:
++                raise ValueError("Channel %d ranges must not be None" % index)
++            if len(channel_ranges) != 2:
++                raise ValueError(
++                    "Channel %d ranges must contain exactly 2 pairs, got %d: %r"
++                    % (index, len(channel_ranges), channel_ranges)
++                )
++
+     def _write_body(self, fp: BinaryIO) -> int:
+         written = 0
+         if self.composite_ranges is not None:
+diff --git a/tests/psd_tools/api/test_blend_range.py b/tests/psd_tools/api/test_blend_range.py
+new file mode 100644
+index 0000000..e00086f
+--- /dev/null
++++ b/tests/psd_tools/api/test_blend_range.py
+@@ -0,0 +1,252 @@
++"""Tests for the blend range (Blend If) API."""
++
++import io
++from typing import Any
++
++import numpy as np
++import pytest
++from PIL import Image
++
++from psd_tools import PSDImage
++from psd_tools.api.blend_range import BlendRangeChannel, BlendRanges
++from psd_tools.psd.layer_and_mask import LayerBlendingRanges
++
++from ..utils import full_name
++
++
++def test_channel_default() -> None:
++    channel = BlendRangeChannel.default()
++    assert channel.this_layer_black == (0, 0)
++    assert channel.this_layer_white == (255, 255)
++    assert channel.underlying_black == (0, 0)
++    assert channel.underlying_white == (255, 255)
++    assert channel.is_default
++    assert channel.to_raw() == [(0, 65535), (0, 65535)]
++    assert channel.describe()
++
++
++def test_channel_raw_round_trip() -> None:
++    raw = [(0, 65535), (0, 65535)]
++    channel = BlendRangeChannel.from_raw(raw)
++    assert channel.is_default
++    assert channel.to_raw() == raw
++
++    channel.this_layer_black = (16, 32)
++    channel.this_layer_white = (200, 240)
++    channel.underlying_black = (4, 8)
++    channel.underlying_white = (128, 250)
++    raw = channel.to_raw()
++    assert raw[0][0] == 16 | (32 << 8)
++    assert raw[0][1] == 200 | (240 << 8)
++    assert raw[1][0] == 4 | (8 << 8)
++    assert raw[1][1] == 128 | (250 << 8)
++    assert BlendRangeChannel.from_raw(raw) == channel
++    assert not channel.is_default
++
++
++def test_channel_from_values() -> None:
++    channel = BlendRangeChannel.from_values()
++    assert channel.is_default
++    channel = BlendRangeChannel.from_values(10, 200)
++    assert channel.this_layer_black == (10, 10)
++    assert channel.this_layer_white == (200, 200)
++    assert channel.underlying_black == (0, 0)
++    assert channel.underlying_white == (255, 255)
++    assert not channel.is_default
++    assert BlendRangeChannel.from_values(
++        0, 255, 0, 255
++    ) == BlendRangeChannel.default()
++
++
++def test_channel_split_flags() -> None:
++    channel = BlendRangeChannel.default()
++    assert not channel.this_layer_black_split
++    assert not channel.this_layer_white_split
++    assert not channel.underlying_black_split
++    assert not channel.underlying_white_split
++
++    channel.this_layer_black = (10, 20)
++    channel.this_layer_white = (200, 210)
++    channel.underlying_black = (30, 40)
++    channel.underlying_white = (220, 230)
++    assert channel.this_layer_black_split
++    assert channel.this_layer_white_split
++    assert channel.underlying_black_split
++    assert channel.underlying_white_split
++    assert channel.describe()
++
++
++def test_channel_invalid_values() -> None:
++    with pytest.raises(ValueError):
++        BlendRangeChannel(this_layer_black=(0, 256))
++    with pytest.raises(ValueError):
++        BlendRangeChannel(this_layer_black=(0, -1))
++    with pytest.raises(ValueError):
++        BlendRangeChannel(this_layer_black=(0, 1, 2))  # type: ignore[arg-type]
++
++
++def test_channel_visibility() -> None:
++    channel = BlendRangeChannel.from_values(128)
++    values = np.linspace(0.0, 1.0, 8, dtype=np.float32).reshape(1, 8, 1)
++    backdrop = np.ones((1, 8, 1), dtype=np.float32)
++    weight = channel.compute_visibility(values, backdrop)
++    assert weight.shape == (1, 8, 1)
++    assert (weight[..., 0] == 0.0).sum() == 4  # Dark values are hidden.
++    assert (weight[..., 0] == 1.0).sum() == 4
++
++    channel = BlendRangeChannel.from_values(0, 255, 0, 128)
++    weight = channel.compute_visibility(
++        np.ones((1, 8, 1), dtype=np.float32), backdrop
++    )
++    assert (weight == 0.0).all()
++
++
++def test_ranges_default() -> None:
++    ranges = BlendRanges.from_channels()
++    assert ranges.is_default
++    assert ranges.channel_count == 0
++    assert len(ranges) == 0
++    assert list(ranges) == []
++    assert ranges.composite.is_default
++    assert ranges.describe()
++
++    ranges = BlendRanges(
++        BlendRangeChannel.default(),
++        [BlendRangeChannel.default() for _ in range(3)],
++    )
++    assert ranges.channel_count == 3
++    assert len(ranges) == 3
++    assert [channel for channel in ranges] == ranges.channels
++    assert ranges[0] == ranges[-3] == ranges[-1]
++    assert ranges.is_default
++
++
++def test_ranges_from_raw() -> None:
++    raw = LayerBlendingRanges()
++    ranges = BlendRanges.from_raw(raw)
++    assert ranges.channel_count == 4
++    assert ranges.is_default
++
++    raw.composite_ranges = [(0, 65535), (0, 65535)]
++    raw.channel_ranges = [[(0, 65535), (0, 65535)], [(100, 65535), (0, 65535)]]
++    ranges = BlendRanges.from_raw(raw)
++    assert ranges.channel_count == 2
++    assert not ranges.is_default
++    assert ranges[1].this_layer_black == (100, 0)
++
++    # Null ranges.
++    ranges = BlendRanges.from_raw(LayerBlendingRanges(None, None))
++    assert ranges.channel_count == 0
++    assert ranges.composite.is_default
++    assert ranges.is_default
++
++
++def test_ranges_apply_to_raw() -> None:
++    ranges = BlendRanges.from_channels(
++        BlendRangeChannel.from_values(30),
++        [BlendRangeChannel.from_values(0, 200), BlendRangeChannel.from_values(5)],
++    )
++    raw = LayerBlendingRanges()
++    ranges.apply_to_raw(raw)
++    assert raw.composite_ranges == [(30 | (30 << 8), 65535), (0, 65535)]
++    assert raw.channel_ranges[0] == [(0, 51400), (0, 65535)]
++    assert raw.channel_ranges[1] == [(1285, 65535), (0, 65535)]
++    assert BlendRanges.from_raw(raw) == ranges
++
++
++def test_ranges_visibility() -> None:
++    ranges = BlendRanges.from_channels(
++        BlendRangeChannel.default(), [BlendRangeChannel.default()] * 3
++    )
++    source = np.zeros((4, 4, 3), dtype=np.float32)
++    backdrop = np.ones((4, 4, 3), dtype=np.float32)
++    weight = ranges.compute_visibility(source, backdrop)
++    assert weight.shape == (4, 4, 1)
++    assert (weight == 1.0).all()
++
++    image = ranges.to_pil_mask(source, backdrop)
++    assert image.mode == "L"
++    assert image.size == (4, 4)
++
++    ranges.composite.this_layer_black = (0, 128)
++    weight = ranges.compute_visibility(
++        np.linspace(0.0, 1.0, 48, dtype=np.float32).reshape(4, 4, 3), backdrop
++    )
++    assert weight.shape == (4, 4, 1)
++    assert 0.0 <= weight.min() < weight.max() <= 1.0
++    assert weight[3, 3, 0] == 1.0
++    image = ranges.to_pil_mask(source, backdrop)
++    assert image.mode == "L"
++    assert np.asarray(image).shape == (4, 4)
++
++
++def test_layer_blend_ranges() -> None:
++    psd = PSDImage.open(full_name("blend-and-clipping.psd"))
++    layer = psd[0]
++    assert layer.blend_ranges.is_default
++    layer.blend_ranges.composite.this_layer_black = (10, 20)
++    assert not layer.blend_ranges.is_default
++    assert layer.blend_ranges.composite.this_layer_black_split
++    assert layer._record.blending_ranges.composite_ranges[0][0] == 10 | (20 << 8)
++    with io.BytesIO() as f:
++        psd.save(f)
++        f.seek(0)
++        psd2 = PSDImage.open(f)
++    assert psd2[0].blend_ranges.composite.this_layer_black == (10, 20)
++    assert psd2[0].blend_ranges.channel_count == layer.blend_ranges.channel_count
++
++
++def test_layer_blend_ranges_null() -> None:
++    psd = PSDImage.open(full_name("1layer.psd"))
++    layer = psd[0]
++    assert layer._record.blending_ranges.composite_ranges is None
++    assert layer.blend_ranges.channel_count == 0
++    assert layer.blend_ranges.composite.is_default
++    layer.blend_ranges.composite.underlying_black = (20, 40)
++    with io.BytesIO() as f:
++        psd.save(f)
++        f.seek(0)
++        psd2 = PSDImage.open(f)
++    assert psd2[0].blend_ranges.composite.underlying_black == (20, 40)
++    assert psd2[0].blend_ranges.channel_count == 0
++
++
++def test_layer_blend_ranges_setter() -> None:
++    psd = PSDImage.open(full_name("1layer.psd"))
++    layer = psd[0]
++    layer.blend_ranges = BlendRanges.from_channels(
++        BlendRangeChannel.from_values(64), [BlendRangeChannel.default()] * 3
++    )
++    assert layer._record.blending_ranges.composite_ranges[0] == (64 | (64 << 8), 65535)
++    assert layer.blend_ranges.channel_count == 3
++
++
++def test_invalid_raw_ranges() -> None:
++    with pytest.raises(ValueError):
++        LayerBlendingRanges([(0, 1)]).write(io.BytesIO())
++    with pytest.raises(ValueError):
++        LayerBlendingRanges(
++            [(0, 1), (0, 1)], [[(0, 1), (0, 1)], [(0, 1)]]
++        ).write(io.BytesIO())
++    # Valid data does not raise.
++    LayerBlendingRanges(
++        [(0, 1), (0, 1)], [[(0, 1), (0, 1)], [(0, 1), (0, 1)]]
++    ).write(io.BytesIO())
++
++
++@pytest.mark.composite
++def test_composite_blend_ranges() -> None:
++    """Blend-if hides the layer where the condition is not met."""
++    aggdraw = pytest.importorskip("aggdraw")  # noqa: F841
++
++    psd = PSDImage.new(mode="RGB", size=(4, 4))
++    psd.create_pixel_layer(Image.new("RGB", (4, 4), (255, 255, 255)))
++    layer = psd.create_pixel_layer(Image.new("RGB", (4, 4), (0, 0, 0)))
++    assert np.asarray(psd.composite())[0, 0, 0] == 0
++
++    layer.blend_ranges.composite.this_layer_black = (100, 100)
++    assert np.asarray(psd.composite())[0, 0, 0] == 255
++
++    layer.blend_ranges.composite.this_layer_black = (0, 0)
++    layer.blend_ranges.composite.underlying_white = (100, 100)
++    assert np.asarray(psd.composite())[0, 0, 0] == 255

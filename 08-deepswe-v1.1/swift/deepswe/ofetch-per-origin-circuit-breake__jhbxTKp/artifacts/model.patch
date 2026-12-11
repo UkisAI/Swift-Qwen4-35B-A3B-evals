@@ -1,0 +1,1360 @@
+diff --git a/README.md b/README.md
+index ff610bf..ec2a7d7 100644
+--- a/README.md
++++ b/README.md
+@@ -136,6 +136,60 @@ await ofetch("http://google.com/404", {
+ });
+ ```
+ 
++## ⚡️ Circuit Breaker
++
++`ofetch` can opt-in to a per-origin circuit breaker that stops calling unhealthy
++origins until they recover:
++
++```ts
++await ofetch("http://unstable.example.com/api", {
++  circuitBreaker: true,
++});
++
++// or with custom options
++await ofetch("http://unstable.example.com/api", {
++  circuitBreaker: {
++    threshold: 3, // consecutive failures before opening the circuit
++    cooldown: 10_000, // ms the circuit stays open before probing again
++    halfOpenMaxRequests: 1, // concurrent probes allowed while half-open
++    failureStatusCodes: [500, 502, 503, 504],
++  },
++});
++```
++
++While the circuit is `open` (or the half-open probe quota is exhausted), requests
++to the same origin are rejected immediately with a `Circuit breaker is open`
++error and the underlying `fetch` is **not** called.
++
++**States and transitions:**
++
++- `closed` -> `open` once `threshold` consecutive failures are recorded
++- `open` -> `half-open` once `cooldown` elapsed (a single probe is allowed)
++- `half-open` -> `closed` when the probe succeeds
++- `half-open` -> `open` when the probe fails (the cooldown restarts)
++
++A successful request resets the failure streak to `0`.
++
++Circuits are keyed by **origin** (`http://unstable.example.com`), so all paths of
++an origin share one circuit. Requests to different origins are tracked
++independently. Clients created with `.create()` share the circuit state of their
++parent.
++
++The following count as a circuit failure:
++
++- network/fetch rejections
++- body read/stream consumption errors and response parsing errors
++- errors thrown by `parseResponse`, `onRequestError`, `onResponse` or `onResponseError`
++- response statuses listed in `failureStatusCodes`
++  (default: `[408, 409, 425, 429, 500, 502, 503, 504]`)
++
++Other error statuses still reject as usual but neither count as a failure nor
++reset the failure streak.
++
++A logical request (a single external call, including internal retries) is
++accounted once, and one half-open probe keeps its slot for the whole logical
++request.
++
+ ## ✔️ Type Friendly
+ 
+ The response can be type assisted:
+diff --git a/src/circuit-breaker.ts b/src/circuit-breaker.ts
+new file mode 100644
+index 0000000..46f7988
+--- /dev/null
++++ b/src/circuit-breaker.ts
+@@ -0,0 +1,251 @@
++import type {
++  CircuitBreakerEntry,
++  CircuitBreakerOptions,
++  CircuitBreakerRegistry,
++  CircuitBreakerState,
++  FetchOptions,
++  FetchRequest,
++  ResolvedCircuitBreakerOptions,
++} from "./types.ts";
++
++/**
++ * https://developer.mozilla.org/en-US/docs/Web/HTTP/Status
++ */
++const defaultFailureStatusCodes: number[] = [
++  408, // Request Timeout
++  409, // Conflict
++  425, // Too Early (Experimental)
++  429, // Too Many Requests
++  500, // Internal Server Error
++  502, // Bad Gateway
++  503, // Service Unavailable
++  504, // Gateway Timeout
++];
++
++/** Fallback key used when the request origin cannot be resolved. */
++const unknownOriginKey = "\u0000unknown-origin";
++
++/** Message used when a request is short-circuited by an open circuit. */
++export const circuitBreakerOpenMessage = "Circuit breaker is open";
++
++type CircuitEntry = CircuitBreakerEntry;
++
++/**
++ * A reservation for one logical request.
++ *
++ * `release` has to be called once the logical request (including any internal
++ * retries) is settled when the request holds a half-open slot.
++ */
++export interface CircuitBreakerTicket {
++  /** Resolved origin key used for tracking. */
++  key: string;
++  /** Whether this request was allowed as a half-open probe. */
++  halfOpen: boolean;
++  /** Resolved options in effect for the request. */
++  options: ResolvedCircuitBreakerOptions;
++  release: () => void;
++}
++
++export interface CircuitBreaker {
++  registry: CircuitBreakerRegistry;
++  /** Reserve a slot or `undefined` when the circuit is blocking the request. */
++  reserve: (
++    request: FetchRequest,
++    options: FetchOptions<any, any> | undefined
++  ) => CircuitBreakerTicket | undefined;
++  recordSuccess: (ticket: CircuitBreakerTicket) => void;
++  recordFailure: (ticket: CircuitBreakerTicket) => void;
++}
++
++const protocolRE = /^([a-z][a-z\d+\-.]*:)?\/\//i;
++
++/**
++ * Resolve the URL of a request input (supports `string`, `URL` and `Request`).
++ */
++function resolveRequestURL(request: FetchRequest): string | undefined {
++  if (typeof request === "string") {
++    return request;
++  }
++  if (request instanceof URL) {
++    return request.href;
++  }
++  if (typeof request === "object" && request !== null && "url" in request) {
++    const url = (request as Request).url;
++    if (typeof url === "string") {
++      return url;
++    }
++  }
++  return undefined;
++}
++
++/**
++ * Resolve the origin used to key the circuit state.
++ *
++ * Relative requests are resolved against the `baseURL` (or the current
++ * location) so that every request to the same host shares one circuit.
++ */
++export function resolveCircuitOrigin(
++  request: FetchRequest,
++  baseURL?: string
++): string {
++  const url = resolveRequestURL(request);
++  if (url === undefined) {
++    return unknownOriginKey;
++  }
++
++  const absolute =
++    protocolRE.test(url) ||
++    (typeof baseURL === "string" && protocolRE.test(baseURL));
++
++  try {
++    return absolute
++      ? new URL(url).origin
++      : new URL(url, typeof baseURL === "string" ? baseURL : undefined).origin;
++  } catch {
++    // Invalid URL, keep going.
++  }
++
++  if (typeof baseURL === "string") {
++    try {
++      return new URL(baseURL).origin;
++    } catch {
++      // ignore
++    }
++  }
++
++  return unknownOriginKey;
++}
++
++/** Normalize the user provided (or defaulted) circuit breaker options. */
++export function resolveCircuitBreakerOptions(
++  options: CircuitBreakerOptions | boolean | undefined
++): ResolvedCircuitBreakerOptions | undefined {
++  if (!options) {
++    return undefined;
++  }
++  const input: CircuitBreakerOptions =
++    options === true ? {} : (options as CircuitBreakerOptions);
++  const {
++    threshold = 5,
++    cooldown = 30_000,
++    halfOpenMaxRequests = 1,
++    failureStatusCodes,
++  } = input;
++  return {
++    threshold: Number.isFinite(threshold) ? threshold : 5,
++    cooldown: Number.isFinite(cooldown) ? cooldown : 30_000,
++    halfOpenMaxRequests: Number.isFinite(halfOpenMaxRequests)
++      ? halfOpenMaxRequests
++      : 1,
++    failureStatusCodes: new Set(
++      Array.isArray(failureStatusCodes)
++        ? failureStatusCodes
++        : defaultFailureStatusCodes
++    ),
++  };
++}
++
++/**
++ * Create the circuit breaker used by a fetch client (and its children).
++ */
++export function createCircuitBreaker(
++  registry: CircuitBreakerRegistry = new Map()
++): CircuitBreaker {
++  function getEntry(key: string): CircuitEntry {
++    let entry = registry.get(key);
++    if (!entry) {
++      entry = { state: "closed", failures: 0, openedAt: 0, halfOpen: 0 };
++      registry.set(key, entry);
++    }
++    return entry;
++  }
++
++  /** `open` -> `half-open` once the cooldown has elapsed. */
++  function transition(
++    entry: CircuitEntry,
++    cooldown: number
++  ): CircuitBreakerState {
++    if (entry.state === "open" && Date.now() - entry.openedAt >= cooldown) {
++      entry.state = "half-open";
++      entry.halfOpen = 0;
++    }
++    return entry.state;
++  }
++
++  return {
++    registry,
++
++    reserve(request, options) {
++      const config = resolveCircuitBreakerOptions(
++        options?.circuitBreaker as CircuitBreakerOptions | boolean | undefined
++      );
++      if (!config) {
++        return undefined;
++      }
++      const key = resolveCircuitOrigin(
++        request,
++        options?.baseURL as string | undefined
++      );
++      const entry = getEntry(key);
++      const state = transition(entry, config.cooldown);
++
++      if (state === "open") {
++        // Blocked: the caller has to reject without hitting the network.
++        return undefined;
++      }
++
++      if (state === "half-open") {
++        const max = Math.max(config.halfOpenMaxRequests, 1);
++        if (entry.halfOpen >= max) {
++          // Half-open quota exceeded: fail fast.
++          return undefined;
++        }
++        // Keep the probe slot for the whole logical request (incl. retries).
++        entry.halfOpen++;
++        return {
++          key,
++          halfOpen: true,
++          options: config,
++          release: () => {
++            if (entry.halfOpen > 0) {
++              entry.halfOpen--;
++            }
++          },
++        };
++      }
++
++      return { key, halfOpen: false, options: config, release: () => {} };
++    },
++
++    recordSuccess(ticket) {
++      const entry = registry.get(ticket.key);
++      if (!entry) {
++        return;
++      }
++      // A successful logical request resets the failure streak.
++      entry.state = "closed";
++      entry.failures = 0;
++      entry.openedAt = 0;
++      entry.halfOpen = 0;
++    },
++
++    recordFailure(ticket) {
++      const entry = getEntry(ticket.key);
++      // A failed probe re-opens the circuit and restarts the cooldown from now.
++      if (transition(entry, ticket.options.cooldown) === "half-open") {
++        entry.state = "open";
++        entry.openedAt = Date.now();
++        return;
++      }
++      entry.failures++;
++      if (
++        entry.state === "closed" &&
++        entry.failures >= Math.max(ticket.options.threshold, 1)
++      ) {
++        entry.state = "open";
++        entry.openedAt = Date.now();
++        entry.halfOpen = 0;
++      }
++    },
++  };
++}
+diff --git a/src/error.ts b/src/error.ts
+index f1625f6..b61f0e1 100644
+--- a/src/error.ts
++++ b/src/error.ts
+@@ -1,3 +1,4 @@
++import { circuitBreakerOpenMessage } from "./circuit-breaker.ts";
+ import type { FetchContext, IFetchError } from "./types.ts";
+ 
+ // eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging
+@@ -65,3 +66,28 @@ export function createFetchError<T = any>(
+ 
+   return fetchError;
+ }
++
++/**
++ * Error used when a request is short-circuited by an open circuit breaker.
++ */
++export function createCircuitBreakerError<T = any>(
++  ctx: FetchContext<T>
++): IFetchError<T> {
++  const method =
++    (ctx.request as Request)?.method || ctx.options?.method || "GET";
++  const url = (ctx.request as Request)?.url || String(ctx.request) || "/";
++
++  const error: IFetchError<T> = new FetchError(
++    `${circuitBreakerOpenMessage}: [${method}] ${JSON.stringify(url)}`
++  );
++
++  for (const key of ["request", "options"] as const) {
++    Object.defineProperty(error, key, {
++      get() {
++        return ctx[key];
++      },
++    });
++  }
++
++  return error;
++}
+diff --git a/src/fetch.ts b/src/fetch.ts
+index 10c9158..d8f3361 100644
+--- a/src/fetch.ts
++++ b/src/fetch.ts
+@@ -1,6 +1,8 @@
+ import type { Readable } from "node:stream";
+ import { withBase, withQuery } from "./utils.url.ts";
+-import { createFetchError } from "./error.ts";
++import { createCircuitBreakerError, createFetchError } from "./error.ts";
++import { createCircuitBreaker } from "./circuit-breaker.ts";
++import type { CircuitBreakerTicket } from "./circuit-breaker.ts";
+ import {
+   isPayloadMethod,
+   isJSONSerializable,
+@@ -33,9 +35,33 @@ const retryStatusCodes = new Set([
+ // https://developer.mozilla.org/en-US/docs/Web/API/Response/body
+ const nullBodyResponses = new Set([101, 204, 205, 304]);
+ 
++/**
++ * Internal option used to pass the circuit breaker reservation of the logical
++ * request down to internal retries (one external call === one logical request).
++ */
++const circuitBreakerTicket = Symbol.for("ofetch.circuitBreakerTicket");
++
++/** Internal option tracking the settlement of the logical request. */
++const circuitBreakerState = Symbol.for("ofetch.circuitBreakerState");
++
++/**
++ * Outcome of the current logical request from the circuit breaker point of
++ * view. `failure` and `neutral` (neither success nor failure, for example a
++ * rejected non-listed status) are resolved on settle.
++ */
++type CircuitOutcome = "failure" | "success" | "neutral";
++interface CircuitOutcomeRef {
++  outcome: CircuitOutcome;
++}
++
+ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
+   const { fetch = globalThis.fetch } = globalOptions;
+ 
++  // Circuit breaker state is shared with clients created from this one.
++  const circuitBreaker = createCircuitBreaker(
++    globalOptions.circuitBreakerRegistry
++  );
++
+   async function onError(context: FetchContext): Promise<FetchResponse<any>> {
+     // Is Abort
+     // If it is an active abort, it will not retry automatically.
+@@ -166,6 +192,65 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
+       }
+     }
+ 
++    // Circuit breaker (opt-in, per origin).
++    // Internal retries share the reservation of the logical request.
++    const options = context.options as FetchOptions & Record<symbol, any>;
++    let ticket = options[circuitBreakerTicket] as
++      | CircuitBreakerTicket
++      | undefined;
++    if (!ticket) {
++      ticket = circuitBreaker.reserve(
++        context.request,
++        context.options as FetchOptions
++      );
++      if (context.options.circuitBreaker && !ticket) {
++        // Blocked by an open circuit: reject without calling `fetch`.
++        const blockedError = createCircuitBreakerError(context);
++        if (Error.captureStackTrace) {
++          Error.captureStackTrace(blockedError, $fetchRaw);
++        }
++        throw blockedError;
++      }
++      if (ticket) {
++        options[circuitBreakerTicket] = ticket;
++      }
++    }
++
++    // One logical request (including internal retries) === one outcome.
++    const outcome: CircuitOutcomeRef = { outcome: "failure" };
++    const shared = ticket
++      ? options[circuitBreakerState] ||
++        (options[circuitBreakerState] = { settled: false })
++      : undefined;
++    const settleCircuit = () => {
++      if (!ticket || !shared || shared.settled) {
++        return;
++      }
++      shared.settled = true;
++      if (outcome.outcome === "failure") {
++        circuitBreaker.recordFailure(ticket);
++      } else if (outcome.outcome === "success") {
++        circuitBreaker.recordSuccess(ticket);
++      }
++      ticket.release();
++    };
++
++    try {
++      const response = await $fetchRequest(context, ticket, outcome);
++      settleCircuit();
++      return response;
++    } catch (error) {
++      settleCircuit();
++      throw error;
++    }
++  };
++
++  /** Performs a single request (with internal retries) and body handling. */
++  async function $fetchRequest(
++    context: FetchContext,
++    ticket: CircuitBreakerTicket | undefined,
++    outcome: CircuitOutcomeRef
++  ): Promise<FetchResponse<any>> {
+     let abortTimeout: NodeJS.Timeout | undefined;
+ 
+     if (context.options.timeout) {
+@@ -212,23 +297,33 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
+           : context.options.responseType) ||
+         detectResponseType(context.response.headers.get("content-type") || "");
+ 
+-      switch (responseType) {
+-        case "json": {
+-          const data = await context.response.text();
+-          if (data) {
+-            const parseFunction = context.options.parseResponse || JSON.parse;
+-            context.response._data = parseFunction(data);
++      try {
++        switch (responseType) {
++          case "json": {
++            const data = await context.response.text();
++            if (data) {
++              const parseFunction = context.options.parseResponse || JSON.parse;
++              context.response._data = parseFunction(data);
++            }
++            break;
++          }
++          case "stream": {
++            context.response._data =
++              context.response.body || (context.response as any)._bodyInit; // (see refs above)
++            break;
++          }
++          default: {
++            context.response._data = await context.response[responseType]();
+           }
+-          break;
+-        }
+-        case "stream": {
+-          context.response._data =
+-            context.response.body || (context.response as any)._bodyInit; // (see refs above)
+-          break;
+         }
+-        default: {
+-          context.response._data = await context.response[responseType]();
++      } catch (error) {
++        // Body read/consumption or parsing errors (not retryable).
++        context.error = error as Error;
++        const parseError = createFetchError(context);
++        if (Error.captureStackTrace) {
++          Error.captureStackTrace(parseError, $fetchRaw);
+         }
++        throw parseError;
+       }
+     }
+ 
+@@ -239,6 +334,13 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
+       );
+     }
+ 
++    // Only statuses listed in the circuit breaker configuration are counted as
++    // circuit failures. Other (rejected) statuses are neither a success nor a
++    // failure for the circuit.
++    const circuitFailureStatus = Boolean(
++      ticket && ticket.options.failureStatusCodes.has(context.response.status)
++    );
++
+     if (
+       !context.options.ignoreResponseError &&
+       context.response.status >= 400 &&
+@@ -250,11 +352,17 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
+           context.options.onResponseError
+         );
+       }
++      if (ticket && !circuitFailureStatus) {
++        outcome.outcome = "neutral";
++      }
+       return await onError(context);
+     }
+ 
++    // Listed statuses still count when `ignoreResponseError` is enabled.
++    outcome.outcome = ticket && circuitFailureStatus ? "failure" : "success";
++
+     return context.response;
+-  };
++  }
+ 
+   const $fetch = async function $fetch(request, options) {
+     const r = await $fetchRaw(request, options);
+@@ -269,6 +377,8 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
+     createFetch({
+       ...globalOptions,
+       ...customGlobalOptions,
++      circuitBreakerRegistry:
++        customGlobalOptions.circuitBreakerRegistry || circuitBreaker.registry,
+       defaults: {
+         ...globalOptions.defaults,
+         ...customGlobalOptions.defaults,
+diff --git a/src/types.ts b/src/types.ts
+index 66a84fa..d82fb22 100644
+--- a/src/types.ts
++++ b/src/types.ts
+@@ -12,7 +12,7 @@ export interface $Fetch {
+     options?: FetchOptions<R>
+   ): Promise<FetchResponse<MappedResponseType<R, T>>>;
+   native: Fetch;
+-  create(defaults: FetchOptions, globalOptions?: CreateFetchOptions): $Fetch;
++  create(defaults?: FetchOptions, globalOptions?: CreateFetchOptions): $Fetch;
+ }
+ 
+ // --------------------------
+@@ -68,6 +68,51 @@ export interface FetchOptions<R extends ResponseType = ResponseType, T = any>
+ 
+   /** Default is [408, 409, 425, 429, 500, 502, 503, 504] */
+   retryStatusCodes?: number[];
++
++  /**
++   * Opt-in per-origin circuit breaker.
++   *
++   * Set to `true` for defaults or pass a custom configuration.
++   *
++   * When enabled, requests are tracked per URL origin and repeated failures
++   * will short-circuit further calls to the same origin while it is
++   * considered unhealthy.
++   */
++  circuitBreaker?: CircuitBreakerOptions | boolean;
++}
++
++export type CircuitBreakerState = "closed" | "open" | "half-open";
++
++export interface CircuitBreakerEntry {
++  state: CircuitBreakerState;
++  /** Consecutive failures (while `closed`). */
++  failures: number;
++  /** `Date.now()` timestamp of the failure that opened the circuit. */
++  openedAt: number;
++  /** Amount of in-flight half-open probes. */
++  halfOpen: number;
++}
++
++/** Per origin circuit breaker state registry (shared between clients). */
++export type CircuitBreakerRegistry = Map<string, CircuitBreakerEntry>;
++
++export interface CircuitBreakerOptions {
++  /** Consecutive failures required to open the circuit. Default is `5`. */
++  threshold?: number;
++
++  /** Time in milliseconds the circuit stays open before probing again. Default is `30_000`. */
++  cooldown?: number;
++
++  /** Amount of concurrent probe requests allowed in half-open state. Default is `1`. */
++  halfOpenMaxRequests?: number;
++
++  /** Response statuses counted as circuit failures. */
++  failureStatusCodes?: number[];
++}
++
++export interface ResolvedCircuitBreakerOptions
++  extends Required<Omit<CircuitBreakerOptions, "failureStatusCodes">> {
++  failureStatusCodes: Set<number>;
+ }
+ 
+ export interface ResolvedFetchOptions<
+@@ -80,6 +125,13 @@ export interface ResolvedFetchOptions<
+ export interface CreateFetchOptions {
+   defaults?: FetchOptions;
+   fetch?: Fetch;
++  /**
++   * Shared circuit breaker state (per origin).
++   *
++   * Clients created with `.create()` inherit the registry of their parent,
++   * therefore they share the circuit state.
++   */
++  circuitBreakerRegistry?: CircuitBreakerRegistry;
+ }
+ 
+ export type GlobalOptions = Pick<
+@@ -159,7 +211,7 @@ export interface IFetchError<T = any> extends Error {
+ 
+ export type Fetch = typeof globalThis.fetch;
+ 
+-export type FetchRequest = RequestInfo;
++export type FetchRequest = RequestInfo | URL;
+ 
+ export interface SearchParameters {
+   [key: string]: any;
+diff --git a/test/circuit-breaker.test.ts b/test/circuit-breaker.test.ts
+new file mode 100644
+index 0000000..33938e8
+--- /dev/null
++++ b/test/circuit-breaker.test.ts
+@@ -0,0 +1,702 @@
++import { describe, it, expect, vi, afterEach } from "vitest";
++import { createFetch, $fetch } from "../src/index.ts";
++import type { $Fetch } from "../src/index.ts";
++
++const origin = "http://api.test";
++const url = (path: string) => origin + path;
++
++type MockFetch = ReturnType<typeof vi.fn> & ((...args: any[]) => any);
++
++function json(body?: unknown, status = 200): Response {
++  return new Response(JSON.stringify(body ?? { ok: true }), {
++    status,
++    headers: { "content-type": "application/json" },
++  });
++}
++
++function text(body: string, status: number): Response {
++  return new Response(body, { status });
++}
++
++/**
++ * Create a `fetch` mock.
++ *
++ * The handler is called with `(input, init, callIndex)`.
++ */
++function mockFetch(
++  handler: (request: any, options?: any, call?: number) => any
++): MockFetch {
++  let call = 0;
++  return vi.fn((...args: any[]) => handler(args[0], args[1], call++)) as any;
++}
++
++/** Controllable clock (`Date.now()` is used for the cooldown). */
++function useClock(): { now: () => number; advance: (ms: number) => void } {
++  const state = { time: 1_700_000_000_000 };
++  vi.spyOn(Date, "now").mockImplementation(() => state.time);
++  return {
++    now: () => state.time,
++    advance: (ms: number) => {
++      state.time += ms;
++    },
++  };
++}
++
++/** Flush pending promises/timers (without fake timers). */
++async function flush(times = 5): Promise<void> {
++  for (let i = 0; i < times; i++) {
++    await new Promise((resolve) => setTimeout(resolve, 0));
++  }
++}
++
++afterEach(() => {
++  vi.restoreAllMocks();
++});
++
++describe("circuit breaker", () => {
++  it("is opt-in", async () => {
++    const fetchMock = mockFetch(() => text("error", 503));
++    const client = createFetch({ fetch: fetchMock as any }).create({
++      retry: 0,
++    });
++
++    for (let i = 0; i < 8; i++) {
++      await expect(client(url("/a"))).rejects.toThrow(/503/);
++    }
++
++    expect(fetchMock).toHaveBeenCalledTimes(8);
++  });
++
++  it("opens the circuit after the default threshold and cooldown", async () => {
++    const clock = useClock();
++    const fetchMock = mockFetch(() => text("error", 503));
++    const client = createFetch({ fetch: fetchMock as any }).create({
++      retry: 0,
++    });
++
++    // Default threshold is 5
++    for (let i = 0; i < 5; i++) {
++      await expect(
++        client(url(`/a-${i}`), { circuitBreaker: true })
++      ).rejects.toThrow(/503/);
++    }
++    expect(fetchMock).toHaveBeenCalledTimes(5);
++
++    // Blocked (and `fetch` is not called)
++    await expect(
++      client(url("/blocked"), { circuitBreaker: true })
++    ).rejects.toThrow("Circuit breaker is open");
++    expect(fetchMock).toHaveBeenCalledTimes(5);
++
++    // Default cooldown is 30 seconds
++    clock.advance(29_999);
++    await expect(
++      client(url("/blocked"), { circuitBreaker: true })
++    ).rejects.toThrow("Circuit breaker is open");
++    expect(fetchMock).toHaveBeenCalledTimes(5);
++  });
++
++  it("supports custom threshold, cooldown and failureStatusCodes", async () => {
++    const clock = useClock();
++    const fetchMock = mockFetch((_req, _opts, call) =>
++      call === 0 ? text("nope", 418) : text("error", 500)
++    );
++    const client = createFetch({ fetch: fetchMock as any }).create({
++      retry: 0,
++    });
++    const options = {
++      circuitBreaker: {
++        threshold: 2,
++        cooldown: 1000,
++        failureStatusCodes: [500],
++      },
++    };
++
++    // 418 is not a listed failure status (neither success nor failure)
++    await expect(client(url("/a"), options)).rejects.toThrow(/418/);
++    await expect(client(url("/b"), options)).rejects.toThrow(/500/);
++    await expect(client(url("/c"), options)).rejects.toThrow(/500/);
++    await expect(client(url("/d"), options)).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++    expect(fetchMock).toHaveBeenCalledTimes(3);
++
++    // Custom cooldown
++    clock.advance(999);
++    await expect(client(url("/e"), options)).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++    clock.advance(1);
++    await expect(client(url("/f"), options)).rejects.toThrow(/500/);
++    expect(fetchMock).toHaveBeenCalledTimes(4);
++  });
++
++  it("counts network errors", async () => {
++    const fetchMock = mockFetch(() => {
++      throw new TypeError("fetch failed");
++    });
++    const client = createFetch({ fetch: fetchMock as any }).create({
++      retry: 0,
++      circuitBreaker: { threshold: 2, cooldown: 10_000 },
++    });
++
++    await expect(client(url("/a"))).rejects.toThrow("fetch failed");
++    await expect(client(url("/b"))).rejects.toThrow("fetch failed");
++    await expect(client(url("/c"))).rejects.toThrow("Circuit breaker is open");
++    expect(fetchMock).toHaveBeenCalledTimes(2);
++  });
++
++  it("counts body read (stream consumption) errors", async () => {
++    const consumed = json();
++    await consumed.text(); // body already consumed
++    const fetchMock = mockFetch(() => consumed);
++    const client = createFetch({ fetch: fetchMock as any }).create({
++      retry: 0,
++      circuitBreaker: { threshold: 2, cooldown: 10_000 },
++    });
++
++    await expect(client(url("/a"))).rejects.toThrow();
++    await expect(client(url("/b"))).rejects.toThrow();
++    await expect(client(url("/c"))).rejects.toThrow("Circuit breaker is open");
++    expect(fetchMock).toHaveBeenCalledTimes(2);
++  });
++
++  it("counts response parsing errors", async () => {
++    const client1 = createFetch({
++      fetch: mockFetch(() => text("{not json", 200)) as any,
++    }).create({
++      retry: 0,
++      circuitBreaker: { threshold: 2, cooldown: 10_000 },
++      parseResponse: () => {
++        throw new Error("cannot parse");
++      },
++    });
++    await expect(client1(url("/a"))).rejects.toThrow("cannot parse");
++    await expect(client1(url("/b"))).rejects.toThrow("cannot parse");
++    await expect(client1(url("/c"))).rejects.toThrow("Circuit breaker is open");
++
++    const client2 = createFetch({
++      fetch: mockFetch(() => text("{not json", 200)) as any,
++    }).create({
++      retry: 0,
++      responseType: "json",
++      circuitBreaker: { threshold: 2, cooldown: 10_000 },
++    });
++    await expect(client2(url("/a"))).rejects.toThrow();
++    await expect(client2(url("/b"))).rejects.toThrow();
++    await expect(client2(url("/c"))).rejects.toThrow("Circuit breaker is open");
++  });
++
++  it("counts hook errors", async () => {
++    const cases: [string, Record<string, any>][] = [
++      [
++        "onRequestError",
++        {
++          onRequestError: () => Promise.reject(new Error("hook request error")),
++        },
++      ],
++      ["onResponse", { onResponse: () => Promise.reject(new Error("hook")) }],
++      [
++        "onResponseError",
++        {
++          onResponseError: () =>
++            Promise.reject(new Error("hook response error")),
++        },
++      ],
++    ];
++
++    for (const [_name, hooks] of cases) {
++      const fetchMock = mockFetch(() => text("error", 503));
++      const client = createFetch({ fetch: fetchMock as any }).create({
++        retry: 0,
++        circuitBreaker: { threshold: 2, cooldown: 10_000 },
++        ...hooks,
++      } as any);
++
++      await expect(client(url("/a"))).rejects.toThrow();
++      await expect(client(url("/b"))).rejects.toThrow();
++      await expect(client(url("/c"))).rejects.toThrow(
++        "Circuit breaker is open"
++      );
++      expect(fetchMock).toHaveBeenCalledTimes(2);
++    }
++  });
++
++  it("does not count non listed error statuses", async () => {
++    const fetchMock = mockFetch(() => text("Forbidden", 403));
++    const client = createFetch({ fetch: fetchMock as any }).create({
++      retry: 0,
++      circuitBreaker: { threshold: 2, cooldown: 10_000 },
++    });
++
++    for (let i = 0; i < 5; i++) {
++      await expect(client(url(`/a-${i}`))).rejects.toThrow(/403/);
++    }
++    expect(fetchMock).toHaveBeenCalledTimes(5);
++  });
++
++  it("does not reset failure streaks on non listed error statuses", async () => {
++    const fetchMock = mockFetch((_req, _opts, call) =>
++      call === 1 ? text("Forbidden", 403) : text("error", 500)
++    );
++    const client = createFetch({ fetch: fetchMock as any }).create({
++      retry: 0,
++      circuitBreaker: { threshold: 2, cooldown: 10_000 },
++    });
++
++    await expect(client(url("/a"))).rejects.toThrow(/500/);
++    await expect(client(url("/b"))).rejects.toThrow(/403/); // neutral
++    await expect(client(url("/c"))).rejects.toThrow(/500/);
++    await expect(client(url("/d"))).rejects.toThrow("Circuit breaker is open");
++    expect(fetchMock).toHaveBeenCalledTimes(3);
++  });
++
++  it("counts listed statuses when ignoreResponseError is enabled", async () => {
++    const fetchMock = mockFetch(() => text("error", 503));
++    const client = createFetch({ fetch: fetchMock as any }).create({
++      retry: 0,
++      circuitBreaker: { threshold: 2, cooldown: 10_000 },
++      ignoreResponseError: true,
++    } as any);
++
++    // Resolves (response errors are ignored) but still counts as failure
++    expect((await client.raw(url("/a"))).status).toBe(503);
++    expect((await client.raw(url("/b"))).status).toBe(503);
++    await expect(client(url("/c"))).rejects.toThrow("Circuit breaker is open");
++    expect(fetchMock).toHaveBeenCalledTimes(2);
++  });
++
++  it("does not treat non listed statuses as success", async () => {
++    const clock = useClock();
++    const fetchMock = mockFetch((_req, _opts, call) => {
++      // 500, 500 -> open | 403 -> neutral probe | 500 -> failed probe
++      switch (call) {
++        case 2: {
++          return text("Forbidden", 403);
++        }
++        default: {
++          return text("error", 500);
++        }
++      }
++    });
++    const client = createFetch({ fetch: fetchMock as any }).create({
++      retry: 0,
++      circuitBreaker: { threshold: 2, cooldown: 10_000 },
++    });
++
++    await expect(client(url("/a"))).rejects.toThrow(/500/);
++    await expect(client(url("/b"))).rejects.toThrow(/500/);
++    await expect(client(url("/c"))).rejects.toThrow("Circuit breaker is open");
++
++    // A rejected non listed status is neither a success nor a failure:
++    // the circuit stays half-open (and does not close).
++    clock.advance(10_000);
++    await expect(client(url("/d"))).rejects.toThrow(/403/);
++    await expect(client(url("/e"))).rejects.toThrow(/500/); // still probing
++    expect(fetchMock).toHaveBeenCalledTimes(4);
++    // ... and the failed probe re-opened the circuit
++    await expect(client(url("/f"))).rejects.toThrow("Circuit breaker is open");
++    expect(fetchMock).toHaveBeenCalledTimes(4);
++  });
++
++  it("resets failures on success", async () => {
++    const fetchMock = mockFetch((_req, _opts, call) =>
++      call! % 2 === 0 ? text("error", 500) : json()
++    );
++    const client = createFetch({ fetch: fetchMock as any }).create({
++      retry: 0,
++      circuitBreaker: { threshold: 2, cooldown: 10_000 },
++    });
++
++    for (let i = 0; i < 6; i++) {
++      if (i % 2 === 0) {
++        await expect(client(url(`/a-${i}`))).rejects.toThrow(/500/);
++      } else {
++        expect(await client(url(`/a-${i}`))).toEqual({ ok: true });
++      }
++    }
++    expect(fetchMock).toHaveBeenCalledTimes(6);
++  });
++
++  it("records a single failure per logical request when retries are exhausted", async () => {
++    const fetchMock = mockFetch(() => text("error", 503));
++    const client = createFetch({ fetch: fetchMock as any }).create({
++      retry: 2,
++      circuitBreaker: { threshold: 2, cooldown: 10_000 },
++    });
++
++    await expect(client(url("/a"))).rejects.toThrow(/503/);
++    expect(fetchMock).toHaveBeenCalledTimes(3); // 1 + 2 retries
++
++    // One logical request === one failure (not one per attempt)
++    await expect(client(url("/b"))).rejects.toThrow(/503/);
++    expect(fetchMock).toHaveBeenCalledTimes(6);
++
++    await expect(client(url("/c"))).rejects.toThrow("Circuit breaker is open");
++    expect(fetchMock).toHaveBeenCalledTimes(6);
++  });
++
++  it("does not record a failure when a retry succeeds", async () => {
++    const fetchMock = mockFetch((_req, _opts, call) =>
++      call === 0 ? text("error", 503) : json()
++    );
++    const client = createFetch({ fetch: fetchMock as any }).create({
++      retry: 1,
++      circuitBreaker: { threshold: 1, cooldown: 10_000 },
++    });
++
++    expect(await client(url("/a"))).toEqual({ ok: true });
++    expect(fetchMock).toHaveBeenCalledTimes(2);
++    expect(await client(url("/b"))).toEqual({ ok: true });
++    expect(fetchMock).toHaveBeenCalledTimes(3);
++  });
++
++  it("closes the circuit again when a half-open probe succeeds", async () => {
++    const clock = useClock();
++    let failing = true;
++    const fetchMock = mockFetch(() =>
++      failing ? text("error", 500) : json({ ok: true })
++    );
++    const client = createFetch({ fetch: fetchMock as any }).create({
++      retry: 0,
++      circuitBreaker: { threshold: 2, cooldown: 5000 },
++    });
++
++    await expect(client(url("/a"))).rejects.toThrow();
++    await expect(client(url("/b"))).rejects.toThrow();
++    await expect(client(url("/c"))).rejects.toThrow("Circuit breaker is open");
++
++    // Blocked before the cooldown elapsed
++    clock.advance(4999);
++    await expect(client(url("/d"))).rejects.toThrow("Circuit breaker is open");
++    expect(fetchMock).toHaveBeenCalledTimes(2);
++
++    // One probe allowed after the cooldown
++    clock.advance(1);
++    failing = false;
++    expect(await client(url("/e"))).toEqual({ ok: true });
++    expect(fetchMock).toHaveBeenCalledTimes(3);
++
++    // Circuit closed again
++    expect(await client(url("/f"))).toEqual({ ok: true });
++    expect(fetchMock).toHaveBeenCalledTimes(4);
++  });
++
++  it("re-opens the circuit and restarts the cooldown on a failed probe", async () => {
++    const clock = useClock();
++    const fetchMock = mockFetch(() => text("error", 500));
++    const client = createFetch({ fetch: fetchMock as any }).create({
++      retry: 0,
++      circuitBreaker: { threshold: 1, cooldown: 5000 },
++    });
++
++    await expect(client(url("/a"))).rejects.toThrow(/500/);
++    await expect(client(url("/b"))).rejects.toThrow("Circuit breaker is open");
++
++    clock.advance(5000);
++    await expect(client(url("/c"))).rejects.toThrow(/500/); // failed probe
++    expect(fetchMock).toHaveBeenCalledTimes(2);
++
++    // Cooldown restarted from the failed probe
++    clock.advance(4999);
++    await expect(client(url("/d"))).rejects.toThrow("Circuit breaker is open");
++    expect(fetchMock).toHaveBeenCalledTimes(2);
++
++    clock.advance(1);
++    await expect(client(url("/e"))).rejects.toThrow(/500/);
++    expect(fetchMock).toHaveBeenCalledTimes(3);
++  });
++
++  it("limits concurrent half-open probes", async () => {
++    const clock = useClock();
++    const pending: ((value: Response) => void)[] = [];
++    const fetchMock = mockFetch((_req, _opts, call) => {
++      if (call === 0) {
++        return text("error", 500);
++      }
++      if (call! < 3) {
++        return new Promise<Response>((resolve) => pending.push(resolve));
++      }
++      return json();
++    });
++    const client = createFetch({ fetch: fetchMock as any }).create({
++      retry: 0,
++      circuitBreaker: {
++        threshold: 1,
++        cooldown: 1000,
++        halfOpenMaxRequests: 2,
++      },
++    });
++
++    await expect(client(url("/a"))).rejects.toThrow(/500/);
++    clock.advance(1000);
++
++    const probe1 = client(url("/probe-1"));
++    const probe2 = client(url("/probe-2"));
++    await flush();
++    expect(fetchMock).toHaveBeenCalledTimes(3);
++
++    // Quota exhausted -> fail fast (without calling fetch)
++    await expect(client(url("/probe-3"))).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++    expect(fetchMock).toHaveBeenCalledTimes(3);
++
++    // Release the probes with a success
++    const [resolve1, resolve2] = pending;
++    resolve1(json());
++    resolve2(json());
++    expect(await probe1).toEqual({ ok: true });
++    expect(await probe2).toEqual({ ok: true });
++
++    // Slots released and circuit closed
++    expect(await client(url("/after"))).toEqual({ ok: true });
++    expect(fetchMock).toHaveBeenCalledTimes(4);
++  });
++
++  it("keeps the half-open slot for the whole logical request (incl. retries)", async () => {
++    const clock = useClock();
++    const pending: ((value: Response) => void)[] = [];
++    const fetchMock = mockFetch((_req, _opts, call) => {
++      if (call === 0) {
++        return text("error", 500);
++      }
++      return new Promise<Response>((resolve) => pending.push(resolve));
++    });
++    const client = createFetch({ fetch: fetchMock as any }).create({
++      retry: 1,
++      circuitBreaker: { threshold: 1, cooldown: 1000 },
++    });
++
++    // First (failing) logical request: 1 attempt + 1 retry
++    const first = client(url("/a"));
++    await flush();
++    expect(fetchMock).toHaveBeenCalledTimes(2);
++    pending[0](text("error", 500));
++    await expect(first).rejects.toThrow(/500/);
++    await expect(client(url("/blocked"))).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++
++    clock.advance(1000);
++
++    // Half-open probe: first attempt fails and is retried internally
++    const probe = client(url("/probe"));
++    await flush();
++    expect(fetchMock).toHaveBeenCalledTimes(3);
++    pending[1](text("error", 500));
++    await flush();
++    expect(fetchMock).toHaveBeenCalledTimes(4); // retry attempt
++
++    // The probe still holds the slot while retrying
++    await expect(client(url("/other"))).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++    expect(fetchMock).toHaveBeenCalledTimes(4);
++
++    pending[2](text("error", 500));
++    await expect(probe).rejects.toThrow(/500/);
++
++    // The failed probe re-opened the circuit
++    await expect(client(url("/x"))).rejects.toThrow("Circuit breaker is open");
++    expect(fetchMock).toHaveBeenCalledTimes(4);
++  });
++
++  it("shares circuit state between clients created with .create()", async () => {
++    const fetchMock = mockFetch(() => text("error", 500));
++    const parent = createFetch({ fetch: fetchMock as any }).create({
++      retry: 0,
++      circuitBreaker: { threshold: 2, cooldown: 10_000 },
++    });
++    const child: $Fetch = parent.create({ baseURL: origin });
++
++    await expect(child(url("/a"))).rejects.toThrow(/500/);
++    await expect(parent(url("/b"))).rejects.toThrow(/500/);
++    await expect(child(url("/c"))).rejects.toThrow("Circuit breaker is open");
++    expect(fetchMock).toHaveBeenCalledTimes(2);
++  });
++
++  it("does not share circuit state between separate clients", async () => {
++    const fetchMock = mockFetch(() => text("error", 500));
++    const a = createFetch({ fetch: fetchMock as any }).create({
++      retry: 0,
++      circuitBreaker: { threshold: 1, cooldown: 10_000 },
++    });
++    const b = createFetch({ fetch: fetchMock as any }).create({
++      retry: 0,
++      circuitBreaker: { threshold: 1, cooldown: 10_000 },
++    });
++
++    await expect(a(url("/a"))).rejects.toThrow(/500/);
++    await expect(b(url("/a"))).rejects.toThrow(/500/);
++    expect(fetchMock).toHaveBeenCalledTimes(2);
++    await expect(a(url("/b"))).rejects.toThrow("Circuit breaker is open");
++    expect(fetchMock).toHaveBeenCalledTimes(2);
++  });
++
++  it("keys the circuit by origin (not path)", async () => {
++    const fetchMock = mockFetch(() => text("error", 500));
++    const client = createFetch({ fetch: fetchMock as any }).create({
++      retry: 0,
++      circuitBreaker: { threshold: 2, cooldown: 10_000 },
++    });
++
++    await expect(client(url("/a"))).rejects.toThrow(/500/);
++    await expect(client(url("/some/other/path"))).rejects.toThrow(/500/);
++    await expect(client(url("/c?query=1"))).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++    expect(fetchMock).toHaveBeenCalledTimes(2);
++  });
++
++  it("keeps circuits isolated per origin", async () => {
++    const fetchMock = mockFetch(() => text("error", 500));
++    const client = createFetch({ fetch: fetchMock as any }).create({
++      retry: 0,
++      circuitBreaker: { threshold: 1, cooldown: 10_000 },
++    });
++
++    await expect(client(url("/a"))).rejects.toThrow(/500/);
++    await expect(client("http://other.test/a")).rejects.toThrow(/500/);
++    expect(fetchMock).toHaveBeenCalledTimes(2);
++
++    await expect(client(url("/b"))).rejects.toThrow("Circuit breaker is open");
++    await expect(client("http://other.test/b")).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++    expect(fetchMock).toHaveBeenCalledTimes(2);
++  });
++
++  it("supports string, URL and Request inputs", async () => {
++    const fetchMock = mockFetch(() => text("error", 500));
++    const client = createFetch({ fetch: fetchMock as any }).create({
++      retry: 0,
++      circuitBreaker: { threshold: 3, cooldown: 10_000 },
++    });
++
++    await expect(client(url("/a"))).rejects.toThrow(/500/);
++    await expect(client(new URL(url("/b")))).rejects.toThrow(/500/);
++    await expect(client(new Request(url("/c")))).rejects.toThrow(/500/);
++    await expect(client(url("/d"))).rejects.toThrow("Circuit breaker is open");
++    expect(fetchMock).toHaveBeenCalledTimes(3);
++  });
++
++  it("keys relative requests by the baseURL origin", async () => {
++    const fetchMock = mockFetch(() => text("error", 500));
++    const client = createFetch({ fetch: fetchMock as any }).create({
++      retry: 0,
++      baseURL: origin + "/v1",
++      circuitBreaker: { threshold: 2, cooldown: 10_000 },
++    });
++
++    await expect(client("/a")).rejects.toThrow(/500/);
++    await expect(client("/b")).rejects.toThrow(/500/);
++    await expect(client("/c")).rejects.toThrow("Circuit breaker is open");
++    expect(fetchMock).toHaveBeenCalledTimes(2);
++  });
++
++  it("keys the circuit by the effective request (onRequest mutations)", async () => {
++    const fetchMock = mockFetch(() => text("error", 500));
++    const client = createFetch({ fetch: fetchMock as any }).create({
++      retry: 0,
++      circuitBreaker: { threshold: 1, cooldown: 10_000 },
++    });
++
++    // `onRequest` rewrites the request before it is sent
++    const options = {
++      onRequest: (ctx: { request: any }) => {
++        ctx.request = url("/mutated");
++      },
++    };
++
++    await expect(client("/a", options)).rejects.toThrow(/500/);
++    expect(fetchMock).toHaveBeenCalledTimes(1);
++    expect(fetchMock.mock.calls[0][0]).toBe(url("/mutated"));
++
++    await expect(client("/b", options)).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++    expect(fetchMock).toHaveBeenCalledTimes(1);
++  });
++
++  it("supports $fetch.raw", async () => {
++    const clock = useClock();
++    const fetchMock = mockFetch(() => text("error", 500));
++    const client = createFetch({ fetch: fetchMock as any }).create({
++      retry: 0,
++      circuitBreaker: { threshold: 1, cooldown: 1000 },
++    });
++
++    await expect(client.raw(url("/a"))).rejects.toThrow(/500/);
++    await expect(client.raw(url("/b"))).rejects.toThrow(
++      "Circuit breaker is open"
++    );
++    expect(fetchMock).toHaveBeenCalledTimes(1);
++
++    clock.advance(1000);
++    const res = await client.raw(url("/c"), { ignoreResponseError: true });
++    expect(res.status).toBe(500);
++  });
++
++  it("works with global $fetch and fake timers", async () => {
++    vi.useFakeTimers();
++    vi.setSystemTime(new Date("2024-01-01T00:00:00.000Z"));
++
++    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
++      text("error", 500)
++    );
++
++    try {
++      await expect(
++        $fetch(url("/a"), { retry: 0, circuitBreaker: true })
++      ).rejects.toThrow(/500/);
++      await expect(
++        $fetch(url("/b"), { retry: 0, circuitBreaker: true })
++      ).rejects.toThrow(/500/);
++      await expect(
++        $fetch(url("/c"), { retry: 0, circuitBreaker: true })
++      ).rejects.toThrow(/500/);
++      await expect(
++        $fetch(url("/d"), { retry: 0, circuitBreaker: true })
++      ).rejects.toThrow(/500/);
++      await expect(
++        $fetch(url("/e"), { retry: 0, circuitBreaker: true })
++      ).rejects.toThrow(/500/);
++      await expect(
++        $fetch(url("/f"), { retry: 0, circuitBreaker: true })
++      ).rejects.toThrow("Circuit breaker is open");
++
++      // Default cooldown (30s) elapsed -> probe
++      vi.advanceTimersByTime(30_000);
++      await expect(
++        $fetch(url("/g"), { retry: 0, circuitBreaker: true })
++      ).rejects.toThrow(/500/);
++    } finally {
++      vi.useRealTimers();
++    }
++  });
++
++  it("supports defaults and createFetch options", async () => {
++    const fetchMock = mockFetch(() => text("error", 500));
++    const client = createFetch({
++      fetch: fetchMock as any,
++      defaults: {
++        retry: 0,
++        circuitBreaker: { threshold: 1, cooldown: 10_000 },
++      },
++    });
++
++    await expect(client(url("/a"))).rejects.toThrow(/500/);
++    await expect(client(url("/b"))).rejects.toThrow("Circuit breaker is open");
++    expect(fetchMock).toHaveBeenCalledTimes(1);
++  });
++
++  it("does not leak circuit breaker state into the options of fetch", async () => {
++    const fetchMock = mockFetch(() => json());
++    const client = createFetch({ fetch: fetchMock as any }).create();
++
++    await client(url("/a"));
++    const options = fetchMock.mock.calls[0][1] as Record<string, unknown>;
++    expect(Object.keys(options)).toStrictEqual(["headers"]);
++  });
++});

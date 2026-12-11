@@ -1,0 +1,1244 @@
+diff --git a/packages/quill/src/core/emitter.ts b/packages/quill/src/core/emitter.ts
+index 7e981ed4..bc11dcb6 100644
+--- a/packages/quill/src/core/emitter.ts
++++ b/packages/quill/src/core/emitter.ts
+@@ -31,6 +31,8 @@ class Emitter extends EventEmitter<string> {
+     COMPOSITION_START: 'composition-start',
+     COMPOSITION_BEFORE_END: 'composition-before-end',
+     COMPOSITION_END: 'composition-end',
++    // Emitted by Quill#enable() when an editor is enabled or disabled.
++    ENABLE_CHANGE: 'enable-change',
+   } as const;
+ 
+   static sources = {
+diff --git a/packages/quill/src/core/quill.ts b/packages/quill/src/core/quill.ts
+index 60744570..99fa8229 100644
+--- a/packages/quill/src/core/quill.ts
++++ b/packages/quill/src/core/quill.ts
+@@ -335,6 +335,7 @@ class Quill {
+   enable(enabled = true) {
+     this.scroll.enable(enabled);
+     this.container.classList.toggle('ql-disabled', !enabled);
++    this.emitter.emit(Emitter.events.ENABLE_CHANGE, enabled);
+   }
+ 
+   focus(options: { preventScroll?: boolean } = {}) {
+@@ -652,6 +653,10 @@ class Quill {
+           ]
+     ) => void,
+   ): Emitter;
++  on(
++    event: (typeof Emitter)['events']['ENABLE_CHANGE'],
++    handler: (enabled: boolean) => void,
++  ): Emitter;
+   on(event: string, ...args: unknown[]): Emitter;
+   on(...args: Parameters<(typeof Emitter)['prototype']['on']>): Emitter {
+     return this.emitter.on(...args);
+diff --git a/packages/quill/src/modules/toolbar.ts b/packages/quill/src/modules/toolbar.ts
+index a178d259..1c7d8df5 100644
+--- a/packages/quill/src/modules/toolbar.ts
++++ b/packages/quill/src/modules/toolbar.ts
+@@ -3,6 +3,7 @@ import { EmbedBlot, Scope } from 'parchment';
+ import Quill from '../core/quill.js';
+ import logger from '../core/logger.js';
+ import Module from '../core/module.js';
++import { getPicker } from '../ui/picker.js';
+ import type { Range } from '../core/selection.js';
+ 
+ const debug = logger('quill:toolbar');
+@@ -20,6 +21,209 @@ export interface ToolbarProps {
+   theme?: boolean;
+ }
+ 
++const CONTROL_SELECTOR = 'button, select';
++
++const isControl = (node: Node): node is HTMLElement =>
++  node instanceof HTMLElement &&
++  (node.tagName === 'BUTTON' || node.tagName === 'SELECT');
++
++const findControls = (root: ParentNode) =>
++  Array.from(root.querySelectorAll(CONTROL_SELECTOR)).filter(isControl);
++
++const getFormat = (input: HTMLElement) => {
++  const className = Array.from(input.classList).find(
++    (name) => name.indexOf('ql-') === 0,
++  );
++  return className == null ? null : className.slice('ql-'.length);
++};
++
++// Controls are found by walking up from the event target, which may be a
++// descendant of a control, e.g. the SVG icon of a button.
++const findControl = (target: EventTarget | null, container: HTMLElement) => {
++  let node: Element | null = target instanceof Element ? target : null;
++  while (node != null && node !== container) {
++    if (isControl(node) && getFormat(node) != null) return node;
++    node = node.parentElement;
++  }
++  return null;
++};
++
++type ActiveListener = (toolbar: Toolbar | null) => void;
++
++interface ActiveSubscription {
++  listener: ActiveListener;
++}
++
++/**
++ * Keeps track of the state shared by every toolbar module instance which uses
++ * the same DOM container. Only the editor which most recently received a user
++ * selection or focus (the *active* editor) drives the shared controls, and
++ * each control is only bound once no matter how many editors share it.
++ */
++class SharedToolbar {
++  container: HTMLElement;
++  toolbars: Toolbar[] = [];
++  active: Toolbar | null = null;
++
++  private listener: EventListener;
++  private activeSubscriptions: ActiveSubscription[] = [];
++  private observer: MutationObserver | null = null;
++
++  constructor(container: HTMLElement) {
++    this.container = container;
++    // Controls are handled with a single delegated listener so that they are
++    // never bound more than once, no matter how many editors share this
++    // container or when controls are added and removed later on.
++    this.listener = (e) => {
++      this.handleEvent(e);
++    };
++    // Listened in the capture phase so controls are found even when their
++    // events do not bubble.
++    container.addEventListener('click', this.listener, true);
++    container.addEventListener('change', this.listener, true);
++    this.observe();
++  }
++
++  add(toolbar: Toolbar) {
++    const isFirst = this.toolbars.length === 0;
++    this.toolbars.push(toolbar);
++    this.attachAll(toolbar);
++    if (isFirst) {
++      this.active = toolbar;
++    }
++  }
++
++  /**
++   * Attaches the current controls of this container to a toolbar.
++   */
++  attachAll(toolbar: Toolbar) {
++    findControls(this.container).forEach((input) => {
++      toolbar.attach(input);
++    });
++    toolbar.pruneControls();
++  }
++
++  remove(toolbar: Toolbar) {
++    const index = this.toolbars.indexOf(toolbar);
++    if (index > -1) {
++      this.toolbars.splice(index, 1);
++    }
++    if (this.active === toolbar) {
++      // Never keep pointing at a destroyed editor. Toolbar actions do nothing
++      // until one of the remaining editors becomes active again.
++      this.setActive(null);
++    }
++    if (this.toolbars.length === 0) {
++      this.disconnect();
++    }
++  }
++
++  /**
++   * The toolbar which should receive interactions with the shared controls,
++   * or null when no editor is currently active.
++   */
++  resolveActive(): Toolbar | null {
++    const focused = this.toolbars.find((toolbar) => toolbar.isActive());
++    if (focused != null) {
++      if (this.active !== focused) {
++        this.setActive(focused);
++      }
++      return focused;
++    }
++    if (this.active != null && !this.active.isConnected()) {
++      this.setActive(null);
++    }
++    return this.active;
++  }
++
++  isActive(toolbar: Toolbar | null) {
++    return this.active === toolbar;
++  }
++
++  /**
++   * Updates the shared controls with the active editor's current selection.
++   */
++  sync() {
++    this.active?.sync();
++  }
++
++  /**
++   * Registers a listener invoked with the newly active toolbar whenever the
++   * editor driving this container changes.
++   */
++  onActiveChange(listener: ActiveListener) {
++    this.activeSubscriptions.push({ listener });
++  }
++
++  notifyActiveChange() {
++    const { active } = this;
++    this.activeSubscriptions.slice().forEach(({ listener }) => {
++      listener(active);
++    });
++  }
++
++  setActive(toolbar: Toolbar | null) {
++    const changed = this.active !== toolbar;
++    this.active = toolbar;
++    if (toolbar != null) {
++      toolbar.sync();
++    } else {
++      this.clearControls();
++    }
++    if (changed) {
++      this.notifyActiveChange();
++    }
++  }
++
++  private handleEvent(e: Event) {
++    if (!(e.target instanceof Node) || !this.container.contains(e.target)) {
++      return;
++    }
++    const input = findControl(e.target, this.container);
++    if (input == null) return;
++    const toolbar = this.resolveActive();
++    if (toolbar == null) return;
++    toolbar.handleAction(input, e);
++  }
++
++  private clearControls() {
++    this.toolbars.forEach((toolbar) => {
++      toolbar.controls.forEach(([, input]) => {
++        if (input.tagName === 'SELECT') {
++          const select = input as HTMLSelectElement;
++          select.value = '';
++          select.selectedIndex = -1;
++          getPicker(select)?.update();
++        } else {
++          input.classList.remove('ql-active');
++          input.setAttribute('aria-pressed', 'false');
++        }
++      });
++    });
++  }
++
++  private observe() {
++    if (typeof MutationObserver === 'undefined') return;
++    this.observer = new MutationObserver(() => {
++      this.toolbars.forEach((toolbar) => {
++        this.attachAll(toolbar);
++      });
++      this.sync();
++    });
++    this.observer.observe(this.container, { childList: true, subtree: true });
++  }
++
++  private disconnect() {
++    this.observer?.disconnect();
++    this.observer = null;
++    this.container.removeEventListener('click', this.listener, true);
++    this.container.removeEventListener('change', this.listener, true);
++    this.activeSubscriptions = [];
++  }
++}
++
++const sharedToolbars = new WeakMap<HTMLElement, SharedToolbar>();
++
+ class Toolbar extends Module<ToolbarProps> {
+   static DEFAULTS: ToolbarProps;
+ 
+@@ -27,6 +231,13 @@ class Toolbar extends Module<ToolbarProps> {
+   controls: [string, HTMLElement][];
+   handlers: Record<string, Handler>;
+ 
++  private shared: SharedToolbar | null = null;
++  private destroyed = false;
++  private editorChangeListener:
++    | ((type: string, ...args: unknown[]) => void)
++    | null = null;
++  private focusListener: ((...args: unknown[]) => void) | null = null;
++
+   constructor(quill: Quill, options: Partial<ToolbarProps>) {
+     super(quill, options);
+     if (Array.isArray(this.options.container)) {
+@@ -55,16 +266,22 @@ class Toolbar extends Module<ToolbarProps> {
+         }
+       });
+     }
+-    Array.from(this.container.querySelectorAll('button, select')).forEach(
+-      (input) => {
+-        // @ts-expect-error
+-        this.attach(input);
+-      },
+-    );
+-    this.quill.on(Quill.events.EDITOR_CHANGE, () => {
+-      const [range] = this.quill.selection.getRange(); // quill.getSelection triggers update
+-      this.update(range);
+-    });
++    this.shared = sharedToolbars.get(this.container) || null;
++    if (this.shared == null) {
++      this.shared = new SharedToolbar(this.container);
++      sharedToolbars.set(this.container, this.shared);
++    }
++    this.shared.add(this);
++    this.editorChangeListener = (type: string, ...args: unknown[]) => {
++      this.handleEditorChange(type, ...args);
++    };
++    const listener = this.editorChangeListener as (...args: any[]) => void;
++    this.quill.on(Quill.events.EDITOR_CHANGE, listener);
++    this.quill.on(Quill.events.ENABLE_CHANGE, listener);
++    this.focusListener = () => {
++      this.activate();
++    };
++    this.quill.root.addEventListener('focusin', this.focusListener);
+   }
+ 
+   addHandler(format: string, handler: Handler) {
+@@ -72,11 +289,8 @@ class Toolbar extends Module<ToolbarProps> {
+   }
+ 
+   attach(input: HTMLElement) {
+-    let format = Array.from(input.classList).find((className) => {
+-      return className.indexOf('ql-') === 0;
+-    });
+-    if (!format) return;
+-    format = format.slice('ql-'.length);
++    const format = getFormat(input);
++    if (format == null) return;
+     if (input.tagName === 'BUTTON') {
+       input.setAttribute('type', 'button');
+     }
+@@ -87,59 +301,196 @@ class Toolbar extends Module<ToolbarProps> {
+       debug.warn('ignoring attaching to nonexistent format', format, input);
+       return;
+     }
+-    const eventName = input.tagName === 'SELECT' ? 'change' : 'click';
+-    input.addEventListener(eventName, (e) => {
+-      let value;
+-      if (input.tagName === 'SELECT') {
+-        // @ts-expect-error
+-        if (input.selectedIndex < 0) return;
+-        // @ts-expect-error
+-        const selected = input.options[input.selectedIndex];
+-        if (selected.hasAttribute('selected')) {
+-          value = false;
+-        } else {
+-          value = selected.value || false;
+-        }
++    if (!this.controls.some(([, control]) => control === input)) {
++      this.controls.push([format, input]);
++    }
++  }
++
++  /**
++   * Drops controls which are no longer part of this toolbar's container.
++   */
++  pruneControls() {
++    if (this.container == null) return;
++    this.controls = this.controls.filter(([, input]) =>
++      this.container?.contains(input),
++    );
++  }
++
++  /**
++   * Whether this toolbar's editor still belongs to the document.
++   */
++  isConnected() {
++    return (
++      this.quill.root != null &&
++      typeof document !== 'undefined' &&
++      document.contains(this.quill.root)
++    );
++  }
++
++  /**
++   * Whether this toolbar's editor currently holds focus.
++   */
++  isActive() {
++    return this.isConnected() && this.quill.hasFocus();
++  }
++
++  /**
++   * Whether this toolbar is the one driving the shared controls.
++   */
++  isOwner() {
++    return this.shared == null || this.shared.isActive(this);
++  }
++
++  /**
++   * Makes this toolbar's editor the active editor of the shared container.
++   */
++  activate() {
++    if (this.destroyed) return;
++    this.shared?.setActive(this);
++  }
++
++  /**
++   * Unregisters this toolbar, dropping any toolbar wiring which would become
++   * stale after the editor is removed.
++   */
++  destroy() {
++    if (this.destroyed) return;
++    this.destroyed = true;
++    if (this.editorChangeListener != null) {
++      this.quill.off(Quill.events.EDITOR_CHANGE, this.editorChangeListener);
++      this.quill.off(Quill.events.ENABLE_CHANGE, this.editorChangeListener);
++      this.editorChangeListener = null;
++    }
++    if (this.focusListener != null) {
++      this.quill.root.removeEventListener('focusin', this.focusListener);
++      this.focusListener = null;
++    }
++    // The shared container is kept around so that theme managed UI can still
++    // resolve the active editor after this editor is gone.
++    this.shared?.remove(this);
++  }
++
++  /**
++   * The toolbar of the editor currently driving this toolbar's container, or
++   * null when no editor is active.
++   */
++  getActiveToolbar(): Toolbar | null {
++    if (this.destroyed) return null;
++    return this.shared == null ? this : this.shared.resolveActive();
++  }
++
++  /**
++   * Registers a listener invoked with the newly active toolbar whenever the
++   * editor driving this toolbar's container changes.
++   */
++  onActiveChange(listener: ActiveListener) {
++    this.shared?.onActiveChange(listener);
++  }
++
++  /**
++   * Updates the shared controls with this toolbar editor's current selection.
++   */
++  sync() {
++    const [range] = this.quill.selection.getRange();
++    this.update(range);
++  }
++
++  private handleEditorChange(type: string, ...args: any[]) {
++    if (type === Quill.events.SELECTION_CHANGE && args[0] != null) {
++      // This editor just received a selection, make it the active editor.
++      this.activate();
++      return;
++    }
++    if (!this.isOwner()) return;
++    const [range] = this.quill.selection.getRange();
++    this.update(range);
++  }
++
++  /**
++   * Applies the control identified by `input` to this toolbar's editor.
++   */
++  handleAction(input: HTMLElement, event?: Event) {
++    const format = getFormat(input);
++    if (format == null) return;
++    if (!this.quill.isEnabled()) return;
++    if (
++      this.handlers[format] == null &&
++      this.quill.scroll.query(format) == null
++    ) {
++      return;
++    }
++    let value;
++    if (input.tagName === 'SELECT') {
++      const select = input as HTMLSelectElement;
++      if (select.selectedIndex < 0) return;
++      const selected = select.options[select.selectedIndex];
++      if (selected.hasAttribute('selected')) {
++        value = false;
+       } else {
+-        if (input.classList.contains('ql-active')) {
+-          value = false;
+-        } else {
+-          // @ts-expect-error
+-          value = input.value || !input.hasAttribute('value');
+-        }
+-        e.preventDefault();
++        value = selected.value || false;
+       }
+-      this.quill.focus();
+-      const [range] = this.quill.selection.getRange();
+-      if (this.handlers[format] != null) {
+-        this.handlers[format].call(this, value);
+-      } else if (
+-        // @ts-expect-error
+-        this.quill.scroll.query(format).prototype instanceof EmbedBlot
+-      ) {
+-        value = prompt(`Enter ${format}`); // eslint-disable-line no-alert
+-        if (!value) return;
+-        this.quill.updateContents(
+-          new Delta()
+-            // @ts-expect-error Fix me later
+-            .retain(range.index)
+-            // @ts-expect-error Fix me later
+-            .delete(range.length)
+-            .insert({ [format]: value }),
+-          Quill.sources.USER,
+-        );
++    } else {
++      if (input.classList.contains('ql-active')) {
++        value = false;
+       } else {
+-        this.quill.format(format, value, Quill.sources.USER);
++        // @ts-expect-error
++        value = input.value || !input.hasAttribute('value');
++      }
++      event?.preventDefault();
++    }
++    this.quill.focus();
++    const [range] = this.quill.selection.getRange();
++    if (this.handlers[format] != null) {
++      this.handlers[format].call(this, value);
++    } else if (
++      // @ts-expect-error
++      this.quill.scroll.query(format).prototype instanceof EmbedBlot
++    ) {
++      value = prompt(`Enter ${format}`); // eslint-disable-line no-alert
++      if (!value) return;
++      this.quill.updateContents(
++        new Delta()
++          // @ts-expect-error Fix me later
++          .retain(range.index)
++          // @ts-expect-error Fix me later
++          .delete(range.length)
++          .insert({ [format]: value }),
++        Quill.sources.USER,
++      );
++    } else {
++      this.quill.format(format, value, Quill.sources.USER);
++    }
++    this.update(range);
++  }
++
++  /**
++   * Picks up controls which have been added to the container since the last
++   * update and drops the ones which are no longer part of it.
++   */
++  private syncControls() {
++    const { container } = this;
++    if (container == null) return;
++    const inputs = findControls(container);
++    inputs.forEach((input) => {
++      if (!this.controls.some(([, control]) => control === input)) {
++        this.attach(input);
+       }
+-      this.update(range);
+     });
+-    this.controls.push([format, input]);
++    if (inputs.length !== this.controls.length) {
++      this.pruneControls();
++    }
+   }
+ 
+   update(range: Range | null) {
++    this.syncControls();
+     const formats = range == null ? {} : this.quill.getFormat(range);
++    const enabled = this.quill.isEnabled();
+     this.controls.forEach((pair) => {
+       const [format, input] = pair;
++      const control = input as HTMLButtonElement & HTMLSelectElement;
++      if (control.disabled !== !enabled) {
++        control.disabled = !enabled;
++      }
+       if (input.tagName === 'SELECT') {
+         let option: HTMLOptionElement | null = null;
+         if (range == null) {
+@@ -179,9 +530,13 @@ class Toolbar extends Module<ToolbarProps> {
+         input.classList.toggle('ql-active', isActive);
+         input.setAttribute('aria-pressed', isActive.toString());
+       }
++      if (input.tagName === 'SELECT') {
++        getPicker(input as HTMLSelectElement)?.update();
++      }
+     });
+   }
+ }
++
+ Toolbar.DEFAULTS = {};
+ 
+ function addButton(container: HTMLElement, format: string, value?: string) {
+diff --git a/packages/quill/src/themes/base.ts b/packages/quill/src/themes/base.ts
+index 3caf771a..97b885ed 100644
+--- a/packages/quill/src/themes/base.ts
++++ b/packages/quill/src/themes/base.ts
+@@ -5,7 +5,7 @@ import Theme from '../core/theme.js';
+ import type { ThemeOptions } from '../core/theme.js';
+ import ColorPicker from '../ui/color-picker.js';
+ import IconPicker from '../ui/icon-picker.js';
+-import Picker from '../ui/picker.js';
++import Picker, { getPicker } from '../ui/picker.js';
+ import Tooltip from '../ui/tooltip.js';
+ import type { Range } from '../core/selection.js';
+ import type Clipboard from '../modules/clipboard.js';
+@@ -13,6 +13,7 @@ import type History from '../modules/history.js';
+ import type Keyboard from '../modules/keyboard.js';
+ import type Uploader from '../modules/uploader.js';
+ import type Selection from '../core/selection.js';
++import type Toolbar from '../modules/toolbar.js';
+ 
+ const ALIGNS = [false, 'center', 'right', 'justify'];
+ 
+@@ -60,6 +61,65 @@ const HEADERS = ['1', '2', '3', false];
+ 
+ const SIZES = ['small', false, 'large', 'huge'];
+ 
++// Toolbar containers may be shared by multiple editors, so theme managed UI
++// is keyed by the DOM node it belongs to instead of by editor.
++const imageFileInputs = new WeakMap<HTMLElement, HTMLInputElement>();
++
++function getImageFileInput(toolbar: Toolbar) {
++  const { container } = toolbar;
++  if (container == null) return null;
++  let fileInput = imageFileInputs.get(container) || null;
++  if (fileInput != null && !fileInput.isConnected) {
++    imageFileInputs.delete(container);
++    fileInput = null;
++  }
++  if (fileInput == null) {
++    fileInput =
++      (container.querySelector(
++        'input.ql-image[type=file]',
++      ) as HTMLInputElement | null) ?? null;
++  }
++  if (fileInput == null) {
++    fileInput = document.createElement('input');
++    fileInput.setAttribute('type', 'file');
++    fileInput.classList.add('ql-image');
++    const input = fileInput;
++    input.addEventListener('change', () => {
++      // Always upload to the editor which is currently driving the toolbar.
++      const active = toolbar.getActiveToolbar();
++      if (active == null) return;
++      const { quill } = active;
++      const range = quill.getSelection(true);
++      quill.uploader.upload(range, input.files || []);
++      input.value = '';
++    });
++    container.appendChild(fileInput);
++    imageFileInputs.set(container, fileInput);
++    toolbar.onActiveChange((active) => {
++      syncImageFileInput(active, fileInput);
++    });
++  }
++  syncImageFileInput(toolbar, fileInput);
++  return fileInput;
++}
++
++function syncImageFileInput(
++  toolbar: Toolbar | null | undefined,
++  fileInput: HTMLInputElement | null,
++) {
++  if (fileInput == null) return;
++  if (toolbar == null) {
++    // No editor is driving this toolbar anymore, drop the editor specific UI
++    // instead of leaving it pointing at a stale editor.
++    fileInput.remove();
++    return;
++  }
++  const { uploader } = toolbar.quill;
++  // eslint-disable-next-line @typescript-eslint/no-explicit-any
++  const mimetypes = ((uploader as any)?.options?.mimetypes ?? []) as string[];
++  fileInput.setAttribute('accept', mimetypes.join(', '));
++}
++
+ class BaseTheme extends Theme {
+   pickers: Picker[];
+   tooltip?: Tooltip;
+@@ -142,6 +202,10 @@ class BaseTheme extends Theme {
+     icons: Record<string, string | Record<string, string>>,
+   ) {
+     this.pickers = Array.from(selects).map((select) => {
++      // Pickers are shared along with their toolbar container, reusing the
++      // one another editor may have built for this select.
++      const existing = getPicker(select);
++      if (existing != null) return existing;
+       if (select.classList.contains('ql-align')) {
+         if (select.querySelector('option') == null) {
+           fillSelect(select, ALIGNS);
+@@ -193,25 +257,7 @@ BaseTheme.DEFAULTS = merge({}, Theme.DEFAULTS, {
+           this.quill.theme.tooltip.edit('formula');
+         },
+         image() {
+-          let fileInput = this.container.querySelector(
+-            'input.ql-image[type=file]',
+-          );
+-          if (fileInput == null) {
+-            fileInput = document.createElement('input');
+-            fileInput.setAttribute('type', 'file');
+-            fileInput.setAttribute(
+-              'accept',
+-              this.quill.uploader.options.mimetypes.join(', '),
+-            );
+-            fileInput.classList.add('ql-image');
+-            fileInput.addEventListener('change', () => {
+-              const range = this.quill.getSelection(true);
+-              this.quill.uploader.upload(range, fileInput.files);
+-              fileInput.value = '';
+-            });
+-            this.container.appendChild(fileInput);
+-          }
+-          fileInput.click();
++          getImageFileInput(this)?.click();
+         },
+         video() {
+           this.quill.theme.tooltip.edit('video');
+diff --git a/packages/quill/src/ui/picker.ts b/packages/quill/src/ui/picker.ts
+index d6b387c1..27a0b88e 100644
+--- a/packages/quill/src/ui/picker.ts
++++ b/packages/quill/src/ui/picker.ts
+@@ -2,6 +2,15 @@ import DropdownIcon from '../assets/icons/dropdown.svg';
+ 
+ let optionsCounter = 0;
+ 
++// Pickers are keyed by the select element they wrap so that a toolbar
++// container shared by multiple editors does not end up with duplicated pickers.
++const pickers = new WeakMap<HTMLSelectElement, Picker>();
++
++/**
++ * Returns the picker wrapping `select`, if one has been built.
++ */
++const getPicker = (select: HTMLSelectElement) => pickers.get(select);
++
+ function toggleAriaAttribute(element: HTMLElement, attribute: string) {
+   element.setAttribute(
+     attribute,
+@@ -16,6 +25,7 @@ class Picker {
+ 
+   constructor(select: HTMLSelectElement) {
+     this.select = select;
++    pickers.set(select, this);
+     this.container = document.createElement('span');
+     this.buildPicker();
+     this.select.style.display = 'none';
+@@ -41,6 +51,7 @@ class Picker {
+   }
+ 
+   togglePicker() {
++    if (this.isDisabled()) return;
+     this.container.classList.toggle('ql-expanded');
+     // Toggle aria-expanded and aria-hidden to make the picker accessible
+     toggleAriaAttribute(this.label, 'aria-expanded');
+@@ -62,11 +73,13 @@ class Picker {
+       item.setAttribute('data-label', option.textContent);
+     }
+     item.addEventListener('click', () => {
++      if (this.isDisabled()) return;
+       this.selectItem(item, true);
+     });
+     item.addEventListener('keydown', (event) => {
+       switch (event.key) {
+         case 'Enter':
++          if (this.isDisabled()) return;
+           this.selectItem(item, true);
+           event.preventDefault();
+           break;
+@@ -129,6 +142,10 @@ class Picker {
+     this.buildOptions();
+   }
+ 
++  isDisabled() {
++    return this.select.disabled;
++  }
++
+   escape() {
+     // Close menu and return focus to trigger label
+     this.close();
+@@ -174,7 +191,23 @@ class Picker {
+     }
+   }
+ 
++  updateDisabled() {
++    const disabled = this.isDisabled();
++    this.container.classList.toggle('ql-disabled', disabled);
++    if (disabled) {
++      this.container.setAttribute('aria-disabled', 'true');
++      this.label.setAttribute('aria-disabled', 'true');
++    } else {
++      this.container.removeAttribute('aria-disabled');
++      this.label.removeAttribute('aria-disabled');
++    }
++    if (disabled) {
++      this.close();
++    }
++  }
++
+   update() {
++    this.updateDisabled();
+     let option;
+     if (this.select.selectedIndex > -1) {
+       const item =
+@@ -195,4 +228,4 @@ class Picker {
+   }
+ }
+ 
+-export default Picker;
++export { getPicker, Picker as default };
+diff --git a/packages/quill/test/unit/modules/sharedToolbar.spec.ts b/packages/quill/test/unit/modules/sharedToolbar.spec.ts
+new file mode 100644
+index 00000000..77209e10
+--- /dev/null
++++ b/packages/quill/test/unit/modules/sharedToolbar.spec.ts
+@@ -0,0 +1,413 @@
++import { describe, expect, test } from 'vitest';
++import Quill from '../../../src/core/quill.js';
++import Toolbar from '../../../src/modules/toolbar.js';
++import SnowTheme from '../../../src/themes/snow.js';
++import Clipboard from '../../../src/modules/clipboard.js';
++import Keyboard from '../../../src/modules/keyboard.js';
++import History from '../../../src/modules/history.js';
++import Uploader from '../../../src/modules/uploader.js';
++import Input from '../../../src/modules/input.js';
++import UINode from '../../../src/modules/uiNode.js';
++import { createRegistry } from '../__helpers__/factory.js';
++import { normalizeHTML } from '../__helpers__/utils.js';
++import Bold from '../../../src/formats/bold.js';
++import Link from '../../../src/formats/link.js';
++import { SizeClass } from '../../../src/formats/size.js';
++
++register();
++
++function register() {
++  Quill.register(
++    {
++      'themes/snow': SnowTheme,
++      'modules/toolbar': Toolbar,
++      'modules/clipboard': Clipboard,
++      'modules/keyboard': Keyboard,
++      'modules/history': History,
++      'modules/uploader': Uploader,
++      'modules/input': Input,
++      'modules/uiNode': UINode,
++    },
++    true,
++  );
++}
++
++describe('Toolbar shared container', () => {
++  const setup = () => {
++    const toolbarContainer = document.body.appendChild(
++      document.createElement('div'),
++    );
++    toolbarContainer.innerHTML = normalizeHTML(`
++      <span class="ql-formats">
++        <button class="ql-bold"></button>
++        <select class="ql-size">
++          <option value="small"></option>
++          <option selected="selected"></option>
++          <option value="large"></option>
++        </select>
++      </span>
++    `);
++    const create = (html = '', options: Record<string, any> = {}) => {
++      const container = document.body.appendChild(
++        document.createElement('div'),
++      );
++      container.innerHTML = normalizeHTML(html);
++      return new Quill(container, {
++        modules: { toolbar: { container: toolbarContainer } },
++        theme: 'snow',
++        registry: createRegistry([Bold, Link, SizeClass]),
++        ...options,
++      });
++    };
++    const quill1 = create('<p><strong>0123</strong>45678</p>');
++    const quill2 = create('<p>abc<strong>def</strong>ghi</p>');
++    const boldButton = toolbarContainer.querySelector(
++      'button.ql-bold',
++    ) as HTMLButtonElement;
++    const sizeSelect = toolbarContainer.querySelector(
++      'select.ql-size',
++    ) as HTMLSelectElement;
++    const picker = toolbarContainer.querySelector('.ql-picker') as HTMLElement;
++    return {
++      toolbarContainer,
++      quill1,
++      quill2,
++      boldButton,
++      sizeSelect,
++      picker,
++      create,
++    };
++  };
++
++  test('actions only apply to the active editor', () => {
++    const { quill1, quill2, boldButton } = setup();
++    quill1.setSelection(1, 2, 'user');
++    boldButton.click();
++    expect(quill1.getFormat(1, 2).bold).toBeFalsy();
++    quill2.setSelection(0, 2, 'user');
++    expect(boldButton.classList.contains('ql-active')).toBe(false);
++    boldButton.click();
++    expect(quill2.getFormat(0, 2).bold).toBe(true);
++    // The other editor is neither reformatted nor left selected
++    expect(quill1.getFormat(1, 2).bold).toBeFalsy();
++    expect(quill1.getSelection()).toBe(null);
++    expect(document.activeElement).toBe(quill2.root);
++  });
++
++  test('active state follows the active editor', () => {
++    const { quill1, quill2, boldButton, sizeSelect } = setup();
++    quill1.setSelection(1, 2, 'user');
++    expect(boldButton.classList.contains('ql-active')).toBe(true);
++    quill2.setSelection(0, 2, 'user');
++    expect(boldButton.classList.contains('ql-active')).toBe(false);
++    quill2.setSelection(3, 3, 'user');
++    expect(boldButton.classList.contains('ql-active')).toBe(true);
++    expect(sizeSelect.selectedIndex).toBe(1);
++    quill1.setSelection(5, 2, 'user');
++    expect(boldButton.classList.contains('ql-active')).toBe(false);
++    expect(sizeSelect.selectedIndex).toBe(1);
++  });
++
++  test('actions apply to the last active editor', () => {
++    const { quill1, quill2, boldButton } = setup();
++    quill1.setSelection(1, 2, 'user');
++    quill2.setSelection(0, 2, 'user');
++    quill2.blur();
++    boldButton.click();
++    expect(quill2.getFormat(0, 2).bold).toBe(true);
++    expect(quill1.getFormat(1, 2).bold).toBe(true);
++    expect(quill1.getFormat(5, 2).bold).toBeFalsy();
++  });
++
++  test('theme ui is shared and not duplicated', () => {
++    const { toolbarContainer, picker, quill1, create } = setup();
++    const quill2 = create('<p>abc</p>');
++    expect(toolbarContainer.querySelectorAll('.ql-picker').length).toBe(1);
++    expect(toolbarContainer.querySelectorAll('select.ql-size').length).toBe(1);
++    expect(toolbarContainer.classList.contains('ql-snow')).toBe(true);
++    expect(toolbarContainer.contains(picker)).toBe(true);
++    expect((quill1.getModule('toolbar') as any).container).toBe(
++      toolbarContainer,
++    );
++    expect((quill2.getModule('toolbar') as any).container).toBe(
++      toolbarContainer,
++    );
++  });
++
++  test('image file input follows the active editor', () => {
++    const { toolbarContainer, quill1, create } = setup();
++    const quill2 = create('<p>abc</p>', {
++      modules: {
++        uploader: { mimetypes: ['image/webp'] },
++        toolbar: {
++          container: toolbarContainer,
++          handlers: { image: () => {} },
++        },
++      },
++    });
++    const toolbar1 = quill1.getModule('toolbar') as any;
++    const toolbar2 = quill2.getModule('toolbar') as any;
++    toolbar1.handlers.image.call(toolbar1);
++    let fileInput = toolbarContainer.querySelector(
++      'input.ql-image[type=file]',
++    ) as HTMLInputElement;
++    expect(fileInput).toBeTruthy();
++    expect(fileInput.getAttribute('accept')).toBe('image/png, image/jpeg');
++    toolbar2.activate();
++    fileInput = toolbarContainer.querySelector(
++      'input.ql-image[type=file]',
++    ) as HTMLInputElement;
++    expect(fileInput.getAttribute('accept')).toBe('image/webp, image/jpeg');
++    expect(
++      toolbarContainer.querySelectorAll('input.ql-image[type=file]').length,
++    ).toBe(1);
++    // Removing an editor which is not active keeps the shared UI of the
++    // active editor in place.
++    (quill1.getModule('toolbar') as any).destroy();
++    expect(
++      toolbarContainer.querySelector('input.ql-image[type=file]'),
++    ).toBeTruthy();
++    // Removing the active editor drops the editor specific UI.
++    (quill2.getModule('toolbar') as any).destroy();
++    expect(toolbarContainer.querySelector('input.ql-image[type=file]')).toBe(
++      null,
++    );
++  });
++
++  test('removing the active editor requires a new active editor', () => {
++    const { quill1, quill2, boldButton } = setup();
++    quill1.setSelection(1, 2, 'user');
++    (quill1.getModule('toolbar') as any).destroy();
++    quill1.container.remove();
++    boldButton.click();
++    expect(quill2.getFormat(0, 2).bold).toBeUndefined();
++    quill2.setSelection(0, 2, 'user');
++    boldButton.click();
++    expect(quill2.getFormat(0, 2).bold).toBe(true);
++  });
++
++  test('disabled editors disable shared controls', () => {
++    const { quill2, boldButton, sizeSelect, picker } = setup();
++    quill2.setSelection(0, 2, 'user');
++    expect(boldButton.disabled).toBe(false);
++    expect(sizeSelect.disabled).toBe(false);
++    quill2.enable(false);
++    expect(boldButton.disabled).toBe(true);
++    expect(sizeSelect.disabled).toBe(true);
++    expect(picker.classList.contains('ql-disabled')).toBe(true);
++    expect(picker.getAttribute('aria-disabled')).toBe('true');
++    boldButton.click();
++    sizeSelect.selectedIndex = 2;
++    sizeSelect.dispatchEvent(new Event('change'));
++    expect(quill2.getFormat(0, 2).bold).toBeUndefined();
++    expect(quill2.getFormat(0, 2).size).toBeUndefined();
++    quill2.enable(true);
++    expect(boldButton.disabled).toBe(false);
++    expect(sizeSelect.disabled).toBe(false);
++    expect(picker.classList.contains('ql-disabled')).toBe(false);
++    expect(picker.hasAttribute('aria-disabled')).toBe(false);
++    boldButton.click();
++    expect(quill2.getFormat(0, 2).bold).toBe(true);
++    sizeSelect.selectedIndex = 2;
++    sizeSelect.dispatchEvent(new Event('change'));
++    expect(quill2.getFormat(0, 2).size).toBe('large');
++  });
++
++  test('readOnly editors disable shared controls', () => {
++    const { boldButton, picker, create } = setup();
++    const quill = create('<p>abc</p>', { readOnly: true });
++    quill.setSelection(0, 2, 'user');
++    expect(boldButton.disabled).toBe(true);
++    expect(picker.classList.contains('ql-disabled')).toBe(true);
++  });
++
++  test('pickers follow the active editor', () => {
++    const { quill1, toolbarContainer, create } = setup();
++    const quill2 = create('<p class="ql-size-small">abc</p>');
++    const label = toolbarContainer.querySelector(
++      '.ql-picker-label',
++    ) as HTMLElement;
++    quill1.setSelection(1, 2, 'user');
++    expect(label.hasAttribute('data-value')).toBe(false);
++    quill2.setSelection(0, 1, 'user');
++    expect(label.getAttribute('data-value')).toEqual('small');
++    expect(label.classList.contains('ql-active')).toBe(true);
++    quill1.setSelection(1, 2, 'user');
++    expect(label.hasAttribute('data-value')).toBe(false);
++    expect(label.classList.contains('ql-active')).toBe(false);
++  });
++
++  test('picker items apply to the active editor', () => {
++    const { quill1, quill2, toolbarContainer } = setup();
++    quill1.setSelection(1, 2, 'user');
++    quill2.setSelection(0, 2, 'user');
++    const label = toolbarContainer.querySelector(
++      '.ql-picker-label',
++    ) as HTMLElement;
++    label.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
++    const item = toolbarContainer.querySelector(
++      '.ql-picker-item[data-value="large"]',
++    ) as HTMLElement;
++    item.click();
++    expect(quill2.getFormat(0, 2).size).toBe('large');
++    expect(quill1.getFormat(1, 2).size).toBeUndefined();
++  });
++
++  test('disabled pickers do not open or apply', () => {
++    const { quill2, toolbarContainer } = setup();
++    const label = toolbarContainer.querySelector(
++      '.ql-picker-label',
++    ) as HTMLElement;
++    quill2.setSelection(0, 2, 'user');
++    quill2.enable(false);
++    label.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
++    expect(
++      toolbarContainer
++        .querySelector('.ql-picker')
++        ?.classList.contains('ql-expanded'),
++    ).toBe(false);
++    const item = toolbarContainer.querySelector(
++      '.ql-picker-item[data-value="large"]',
++    ) as HTMLElement;
++    item.click();
++    expect(quill2.getFormat(0, 2).size).toBeUndefined();
++    quill2.enable(true);
++    label.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
++    item.click();
++    expect(quill2.getFormat(0, 2).size).toBe('large');
++  });
++
++  test('image input uploads to the active editor', () => {
++    const toolbarContainer = document.body.appendChild(
++      document.createElement('div'),
++    );
++    toolbarContainer.innerHTML = normalizeHTML(
++      '<span class="ql-formats"><button class="ql-image"></button></span>',
++    );
++    const uploads: Record<string, unknown>[] = [];
++    const create = () => {
++      const container = document.body.appendChild(
++        document.createElement('div'),
++      );
++      container.innerHTML = normalizeHTML('<p>abc</p>');
++      return new Quill(container, {
++        modules: {
++          toolbar: { container: toolbarContainer },
++          uploader: {
++            handler(this: { quill: Quill }, range: any) {
++              uploads.push({ quill: this.quill, range });
++            },
++          },
++        },
++        theme: 'snow',
++        registry: createRegistry([Bold, Link, SizeClass]),
++      });
++    };
++    const quill1 = create();
++    const quill2 = create();
++    const file = new File(['a'], 'a.png', { type: 'image/png' });
++    const selectFile = () => {
++      const input = toolbarContainer.querySelector(
++        'input.ql-image[type=file]',
++      ) as HTMLInputElement;
++      const dataTransfer = new DataTransfer();
++      dataTransfer.items.add(file);
++      input.files = dataTransfer.files;
++      input.dispatchEvent(new Event('change'));
++    };
++    const imageButton = toolbarContainer.querySelector(
++      'button.ql-image',
++    ) as HTMLButtonElement;
++    // Creating the file input through the first editor
++    imageButton.click();
++    quill1.setSelection(0, 0, 'user');
++    selectFile();
++    expect(uploads).toHaveLength(1);
++    expect(uploads[0].quill).toBe(quill1);
++    // The same input now uploads to the active editor
++    quill2.setSelection(1, 0, 'user');
++    selectFile();
++    expect(uploads).toHaveLength(2);
++    expect(uploads[1].quill).toBe(quill2);
++    expect(
++      toolbarContainer.querySelectorAll('input.ql-image[type=file]').length,
++    ).toBe(1);
++  });
++
++  test('removed controls stop responding', () => {
++    const { quill1, toolbarContainer, boldButton } = setup();
++    quill1.setSelection(1, 2, 'user');
++    boldButton.remove();
++    boldButton.click();
++    expect(quill1.getFormat(1, 2).bold).toBe(true);
++    toolbarContainer.appendChild(boldButton);
++    quill1.setSelection(1, 2, 'user');
++    boldButton.click();
++    expect(quill1.getFormat(1, 2).bold).toBeFalsy();
++    boldButton.click();
++    expect(quill1.getFormat(1, 2).bold).toBe(true);
++  });
++
++  test('actions work when clicking a control descendant', () => {
++    const { quill1, quill2, boldButton } = setup();
++    // The snow theme renders an SVG icon inside toolbar buttons.
++    boldButton.innerHTML = '<svg><path class="icon"></path></svg>';
++    const icon = boldButton.querySelector('path') as SVGElement;
++    quill1.setSelection(1, 2, 'user');
++    icon.dispatchEvent(new MouseEvent('click', { bubbles: true }));
++    expect(quill1.getFormat(1, 2).bold).toBeFalsy();
++    quill2.setSelection(0, 2, 'user');
++    icon.dispatchEvent(new MouseEvent('click', { bubbles: true }));
++    expect(quill2.getFormat(0, 2).bold).toBe(true);
++    expect(quill1.getFormat(1, 2).bold).toBeFalsy();
++  });
++
++  test('custom handlers of the active editor are used', () => {
++    const { quill1, toolbarContainer, create } = setup();
++    const clicked: string[] = [];
++    const quill2 = create('<p>abc</p>', {
++      modules: {
++        toolbar: {
++          container: toolbarContainer,
++          handlers: { bold: () => clicked.push('quill2') },
++        },
++      },
++    });
++    quill1.setSelection(1, 2, 'user');
++    toolbarContainer
++      .querySelector('button.ql-bold')
++      ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
++    expect(clicked).toEqual([]);
++    expect(quill1.getFormat(1, 2).bold).toBeFalsy();
++    quill2.setSelection(0, 2, 'user');
++    toolbarContainer
++      .querySelector('button.ql-bold')
++      ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
++    expect(clicked).toEqual(['quill2']);
++  });
++
++  test('controls added later bind exactly once', () => {
++    const { toolbarContainer, quill1, quill2 } = setup();
++    const group = document.createElement('span');
++    group.classList.add('ql-formats');
++    const button = document.createElement('button');
++    button.classList.add('ql-bold');
++    group.appendChild(button);
++    toolbarContainer.appendChild(group);
++    quill1.setSelection(1, 2, 'user');
++    expect(button.classList.contains('ql-active')).toBe(true);
++    button.click();
++    expect(quill1.getFormat(1, 2).bold).toBeFalsy();
++    button.click();
++    expect(quill1.getFormat(1, 2).bold).toBe(true);
++    quill2.setSelection(0, 2, 'user');
++    button.click();
++    expect(quill2.getFormat(0, 2).bold).toBe(true);
++    // Removing and re-adding keeps a single, non stale binding
++    group.remove();
++    toolbarContainer.appendChild(group);
++    quill1.setSelection(5, 2, 'user');
++    button.click();
++    expect(quill1.getFormat(5, 2).bold).toBe(true);
++  });
++});
+diff --git a/packages/website/content/docs/modules/toolbar.mdx b/packages/website/content/docs/modules/toolbar.mdx
+index cec5037a..14efcb98 100644
+--- a/packages/website/content/docs/modules/toolbar.mdx
++++ b/packages/website/content/docs/modules/toolbar.mdx
+@@ -210,6 +210,32 @@ Note by supplying your own HTML element, Quill searches for particular input ele
+ </script>
+ ```
+ 
++## Sharing a toolbar
++
++A toolbar container can be shared by multiple editors by passing the same DOM
++element or selector to each of them. Toolbar actions always apply to the editor
++which most recently had a selection or focus, and the buttons and dropdowns
++reflect the state of that editor.
++
++```html
++<div id="toolbar"><!-- toolbar buttons --></div>
++<div id="editor-1"></div>
++<div id="editor-2"></div>
++
++<script>
++  const container = document.querySelector('#toolbar');
++  const quill1 = new Quill('#editor-1', {
++    modules: { toolbar: container },
++  });
++  const quill2 = new Quill('#editor-2', {
++    modules: { toolbar: container },
++  });
++</script>
++```
++
++Controls are only bound once for the shared container, and buttons and dropdowns
++are disabled while the active editor is disabled with `Quill#enable(false)`.
++
+ ## Handlers
+ 
+ The toolbar controls by default applies and removes formatting, but you can also overwrite this with custom handlers, for example in order to show external UI.

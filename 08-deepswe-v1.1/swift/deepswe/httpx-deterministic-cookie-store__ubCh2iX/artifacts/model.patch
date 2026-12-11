@@ -1,0 +1,1211 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 57fa44b..216a905 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -12,6 +12,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
+ 
+ ### Added
+ 
++* Add `httpx.CookieStore`, a new cookie container which may be used anywhere
++  `cookies=...` is accepted. Unlike the `Cookies` class, which uses the standard
++  library cookiejar, `httpx.CookieStore` handles domain matching, paths,
++  `Expires`, `Max-Age`, `Secure`, and cookie prefix rules, and supports
++  `max_cookies` and `max_cookies_per_domain` limits.
+ * Expose `FunctionAuth` from the public API. (#3699)
+ 
+ ## 0.28.1 (6th December, 2024)
+diff --git a/docs/api.md b/docs/api.md
+index f1bd50c..4a60c4a 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -160,6 +160,31 @@ what gets sent over the wire.*
+ * `def clear([domain], [path])`
+ * *Standard mutable mapping interface*
+ 
++## `CookieStore`
++
++*A dict-like cookie store, with domain, path, and expiry handling.*
++
++```pycon
++>>> cookies = CookieStore()
++>>> client = Client(cookies=cookies)
++>>> cookies.set("name", "value", domain="example.org")
++```
++
++Cookies may be persisted between requests using either a `CookieStore`
++or a `Cookies` instance. The `CookieStore` handles `Domain`, `Path`,
++`Expires`, `Max-Age`, `Secure`, and cookie prefix rules, and supports
++optional limits on the number of stored cookies.
++
++* `def __init__(cookies: [dict, list, CookieStore, Cookies, CookieJar], [max_cookies], [max_cookies_per_domain])`
++* `def extract_cookies(response)`
++* `def set_cookie_header(request)`
++* `def set(name, value, [domain], [path])`
++* `def get(name, [default], [domain], [path])`
++* `def delete(name, [domain], [path])`
++* `def clear([domain], [path])`
++* `def update(cookies)`
++* *Standard mutable mapping interface*
++
+ ## `Proxy`
+ 
+ *A configuration of the proxy server.*
+diff --git a/httpx/__init__.py b/httpx/__init__.py
+index 6322504..0f722de 100644
+--- a/httpx/__init__.py
++++ b/httpx/__init__.py
+@@ -46,6 +46,7 @@ __all__ = [
+     "ConnectTimeout",
+     "CookieConflict",
+     "Cookies",
++    "CookieStore",
+     "create_ssl_context",
+     "DecodingError",
+     "delete",
+diff --git a/httpx/_client.py b/httpx/_client.py
+index 13cd933..08e0bd3 100644
+--- a/httpx/_client.py
++++ b/httpx/_client.py
+@@ -26,7 +26,14 @@ from ._exceptions import (
+     TooManyRedirects,
+     request_context,
+ )
+-from ._models import Cookies, Headers, Request, Response
++from ._models import (
++    Cookies,
++    CookieStore,
++    Headers,
++    Request,
++    Response,
++    _build_cookies,
++)
+ from ._status_codes import codes
+ from ._transports.base import AsyncBaseTransport, BaseTransport
+ from ._transports.default import AsyncHTTPTransport, HTTPTransport
+@@ -208,7 +215,7 @@ class BaseClient:
+         self._auth = self._build_auth(auth)
+         self._params = QueryParams(params)
+         self.headers = Headers(headers)
+-        self._cookies = Cookies(cookies)
++        self._cookies: Cookies | CookieStore = _build_cookies(cookies)
+         self._timeout = Timeout(timeout)
+         self.follow_redirects = follow_redirects
+         self.max_redirects = max_redirects
+@@ -316,7 +323,7 @@ class BaseClient:
+         self._headers = client_headers
+ 
+     @property
+-    def cookies(self) -> Cookies:
++    def cookies(self) -> Cookies | CookieStore:
+         """
+         Cookie values to include when sending requests.
+         """
+@@ -324,7 +331,7 @@ class BaseClient:
+ 
+     @cookies.setter
+     def cookies(self, cookies: CookieTypes) -> None:
+-        self._cookies = Cookies(cookies)
++        self._cookies = _build_cookies(cookies)
+ 
+     @property
+     def params(self) -> QueryParams:
+@@ -416,6 +423,14 @@ class BaseClient:
+         to create the cookies used for the outgoing request.
+         """
+         if cookies or self.cookies:
++            if isinstance(self._cookies, CookieStore):
++                merged_store = CookieStore(
++                    self._cookies,
++                    max_cookies=self._cookies.max_cookies,
++                    max_cookies_per_domain=self._cookies.max_cookies_per_domain,
++                )
++                merged_store.update(cookies)
++                return merged_store
+             merged_cookies = Cookies(self.cookies)
+             merged_cookies.update(cookies)
+             return merged_cookies
+@@ -481,7 +496,11 @@ class BaseClient:
+         url = self._redirect_url(request, response)
+         headers = self._redirect_headers(request, url, method)
+         stream = self._redirect_stream(request, method)
+-        cookies = Cookies(self.cookies)
++        cookies = (
++            self._cookies
++            if isinstance(self._cookies, CookieStore)
++            else Cookies(self.cookies)
++        )
+         return Request(
+             method=method,
+             url=url,
+diff --git a/httpx/_models.py b/httpx/_models.py
+index 2cc8632..dab9cd0 100644
+--- a/httpx/_models.py
++++ b/httpx/_models.py
+@@ -1,10 +1,14 @@
+ from __future__ import annotations
+ 
++import calendar
+ import codecs
+ import datetime
+ import email.message
++import email.utils
++import ipaddress
+ import json as jsonlib
+ import re
++import time
+ import typing
+ import urllib.request
+ from collections.abc import Mapping
+@@ -48,7 +52,7 @@ from ._types import (
+ from ._urls import URL
+ from ._utils import to_bytes_or_str, to_str
+ 
+-__all__ = ["Cookies", "Headers", "Request", "Response"]
++__all__ = ["CookieStore", "Cookies", "Headers", "Request", "Response"]
+ 
+ SENSITIVE_HEADERS = {"authorization", "proxy-authorization"}
+ 
+@@ -401,7 +405,10 @@ class Request:
+         self.extensions = {} if extensions is None else dict(extensions)
+ 
+         if cookies:
+-            Cookies(cookies).set_cookie_header(self)
++            if isinstance(cookies, CookieStore):
++                cookies.set_cookie_header(self)
++            else:
++                Cookies(cookies).set_cookie_header(self)
+ 
+         if stream is None:
+             content_type: str | None = self.headers.get("content-type")
+@@ -1095,6 +1102,11 @@ class Cookies(typing.MutableMapping[str, str]):
+             self.jar = CookieJar()
+             for cookie in cookies.jar:
+                 self.jar.set_cookie(cookie)
++        elif isinstance(cookies, CookieStore):
++            raise TypeError(
++                "Use an httpx.CookieStore instance for cookie storage, "
++                "rather than an httpx.Cookies instance."
++            )
+         else:
+             self.jar = cookies
+ 
+@@ -1275,3 +1287,578 @@ class Cookies(typing.MutableMapping[str, str]):
+                 # https://docs.python.org/3/library/email.compat32-message.html#email.message.Message.__setitem__
+                 info[key] = value
+             return info
++
++
++# Matches the comma that separates multiple cookies within a single
++# `Set-Cookie` header value. Commas within dates, such as within an
++# `Expires=...` attribute, are not followed by a `name=value` pair,
++# and so are not matched.
++_SET_COOKIE_SEPARATOR_RE = re.compile(r",(?=\s*[^\s,;=]+=[^\s,;=]*)")
++
++
++def _now() -> float:
++    return time.time()
++
++
++def _default_cookie_path(request_path: str) -> str:
++    """
++    Return the default cookie path for a given request path.
++
++    See https://datatracker.ietf.org/doc/html/rfc6265#section-5.1.4
++    """
++    if not request_path.startswith("/"):
++        return "/"
++    path = request_path.rstrip("/")
++    if "/" not in path:
++        return "/"
++    return path[: path.rfind("/")] or "/"
++
++
++def _path_match(request_path: str, cookie_path: str) -> bool:
++    """
++    Return `True` if the request path matches the cookie path.
++
++    See https://datatracker.ietf.org/doc/html/rfc6265#section-5.1.4
++    """
++    if not request_path.startswith("/"):
++        request_path = "/" + request_path
++
++    if cookie_path == request_path:
++        return True
++    if not request_path.startswith(cookie_path):
++        return False
++    if not cookie_path.endswith("/"):
++        return request_path[len(cookie_path) : len(cookie_path) + 1] == "/"
++    return True
++
++
++def _domain_match(request_host: str, cookie_domain: str) -> bool:
++    """
++    Return `True` if the request host domain-matches the cookie domain.
++
++    See https://datatracker.ietf.org/doc/html/rfc6265#section-5.1.3
++    """
++    if not cookie_domain:
++        # Cookies without any domain are sent to any host.
++        return True
++    if request_host == cookie_domain:
++        return True
++    return request_host.endswith("." + cookie_domain)
++
++
++def _is_ip_address(host: str) -> bool:
++    try:
++        ipaddress.ip_address(host)
++    except ValueError:
++        return False
++    return True
++
++
++def _normalize_domain(value: str) -> str:
++    """
++    Cookie domains are case-insensitive, and may be prefixed with a dot.
++    """
++    return value.strip().lower().lstrip(".")
++
++
++def _normalize_limit(name: str, value: int | None) -> int | None:
++    if value is None:
++        return None
++    if not isinstance(value, int) or isinstance(value, bool):
++        raise TypeError(f"'{name}' must be an int or None, not {type(value).__name__}.")
++    if value < 0:
++        raise ValueError(f"'{name}' must not be negative.")
++    return value
++
++
++def _split_set_cookie_header(value: str) -> list[str]:
++    """
++    Split a `Set-Cookie` header value into individual cookie strings.
++
++    Multiple cookies may be combined into a single header value, separated
++    by commas. Commas that form part of a date, such as within an
++    `Expires=...` attribute, must not be treated as separators.
++    """
++    cookie_strings = []
++    start = 0
++    for match in _SET_COOKIE_SEPARATOR_RE.finditer(value):
++        cookie_strings.append(value[start : match.start()])
++        start = match.end() + 1
++    cookie_strings.append(value[start:])
++    return cookie_strings
++
++
++def _parse_cookie_expires(value: str) -> float | None:
++    """
++    Parse an `Expires=...` cookie attribute into a unix timestamp.
++
++    Returns `None` for any date that we are unable to parse.
++    """
++    value = value.strip()
++
++    parsed = email.utils.parsedate_tz(value)
++    if parsed is not None:
++        if parsed[9] is None:
++            # Dates without any timezone are treated as UTC.
++            return float(calendar.timegm(parsed[:8]))
++        return float(email.utils.mktime_tz(parsed))
++
++    for date_format in (
++        "%a, %d-%b-%Y %H:%M:%S",
++        "%a, %d-%b-%Y %H:%M:%S %Z",
++        "%a %b %d %H:%M:%S %Y",
++        "%A, %d-%B-%Y %H:%M:%S %Z",
++    ):
++        try:
++            date = datetime.datetime.strptime(value, date_format)
++        except ValueError:
++            continue
++        return date.replace(tzinfo=datetime.timezone.utc).timestamp()
++
++    return None
++
++
++class _Cookie:
++    """
++    A single cookie, as stored within a `CookieStore` instance.
++    """
++
++    __slots__ = (
++        "name",
++        "value",
++        "domain",
++        "host_only",
++        "path",
++        "secure",
++        "expires",
++        "created",
++    )
++
++    def __init__(
++        self,
++        name: str,
++        value: str,
++        *,
++        domain: str = "",
++        host_only: bool = False,
++        path: str = "/",
++        secure: bool = False,
++        expires: float | None = None,
++        created: float = 0.0,
++    ) -> None:
++        self.name = name
++        self.value = value
++        self.domain = domain
++        self.host_only = host_only
++        self.path = path
++        self.secure = secure
++        self.expires = expires
++        self.created = created
++
++    def key(self) -> tuple[str, str, str]:
++        """
++        Cookies are uniquely identified by name, domain, and path.
++        """
++        return (self.name, self.domain, self.path)
++
++    def domain_match(self, request_host: str) -> bool:
++        if self.host_only:
++            return bool(self.domain) and self.domain == request_host
++        return _domain_match(request_host, self.domain)
++
++    def is_expired(self, now: float) -> bool:
++        return self.expires is not None and self.expires <= now
++
++    def header(self) -> str:
++        return f"{self.name}={self.value}"
++
++    def __repr__(self) -> str:
++        return f"<Cookie {self.name}={self.value} for {self.domain or '*'} {self.path}>"
++
++
++def _copy_cookie(cookie: _Cookie) -> _Cookie:
++    return _Cookie(
++        cookie.name,
++        cookie.value,
++        domain=cookie.domain,
++        host_only=cookie.host_only,
++        path=cookie.path,
++        secure=cookie.secure,
++        expires=cookie.expires,
++        created=cookie.created,
++    )
++
++
++def _cookie_from_jar(cookie: Cookie) -> _Cookie:
++    """
++    Convert a `http.cookiejar.Cookie` instance into a `_Cookie` instance.
++    """
++    domain = _normalize_domain(cookie.domain or "")
++    return _Cookie(
++        cookie.name,
++        cookie.value or "",
++        domain=domain,
++        host_only=bool(domain) and not cookie.domain_specified,
++        path=cookie.path or "/",
++        secure=bool(cookie.secure),
++        expires=None if cookie.expires is None else float(cookie.expires),
++    )
++
++
++class CookieStore(typing.MutableMapping[str, str]):
++    """
++    HTTP cookie storage, as a mutable mapping.
++
++    Usage:
++
++    ```python
++    cookies = httpx.CookieStore()
++    client = httpx.Client(cookies=cookies)
++    ```
++    """
++
++    def __init__(
++        self,
++        cookies: CookieTypes | None = None,
++        max_cookies: int | None = None,
++        max_cookies_per_domain: int | None = None,
++    ) -> None:
++        self.max_cookies = _normalize_limit("max_cookies", max_cookies)
++        self.max_cookies_per_domain = _normalize_limit(
++            "max_cookies_per_domain", max_cookies_per_domain
++        )
++        self._cookies: list[_Cookie] = []
++        self.update(cookies)
++
++    # Storage...
++
++    def _store(self, cookie: _Cookie) -> None:
++        """
++        Store a cookie, replacing any existing cookie with the same
++        name, domain, and path, and evicting any cookies that exceed
++        the configured limits.
++        """
++        cookie.created = _now()
++        self._cookies = [c for c in self._cookies if c.key() != cookie.key()]
++        self._cookies.append(cookie)
++        self._enforce_limits()
++
++    def _enforce_limits(self) -> None:
++        """
++        Remove any expired cookies, and evict the oldest cookies
++        whenever the configured limits are exceeded.
++        """
++        now = _now()
++        self._cookies = [
++            cookie for cookie in self._cookies if not cookie.is_expired(now)
++        ]
++
++        for limit, per_domain in (
++            (self.max_cookies_per_domain, True),
++            (self.max_cookies, False),
++        ):
++            if limit is None:
++                continue
++
++            # Cookies are ordered newest-first, so that the oldest cookies
++            # are the ones evicted once a limit is exceeded.
++            counts: dict[str, int] = {}
++            evicted = set()
++            newest_first = sorted(
++                self._cookies, key=lambda cookie: cookie.created, reverse=True
++            )
++            for cookie in newest_first:
++                group = cookie.domain if per_domain else ""
++                counts[group] = counts.get(group, 0) + 1
++                if counts[group] > limit:
++                    evicted.add(id(cookie))
++
++            if evicted:
++                self._cookies = [
++                    cookie for cookie in self._cookies if id(cookie) not in evicted
++                ]
++
++    def _remove(self, cookie: _Cookie) -> None:
++        self._cookies = [c for c in self._cookies if c is not cookie]
++
++    def _expire_matching(self, name: str, domain: str, path: str) -> None:
++        """
++        Remove any stored cookie with the given name, domain, and path.
++        """
++        self._cookies = [
++            cookie for cookie in self._cookies if cookie.key() != (name, domain, path)
++        ]
++
++    # Receiving cookies from responses...
++
++    def extract_cookies(self, response: Response) -> None:
++        """
++        Loads any cookies based on the response `Set-Cookie` headers.
++        """
++        url = response.request.url
++        host = url.host or ""
++        scheme = url.scheme
++        request_path = url.path
++
++        for header in response.headers.get_list("Set-Cookie"):
++            for cookie_string in _split_set_cookie_header(header):
++                self._extract_cookie(cookie_string, host, scheme, request_path)
++
++    def _extract_cookie(
++        self, cookie_string: str, host: str, scheme: str, request_path: str
++    ) -> None:
++        if not cookie_string.strip():
++            return
++
++        name_value, _, attribute_string = cookie_string.partition(";")
++        name, sep, value = name_value.partition("=")
++        name, value = name.strip(), value.strip()
++        if not sep or not name:
++            # Cookies without a `name=value` pair are ignored.
++            return
++
++        host = host.lower()
++        default_path = _default_cookie_path(request_path)
++
++        domain = ""
++        host_only = True
++        domain_specified = False
++        path = ""
++        secure = False
++        expires: float | None = None
++        max_age: float | None = None
++
++        for part in attribute_string.split(";"):
++            key, _, item = part.partition("=")
++            key, item = key.strip().lower(), item.strip()
++            if not key:
++                continue
++
++            if key == "domain":
++                if not item:
++                    # A `Domain` attribute without any value is invalid.
++                    return
++                domain = _normalize_domain(item)
++                domain_specified = True
++                host_only = False
++            elif key == "path":
++                # A `Path` attribute that is not an absolute path
++                # is ignored, and the default path is used instead.
++                path = item if item.startswith("/") else ""
++            elif key == "secure":
++                secure = True
++            elif key == "max-age":
++                if not item:
++                    # A `Max-Age` attribute without any value is invalid.
++                    return
++                try:
++                    max_age = float(int(item))
++                except ValueError:
++                    # Ignore any invalid `Max-Age` attribute.
++                    continue
++            elif key == "expires":
++                if not item:
++                    # An `Expires` attribute without any value is invalid.
++                    return
++                expires = _parse_cookie_expires(item)
++            else:
++                # Any other attribute is ignored.
++                continue
++
++        if not path:
++            path = default_path
++
++        if domain_specified:
++            if not domain or not _domain_match(host, domain) or _is_ip_address(domain):
++                # Cookies may only be set for the request host,
++                # or for a parent domain of the request host.
++                return
++        else:
++            domain = host
++
++        if name.startswith("__Secure-") and not (secure and scheme == "https"):
++            return
++        if name.startswith("__Host-") and not (
++            secure and scheme == "https" and not domain_specified and path == "/"
++        ):
++            return
++
++        if max_age is not None:
++            # `Max-Age` takes precedence over any `Expires` attribute.
++            if max_age <= 0:
++                self._expire_matching(name, domain, path)
++                return
++            expires = _now() + max_age
++
++        if expires is not None and expires <= _now():
++            # Cookies with an expiry date in the past are removed.
++            self._expire_matching(name, domain, path)
++            return
++
++        self._store(
++            _Cookie(
++                name,
++                value,
++                domain=domain,
++                host_only=host_only,
++                path=path,
++                secure=secure,
++                expires=expires,
++            )
++        )
++
++    # Sending cookies with requests...
++
++    def set_cookie_header(self, request: Request) -> None:
++        """
++        Sets an appropriate 'Cookie:' HTTP header on the `Request`.
++        """
++        url = request.url
++        cookies = self._cookies_for_request(url.host or "", url.scheme, url.path)
++        if cookies:
++            request.headers["Cookie"] = "; ".join(cookie.header() for cookie in cookies)
++
++    def _cookies_for_request(
++        self, host: str, scheme: str, request_path: str
++    ) -> list[_Cookie]:
++        host = host.lower()
++        now = _now()
++        cookies = [
++            cookie
++            for cookie in self._cookies
++            if not cookie.is_expired(now)
++            and not (cookie.secure and scheme != "https")
++            and cookie.domain_match(host)
++            and _path_match(request_path, cookie.path)
++        ]
++        # Cookies with longer paths are listed first,
++        # and cookies that were created earlier are listed first.
++        cookies.sort(key=lambda cookie: (-len(cookie.path), cookie.created))
++        return cookies
++
++    # Mapping interface...
++
++    def set(self, name: str, value: str, domain: str = "", path: str = "/") -> None:
++        """
++        Set a cookie value by name. May optionally include domain and path.
++        """
++        self._store(
++            _Cookie(
++                name,
++                value,
++                domain=_normalize_domain(domain),
++                path=path or "/",
++            )
++        )
++
++    def get(  # type: ignore
++        self,
++        name: str,
++        default: str | None = None,
++        domain: str | None = None,
++        path: str | None = None,
++    ) -> str | None:
++        """
++        Get a cookie by name. May optionally include domain and path
++        in order to specify exactly which cookie to retrieve.
++        """
++        matches = self._matching_cookies(name, domain, path)
++        if not matches:
++            return default
++        if len(matches) > 1:
++            message = f"Multiple cookies exist with name={name}"
++            raise CookieConflict(message)
++        return matches[0].value
++
++    def delete(
++        self,
++        name: str,
++        domain: str | None = None,
++        path: str | None = None,
++    ) -> None:
++        """
++        Delete a cookie by name. May optionally include domain and path
++        in order to specify exactly which cookie to delete.
++        """
++        for cookie in self._matching_cookies(name, domain, path):
++            self._remove(cookie)
++
++    def clear(self, domain: str | None = None, path: str | None = None) -> None:
++        """
++        Delete all cookies. Optionally include a domain and path in
++        order to only delete a subset of all the cookies.
++        """
++        self._cookies = [
++            cookie
++            for cookie in self._cookies
++            if (domain is not None and cookie.domain != _normalize_domain(domain))
++            or (path is not None and cookie.path != path)
++        ]
++
++    def update(self, cookies: CookieTypes | None = None) -> None:  # type: ignore
++        """
++        Update the cookie store with any additional cookies.
++        """
++        if cookies is None:
++            return
++        elif isinstance(cookies, CookieStore):
++            for cookie in cookies._cookies:
++                self._store(_copy_cookie(cookie))
++        elif isinstance(cookies, (Cookies, CookieJar)):
++            jar = cookies.jar if isinstance(cookies, Cookies) else cookies
++            for stdlib_cookie in jar:
++                self._store(_cookie_from_jar(stdlib_cookie))
++        elif isinstance(cookies, dict):
++            for name, value in cookies.items():
++                self.set(name, value)
++        elif isinstance(cookies, list):
++            for name, value in cookies:
++                self.set(name, value)
++        else:
++            raise TypeError(f"Invalid 'cookies' argument: {cookies!r}")
++
++    def _matching_cookies(
++        self, name: str, domain: str | None, path: str | None
++    ) -> list[_Cookie]:
++        return [
++            cookie
++            for cookie in self._cookies
++            if cookie.name == name
++            and (domain is None or cookie.domain == _normalize_domain(domain))
++            and (path is None or cookie.path == path)
++        ]
++
++    def __setitem__(self, name: str, value: str) -> None:
++        self.set(name, value)
++
++    def __getitem__(self, name: str) -> str:
++        value = self.get(name)
++        if value is None:
++            raise KeyError(name)
++        return value
++
++    def __delitem__(self, name: str) -> None:
++        self.delete(name)
++
++    def __len__(self) -> int:
++        return len(self._cookies)
++
++    def __iter__(self) -> typing.Iterator[str]:
++        return (cookie.name for cookie in self._cookies)
++
++    def __bool__(self) -> bool:
++        return bool(self._cookies)
++
++    def __repr__(self) -> str:
++        cookies_repr = ", ".join(repr(cookie) for cookie in self._cookies)
++        return f"<CookieStore[{cookies_repr}]>"
++
++
++def _build_cookies(cookies: CookieTypes | None) -> Cookies | CookieStore:
++    """
++    Return a cookie container for the given `cookies` argument,
++    using a `CookieStore` instance whenever one is specified.
++    """
++    if isinstance(cookies, CookieStore):
++        return cookies
++    return Cookies(cookies)
+diff --git a/httpx/_types.py b/httpx/_types.py
+index 704dfdf..450c020 100644
+--- a/httpx/_types.py
++++ b/httpx/_types.py
+@@ -24,7 +24,7 @@ from typing import (
+ if TYPE_CHECKING:  # pragma: no cover
+     from ._auth import Auth  # noqa: F401
+     from ._config import Proxy, Timeout  # noqa: F401
+-    from ._models import Cookies, Headers, Request  # noqa: F401
++    from ._models import Cookies, CookieStore, Headers, Request  # noqa: F401
+     from ._urls import URL, QueryParams  # noqa: F401
+ 
+ 
+@@ -49,7 +49,13 @@ HeaderTypes = Union[
+     Sequence[Tuple[bytes, bytes]],
+ ]
+ 
+-CookieTypes = Union["Cookies", CookieJar, Dict[str, str], List[Tuple[str, str]]]
++CookieTypes = Union[
++    "CookieStore",
++    "Cookies",
++    CookieJar,
++    Dict[str, str],
++    List[Tuple[str, str]],
++]
+ 
+ TimeoutTypes = Union[
+     Optional[float],
+diff --git a/tests/client/test_cookies.py b/tests/client/test_cookies.py
+index f0c8352..9dda719 100644
+--- a/tests/client/test_cookies.py
++++ b/tests/client/test_cookies.py
+@@ -166,3 +166,102 @@ def test_cookie_persistence() -> None:
+     response = client.get("http://example.org/echo_cookies")
+     assert response.status_code == 200
+     assert response.json() == {"cookies": "example-name=example-value"}
++
++
++def set_and_echo_cookies(request: httpx.Request) -> httpx.Response:
++    if request.url.path == "/echo_cookies":
++        data = {"cookies": request.headers.get("cookie")}
++        return httpx.Response(200, json=data)
++    elif request.url.path == "/set_cookie":
++        return httpx.Response(200, headers={"set-cookie": "name=value; Path=/"})
++    elif request.url.path == "/set_domain_cookie":
++        return httpx.Response(
++            200, headers={"set-cookie": "name=value; Domain=example.org; Path=/"}
++        )
++    elif request.url.path == "/redirect":
++        return httpx.Response(
++            303,
++            headers={
++                "location": "/echo_cookies",
++                "set-cookie": "name=value; Path=/",
++            },
++        )
++    else:
++        raise NotImplementedError()  # pragma: no cover
++
++
++def test_client_with_cookie_store() -> None:
++    """
++    Cookie persistence using an `httpx.CookieStore` instance.
++    """
++    transport = httpx.MockTransport(set_and_echo_cookies)
++    cookies = httpx.CookieStore()
++    client = httpx.Client(cookies=cookies, transport=transport)
++
++    assert client.cookies is cookies
++    assert client.get("http://example.org/echo_cookies").json() == {"cookies": None}
++
++    client.get("http://example.org/set_cookie")
++    assert cookies["name"] == "value"
++
++    assert client.get("http://example.org/echo_cookies").json() == {
++        "cookies": "name=value"
++    }
++
++
++def test_client_with_cookie_store_domain_cookie() -> None:
++    """
++    Domain cookies are sent to subdomains, and host-only cookies are not.
++    """
++    transport = httpx.MockTransport(set_and_echo_cookies)
++    cookies = httpx.CookieStore()
++    client = httpx.Client(cookies=cookies, transport=transport)
++
++    client.get("http://www.example.org/set_domain_cookie")
++    assert client.get("http://mail.example.org/echo_cookies").json() == {
++        "cookies": "name=value"
++    }
++    assert client.get("http://example.org/echo_cookies").json() == {
++        "cookies": "name=value"
++    }
++    assert client.get("http://other.org/echo_cookies").json() == {"cookies": None}
++
++
++def test_client_with_cookie_store_and_limits() -> None:
++    """
++    Cookie stores may be configured with limits.
++    """
++    transport = httpx.MockTransport(set_and_echo_cookies)
++    cookies = httpx.CookieStore(max_cookies=1)
++    client = httpx.Client(cookies=cookies, transport=transport)
++
++    client.get("http://example.org/set_cookie")
++    client.cookies.set("other", "value")
++
++    assert list(cookies) == ["other"]
++
++
++def test_client_with_cookie_store_and_redirects() -> None:
++    """
++    Cookies are handled correctly on redirect responses.
++    """
++    transport = httpx.MockTransport(set_and_echo_cookies)
++    cookies = httpx.CookieStore()
++    client = httpx.Client(cookies=cookies, transport=transport, follow_redirects=True)
++
++    assert client.get("http://example.org/redirect").json() == {"cookies": "name=value"}
++
++
++@pytest.mark.anyio
++async def test_async_client_with_cookie_store() -> None:
++    """
++    Cookie persistence using an `httpx.CookieStore` instance, with async clients.
++    """
++    transport = httpx.MockTransport(set_and_echo_cookies)
++    cookies = httpx.CookieStore()
++
++    async with httpx.AsyncClient(cookies=cookies, transport=transport) as client:
++        await client.get("http://example.org/set_cookie")
++        assert cookies["name"] == "value"
++        response = await client.get("http://example.org/echo_cookies")
++        assert response.json() == {"cookies": "name=value"}
+diff --git a/tests/models/test_cookies.py b/tests/models/test_cookies.py
+index f7abe11..168b41d 100644
+--- a/tests/models/test_cookies.py
++++ b/tests/models/test_cookies.py
+@@ -96,3 +96,301 @@ def test_cookies_repr():
+         "<Cookies[<Cookie foo=bar for http://blah.com />,"
+         " <Cookie fizz=buzz for http://hello.com />]>"
+     )
++
++
++def extract(cookies: httpx.CookieStore, url: str, *headers: str) -> None:
++    """
++    Extract any cookies from a mock response.
++    """
++    response_headers = [("Set-Cookie", header) for header in headers]
++    request = httpx.Request("GET", url)
++    response = httpx.Response(200, request=request, headers=response_headers)
++    cookies.extract_cookies(response)
++
++
++def send(cookies: httpx.CookieStore, url: str) -> str | None:
++    """
++    Return the 'Cookie' header that would be sent for a request.
++    """
++    request = httpx.Request("GET", url)
++    cookies.set_cookie_header(request)
++    header: str | None = request.headers.get("cookie")
++    return header
++
++
++def test_cookie_store_limits_must_be_ints() -> None:
++    with pytest.raises(TypeError):
++        httpx.CookieStore(max_cookies="10")  # type: ignore[arg-type]
++
++    with pytest.raises(TypeError):
++        httpx.CookieStore(max_cookies_per_domain="10")  # type: ignore[arg-type]
++
++    with pytest.raises(ValueError):
++        httpx.CookieStore(max_cookies=-1)
++
++    with pytest.raises(ValueError):
++        httpx.CookieStore(max_cookies_per_domain=-1)
++
++
++def test_cookie_store_global_limit() -> None:
++    cookies = httpx.CookieStore(max_cookies=2)
++    extract(cookies, "http://example.com/", "a=1", "b=2", "c=3")
++
++    assert [cookie.name for cookie in cookies._cookies] == ["b", "c"]
++
++
++def test_cookie_store_per_domain_limit() -> None:
++    cookies = httpx.CookieStore(max_cookies_per_domain=2)
++    extract(cookies, "http://example.com/", "a=1; Domain=example.com")
++    extract(cookies, "http://example.com/", "b=2; Domain=example.com")
++    extract(cookies, "http://example.com/", "c=3; Domain=example.com")
++
++    assert [cookie.name for cookie in cookies._cookies] == ["b", "c"]
++
++
++def test_cookie_store_replaced_cookies_are_newest() -> None:
++    cookies = httpx.CookieStore(max_cookies=2)
++    extract(cookies, "http://example.com/", "a=1")
++    extract(cookies, "http://example.com/", "a=2")
++    extract(cookies, "http://example.com/", "b=3")
++
++    assert cookies["a"] == "2"
++    assert cookies["b"] == "3"
++
++
++def test_cookie_store_host_only_cookies() -> None:
++    cookies = httpx.CookieStore()
++    extract(cookies, "http://example.com/", "a=1")
++
++    assert send(cookies, "http://example.com/") == "a=1"
++    assert send(cookies, "http://sub.example.com/") is None
++    assert send(cookies, "http://other.com/") is None
++
++
++def test_cookie_store_domain_cookies() -> None:
++    cookies = httpx.CookieStore()
++    extract(cookies, "http://www.example.com/", "a=1; Domain=Example.com")
++
++    assert send(cookies, "http://example.com/") == "a=1"
++    assert send(cookies, "http://www.example.com/") == "a=1"
++    assert send(cookies, "http://sub.example.com/") == "a=1"
++    assert send(cookies, "http://notexample.com/") is None
++
++
++def test_cookie_store_domain_must_match_request_host() -> None:
++    cookies = httpx.CookieStore()
++    extract(cookies, "http://example.com/", "a=1; Domain=other.com")
++
++    assert len(cookies) == 0
++
++
++def test_cookie_store_paths() -> None:
++    cookies = httpx.CookieStore()
++    extract(cookies, "http://example.com/sub/page", "a=1")
++
++    assert send(cookies, "http://example.com/sub") == "a=1"
++    assert send(cookies, "http://example.com/sub/x") == "a=1"
++    assert send(cookies, "http://example.com/submarine") is None
++    assert send(cookies, "http://example.com/") is None
++
++
++def test_cookie_store_relative_path_uses_default_path() -> None:
++    cookies = httpx.CookieStore()
++    extract(cookies, "http://example.com/sub/page", "a=1; Path=noslash")
++
++    assert send(cookies, "http://example.com/sub/page") == "a=1"
++    assert send(cookies, "http://example.com/sub") == "a=1"
++
++
++def test_cookie_store_secure_cookies() -> None:
++    cookies = httpx.CookieStore()
++    extract(cookies, "https://example.com/", "a=1; Secure", "b=2")
++
++    assert send(cookies, "https://example.com/") == "a=1; b=2"
++    assert send(cookies, "http://example.com/") == "b=2"
++
++
++def test_cookie_store_secure_cookies_are_never_sent_insecurely() -> None:
++    cookies = httpx.CookieStore()
++    extract(cookies, "http://example.com/", "a=1; Secure")
++
++    assert cookies["a"] == "1"
++    assert send(cookies, "http://example.com/") is None
++
++
++def test_cookie_store_secure_prefix() -> None:
++    cookies = httpx.CookieStore()
++    extract(cookies, "https://example.com/", "__Secure-a=1")
++    extract(cookies, "http://example.com/", "__Secure-b=1; Secure")
++    extract(cookies, "https://example.com/", "__Secure-c=1; Secure")
++
++    assert cookies["__Secure-c"] == "1"
++    assert len(cookies) == 1
++
++
++def test_cookie_store_host_prefix() -> None:
++    cookies = httpx.CookieStore()
++    extract(cookies, "https://example.com/", "__Host-a=1; Secure; Path=/")
++    extract(
++        cookies,
++        "https://example.com/",
++        "__Host-b=1; Secure; Path=/; Domain=example.com",
++    )
++    extract(cookies, "https://example.com/sub/page", "__Host-c=1; Secure")
++
++    assert cookies["__Host-a"] == "1"
++    assert len(cookies) == 1
++
++
++def test_cookie_store_multiple_cookies_in_single_header() -> None:
++    cookies = httpx.CookieStore()
++    extract(
++        cookies,
++        "http://example.com/",
++        "a=1; Expires=Tue, 08-Sep-2099 18:33:35 GMT, b=2; Path=/",
++    )
++
++    assert cookies["a"] == "1"
++    assert cookies["b"] == "2"
++    assert len(cookies) == 2
++
++
++def test_cookie_store_ignores_invalid_cookies() -> None:
++    cookies = httpx.CookieStore()
++    extract(
++        cookies,
++        "http://example.com/",
++        "",
++        "  ",
++        "not-a-cookie",
++        "=value",
++        "a=1; Domain",
++        "a=1; Max-Age=",
++        "a=1; Expires=",
++    )
++
++    assert len(cookies) == 0
++
++
++def test_cookie_store_empty_values_and_unknown_attributes() -> None:
++    cookies = httpx.CookieStore()
++    extract(cookies, "http://example.com/", "a=; Unknown=1; HttpOnly")
++
++    assert cookies["a"] == ""
++    assert len(cookies) == 1
++
++
++def test_cookie_store_max_age() -> None:
++    cookies = httpx.CookieStore()
++    extract(cookies, "http://example.com/", "a=1; Max-Age=3600")
++    assert cookies["a"] == "1"
++
++    # `Max-Age` takes precedence over `Expires`.
++    extract(
++        cookies,
++        "http://example.com/",
++        "a=2; Expires=Tue, 08-Sep-2099 18:33:35 GMT; Max-Age=0",
++    )
++    assert len(cookies) == 0
++
++    # `Max-Age` also takes precedence over an expiry date in the past.
++    extract(
++        cookies,
++        "http://example.com/",
++        "a=2; Expires=Tue, 08-Sep-2099 18:33:35 GMT; Max-Age=3600",
++    )
++    assert cookies["a"] == "2"
++
++
++def test_cookie_store_expiry() -> None:
++    cookies = httpx.CookieStore()
++    extract(
++        cookies, "http://example.com/", "a=1; Expires=Tue, 08-Sep-2099 18:33:35 GMT"
++    )
++    assert cookies["a"] == "1"
++
++    extract(
++        cookies, "http://example.com/", "a=2; Expires=Tue, 08-Sep-2020 18:33:35 GMT"
++    )
++    assert len(cookies) == 0
++
++
++def test_cookie_store_invalid_expiry_is_ignored() -> None:
++    cookies = httpx.CookieStore()
++    extract(cookies, "http://example.com/", "a=1; Expires=not-a-date")
++
++    assert cookies["a"] == "1"
++
++
++def test_cookie_store_ordering() -> None:
++    cookies = httpx.CookieStore()
++    extract(cookies, "http://example.com/sub/deep/page", "a=1; Path=/sub/deep")
++    extract(cookies, "http://example.com/sub/deep/page", "b=1; Path=/sub")
++    extract(cookies, "http://example.com/sub/deep/page", "c=1; Path=/")
++
++    assert send(cookies, "http://example.com/sub/deep") == "a=1; b=1; c=1"
++
++
++def test_cookie_store_cookie_conflict() -> None:
++    cookies = httpx.CookieStore()
++    cookies.set("a", "1", domain="example.com")
++    cookies.set("a", "2", domain="other.com")
++
++    with pytest.raises(httpx.CookieConflict):
++        cookies["a"]
++
++    assert cookies.get("a", domain="example.com") == "1"
++
++
++def test_cookie_store_as_a_mapping() -> None:
++    cookies = httpx.CookieStore()
++    cookies["a"] = "1"
++
++    assert cookies["a"] == "1"
++    assert "a" in cookies
++    assert list(cookies) == ["a"]
++    assert dict(cookies) == {"a": "1"}
++    assert len(cookies) == 1
++    assert bool(cookies) is True
++
++    del cookies["a"]
++    assert len(cookies) == 0
++    assert bool(cookies) is False
++
++
++def test_cookie_store_update() -> None:
++    cookies = httpx.CookieStore()
++    cookies.update({"a": "1"})
++    cookies.update([("b", "2")])
++
++    other = httpx.Cookies()
++    other.set("c", "3", domain="example.com")
++    cookies.update(other)
++
++    jar = http.cookiejar.CookieJar()
++    jar.set_cookie(
++        http.cookiejar.Cookie(
++            version=0,
++            name="d",
++            value="4",
++            port=None,
++            port_specified=False,
++            domain="",
++            domain_specified=False,
++            domain_initial_dot=False,
++            path="/",
++            path_specified=True,
++            secure=False,
++            expires=None,
++            discard=True,
++            comment=None,
++            comment_url=None,
++            rest={},
++            rfc2109=False,
++        )
++    )
++    cookies.update(jar)
++    cookies.update(httpx.CookieStore({"e": "5"}))
++
++    assert dict(cookies) == {"a": "1", "b": "2", "c": "3", "d": "4", "e": "5"}
++    assert send(cookies, "http://any.example.com/") == "a=1; b=2; c=3; d=4; e=5"

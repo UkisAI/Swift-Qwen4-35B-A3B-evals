@@ -1,0 +1,1038 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index b4f54bd..a3701bf 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -15,6 +15,8 @@ jobs:
+         run: ./bin/hermit env -r >> $GITHUB_ENV
+       - name: Test Participle
+         run: go test ./...
++      - name: Test Participle (analyze tag)
++        run: go test -tags analyze ./...
+       - name: Test Examples
+         run: cd ./_examples && go test ./...
+   lint:
+diff --git a/README.md b/README.md
+index a99e72a..1733ff6 100644
+--- a/README.md
++++ b/README.md
+@@ -603,6 +603,51 @@ There are a few areas where Participle can provide useful feedback to users of y
+ 
+ These related pieces of information can be combined to provide fairly comprehensive error reporting.
+ 
++## Static analysis
++
++Participle can statically detect ambiguous grammars at build time. The analysis
++API is only compiled in when the `analyze` build tag is enabled:
++
++```console
++go build -tags analyze ./...
++go test -tags analyze ./...
++```
++
++```go
++//go:build analyze
++
++report, err := participle.MustBuild[MyGrammar]().Analyze()
++if err != nil {
++	return err
++}
++fmt.Println(report.Summary())
++for _, conflict := range report.Conflicts {
++	fmt.Println(conflict)
++	fmt.Println(conflict.Suggestion)
++}
++```
++
++Three kinds of conflict are detected:
++
++| Conflict type | Severity | Description |
++|---------------|----------|-------------|
++| `first/first` | warning | Two alternatives of a disjunction can start with the same token, so the parser can not choose between them. |
++| `first/follow` | warning | An optional (`?`) or repeated (`*`, `+`) group can start with a token that may also follow the group, so the parser can not tell where the group ends. |
++| `unreachable` | error | An alternative can never match because an earlier alternative matches exactly the same input. |
++
++Reports can be filtered and combined with `AnalysisReport.Errors()`,
++`Warnings()`, `FilterByType()`, `FilterWith()`, `Merge()` and `Dedup()`, and
++individual conflict types can be suppressed with
++`AnalyzeWithOptions(SuppressConflictType(ConflictType))`.
++
++The `StrictMode()` option is available with or without the build tag. When
++Participle is built with the `analyze` tag, `Build()` will fail if any conflict
++(including warnings) is detected:
++
++```go
++parser, err := participle.Build[MyGrammar](participle.StrictMode())
++```
++
+ ## Comments
+ 
+ Comments can be difficult to capture as in most languages they may appear almost
+diff --git a/analysis.go b/analysis.go
+new file mode 100644
+index 0000000..5a60fae
+--- /dev/null
++++ b/analysis.go
+@@ -0,0 +1,244 @@
++//go:build analyze
++
++package participle
++
++import (
++	"fmt"
++	"strings"
++)
++
++// ConflictType describes the kind of grammar ambiguity that was detected.
++type ConflictType int
++
++const (
++	// ConflictFirstFirst is reported when two alternatives of a disjunction can
++	// start with the same token, meaning the parser can not deterministically
++	// choose between them with a single token of lookahead.
++	ConflictFirstFirst ConflictType = iota
++	// ConflictFirstFollow is reported when an optional (?) or repeated (*, +)
++	// group can start with a token that may also follow the group, meaning the
++	// parser can not tell if the group should be continued or terminated.
++	ConflictFirstFollow ConflictType = iota
++	// ConflictUnreachable is reported when an alternative of a disjunction can
++	// never be selected because an earlier alternative matches exactly the same
++	// input.
++	ConflictUnreachable ConflictType = iota
++)
++
++// String returns the human readable name of the conflict type.
++func (c ConflictType) String() string {
++	switch c {
++	case ConflictFirstFirst:
++		return "first/first"
++	case ConflictFirstFollow:
++		return "first/follow"
++	case ConflictUnreachable:
++		return "unreachable"
++	default:
++		return fmt.Sprintf("unknown(%d)", int(c))
++	}
++}
++
++// Severity of a detected Conflict.
++type Severity int
++
++const (
++	// SeverityWarning indicates a probable, but possibly intentional, ambiguity.
++	SeverityWarning Severity = iota
++	// SeverityError indicates a definite problem in the grammar.
++	SeverityError Severity = iota
++)
++
++// String returns the human readable name of the severity.
++func (s Severity) String() string {
++	switch s {
++	case SeverityWarning:
++		return "warning"
++	case SeverityError:
++		return "error"
++	default:
++		return fmt.Sprintf("unknown(%d)", int(s))
++	}
++}
++
++// ConflictLocation identifies where in the grammar a Conflict was detected.
++type ConflictLocation struct {
++	// TypeName is the name of the Go struct type containing the conflict. For
++	// nested grammars this is the innermost type the conflict originates in.
++	TypeName string
++	// FieldName is the name of the field (if known) the conflict originates in.
++	FieldName string
++}
++
++// String returns "TypeName" or "TypeName.FieldName".
++func (l ConflictLocation) String() string {
++	switch {
++	case l.TypeName == "":
++		return l.FieldName
++	case l.FieldName == "":
++		return l.TypeName
++	default:
++		return l.TypeName + "." + l.FieldName
++	}
++}
++
++// A Conflict is a single ambiguity detected in a grammar by static analysis.
++type Conflict struct {
++	// Type of the conflict.
++	Type ConflictType
++	// Severity of the conflict.
++	Severity Severity
++	// Message describing the conflict.
++	Message string
++	// Location of the conflict in the grammar.
++	Location ConflictLocation
++	// GrammarSnippet is the EBNF representation of the conflicting grammar fragment.
++	GrammarSnippet string
++	// Example is a concrete token sequence that triggers the ambiguity.
++	Example string
++	// Suggestion is an actionable recommendation to resolve the conflict.
++	Suggestion string
++}
++
++// String returns "[severity] type at location: message".
++func (c Conflict) String() string {
++	return fmt.Sprintf("[%s] %s at %s: %s", c.Severity, c.Type, c.Location, c.Message)
++}
++
++// AnalysisReport is the result of statically analysing a grammar.
++type AnalysisReport struct {
++	Conflicts []Conflict
++}
++
++// Errors returns the conflicts of SeverityError.
++func (r *AnalysisReport) Errors() []Conflict {
++	return r.filter(func(c Conflict) bool { return c.Severity == SeverityError })
++}
++
++// Warnings returns the conflicts of SeverityWarning.
++func (r *AnalysisReport) Warnings() []Conflict {
++	return r.filter(func(c Conflict) bool { return c.Severity == SeverityWarning })
++}
++
++// filter returns the conflicts accepted by "fn", in their original order.
++func (r *AnalysisReport) filter(fn func(Conflict) bool) []Conflict {
++	out := []Conflict{}
++	if r == nil {
++		return out
++	}
++	for _, c := range r.Conflicts {
++		if fn(c) {
++			out = append(out, c)
++		}
++	}
++	return out
++}
++
++// FilterByType returns a new report containing only conflicts of the given type.
++func (r *AnalysisReport) FilterByType(t ConflictType) *AnalysisReport {
++	return r.FilterWith(func(c Conflict) bool { return c.Type == t })
++}
++
++// FilterWith returns a new report containing only the conflicts accepted by
++// "fn". The relative order of conflicts is preserved.
++func (r *AnalysisReport) FilterWith(fn func(Conflict) bool) *AnalysisReport {
++	if r == nil {
++		return &AnalysisReport{}
++	}
++	out := &AnalysisReport{Conflicts: []Conflict{}}
++	if fn == nil {
++		fn = func(Conflict) bool { return true }
++	}
++	for _, c := range r.Conflicts {
++		if fn(c) {
++			out.Conflicts = append(out.Conflicts, c)
++		}
++	}
++	return out
++}
++
++// ConflictCount returns the number of conflicts of the given type.
++func (r *AnalysisReport) ConflictCount(t ConflictType) int {
++	if r == nil {
++		return 0
++	}
++	count := 0
++	for _, c := range r.Conflicts {
++		if c.Type == t {
++			count++
++		}
++	}
++	return count
++}
++
++// HasType returns true if the report contains at least one conflict of the given type.
++func (r *AnalysisReport) HasType(t ConflictType) bool {
++	return r.ConflictCount(t) > 0
++}
++
++// IsClean returns true if no conflicts were detected.
++func (r *AnalysisReport) IsClean() bool {
++	return r == nil || len(r.Conflicts) == 0
++}
++
++// Summary returns a one line summary of the report.
++//
++// All conflict types are always included in the summary, even when their count
++// is zero.
++func (r *AnalysisReport) Summary() string {
++	if r.IsClean() {
++		return "no conflicts detected"
++	}
++	return fmt.Sprintf("%d conflict(s): %d %s, %d %s, %d %s",
++		len(r.Conflicts),
++		r.ConflictCount(ConflictFirstFirst), ConflictFirstFirst,
++		r.ConflictCount(ConflictFirstFollow), ConflictFirstFollow,
++		r.ConflictCount(ConflictUnreachable), ConflictUnreachable)
++}
++
++// String returns a multi-line, human readable representation of the report.
++func (r *AnalysisReport) String() string {
++	out := []string{"grammar analysis: " + r.Summary()}
++	if r != nil {
++		for _, c := range r.Conflicts {
++			out = append(out, "  "+c.String())
++		}
++	}
++	return strings.Join(out, "\n")
++}
++
++// Merge returns a new report containing the conflicts of both reports, with
++// duplicates removed. Neither report is modified.
++func (r *AnalysisReport) Merge(other *AnalysisReport) *AnalysisReport {
++	out := &AnalysisReport{Conflicts: []Conflict{}}
++	for _, report := range []*AnalysisReport{r, other} {
++		if report == nil {
++			continue
++		}
++		out.Conflicts = append(out.Conflicts, report.Conflicts...)
++	}
++	return out.Dedup()
++}
++
++// Dedup returns a new report with duplicate conflicts removed. The first
++// occurrence of a conflict is retained, and the relative order is preserved.
++func (r *AnalysisReport) Dedup() *AnalysisReport {
++	out := &AnalysisReport{Conflicts: []Conflict{}}
++	if r == nil {
++		return out
++	}
++	seen := map[string]bool{}
++	for _, c := range r.Conflicts {
++		key := dedupKey(c)
++		if seen[key] {
++			continue
++		}
++		seen[key] = true
++		out.Conflicts = append(out.Conflicts, c)
++	}
++	return out
++}
++
++func dedupKey(c Conflict) string {
++	return fmt.Sprintf("%s\x00%s\x00%s", c.Type, c.Location, c.GrammarSnippet)
++}
+diff --git a/analyze.go b/analyze.go
+new file mode 100644
+index 0000000..dce3123
+--- /dev/null
++++ b/analyze.go
+@@ -0,0 +1,50 @@
++//go:build analyze
++
++package participle
++
++// AnalysisOption modifies how a grammar is statically analysed.
++type AnalysisOption func(*analysisOptions)
++
++type analysisOptions struct {
++	suppressed map[ConflictType]bool
++}
++
++// SuppressConflictType removes conflicts of the given type from the analysis report.
++func SuppressConflictType(t ConflictType) AnalysisOption {
++	return func(o *analysisOptions) {
++		if o.suppressed == nil {
++			o.suppressed = map[ConflictType]bool{}
++		}
++		o.suppressed[t] = true
++	}
++}
++
++// Analyze the grammar for ambiguities, returning a report of any conflicts detected.
++//
++// Analysis is purely static: it does not parse any input.
++func (p *Parser[G]) Analyze() (*AnalysisReport, error) {
++	return p.AnalyzeWithOptions()
++}
++
++// AnalyzeWithOptions analyses the grammar, applying the given options to the resulting report.
++func (p *Parser[G]) AnalyzeWithOptions(options ...AnalysisOption) (*AnalysisReport, error) {
++	opts := &analysisOptions{suppressed: map[ConflictType]bool{}}
++	for _, option := range options {
++		if option == nil {
++			continue
++		}
++		option(opts)
++	}
++	report := analyseGrammar(p.typeNodes[p.rootType])
++	if len(opts.suppressed) == 0 {
++		return report, nil
++	}
++	out := &AnalysisReport{Conflicts: []Conflict{}}
++	for _, c := range report.Conflicts {
++		if opts.suppressed[c.Type] {
++			continue
++		}
++		out.Conflicts = append(out.Conflicts, c)
++	}
++	return out, nil
++}
+diff --git a/analyzer.go b/analyzer.go
+new file mode 100644
+index 0000000..59129c1
+--- /dev/null
++++ b/analyzer.go
+@@ -0,0 +1,576 @@
++//go:build analyze
++
++package participle
++
++import (
++	"fmt"
++	"sort"
++	"strings"
++
++	"github.com/alecthomas/participle/v2/lexer"
++)
++
++// symbolKind distinguishes literal matches ("if") from lexer token references
++// (@Ident). The two are never considered equal, as required for grammar
++// analysis: a literal only matches tokens with an exactly equal value, while a
++// token reference matches any value of that token type.
++type symbolKind int
++
++const (
++	symbolLiteral symbolKind = iota
++	symbolToken
++)
++
++// A tokenSymbol is an element of a token set (FIRST/FOLLOW).
++type tokenSymbol struct {
++	kind symbolKind
++	name string
++}
++
++func (s tokenSymbol) String() string {
++	if s.kind == symbolLiteral {
++		return `"` + s.name + `"`
++	}
++	return s.name
++}
++
++type tokenSet map[tokenSymbol]bool
++
++func newTokenSet() tokenSet { return tokenSet{} }
++
++func (s tokenSet) add(sym tokenSymbol) { s[sym] = true }
++
++func (s tokenSet) addAll(other tokenSet) {
++	for sym := range other {
++		s[sym] = true
++	}
++}
++
++func (s tokenSet) clone() tokenSet {
++	out := newTokenSet()
++	out.addAll(s)
++	return out
++}
++
++func (s tokenSet) equal(other tokenSet) bool {
++	if len(s) != len(other) {
++		return false
++	}
++	for sym := range s {
++		if !other[sym] {
++			return false
++		}
++	}
++	return true
++}
++
++func intersect(a, b tokenSet) tokenSet {
++	out := newTokenSet()
++	if len(a) > len(b) {
++		a, b = b, a
++	}
++	for sym := range a {
++		if b[sym] {
++			out.add(sym)
++		}
++	}
++	return out
++}
++
++// sorted returns the symbols in a stable order, for deterministic output.
++func (s tokenSet) sorted() []tokenSymbol {
++	out := make([]tokenSymbol, 0, len(s))
++	for sym := range s {
++		out = append(out, sym)
++	}
++	sort.Slice(out, func(i, j int) bool { return out[i].String() < out[j].String() })
++	return out
++}
++
++func (s tokenSet) String() string {
++	syms := s.sorted()
++	parts := make([]string, 0, len(syms))
++	for _, sym := range syms {
++		parts = append(parts, sym.String())
++	}
++	return strings.Join(parts, ", ")
++}
++
++// nodeInfo is the FIRST set and epsilon (can-match-nothing) property of a node.
++type nodeInfo struct {
++	first tokenSet
++	empty bool
++}
++
++// collectNodes returns all nodes reachable from "n". Cycles (recursive
++// productions) are terminated by the "seen" set.
++func collectNodes(n node, seen map[node]bool) []node {
++	if n == nil || seen[n] {
++		return nil
++	}
++	seen[n] = true
++	out := []node{n}
++	switch n := n.(type) {
++	case *disjunction:
++		for _, child := range n.nodes {
++			out = append(out, collectNodes(child, seen)...)
++		}
++	case *union:
++		for _, child := range n.disjunction.nodes {
++			out = append(out, collectNodes(child, seen)...)
++		}
++	case *strct:
++		out = append(out, collectNodes(n.expr, seen)...)
++	case *sequence:
++		out = append(out, collectNodes(n.node, seen)...)
++		if n.next != nil {
++			out = append(out, collectNodes(n.next, seen)...)
++		}
++	case *capture:
++		out = append(out, collectNodes(n.node, seen)...)
++	case *group:
++		out = append(out, collectNodes(n.expr, seen)...)
++	case *lookaheadGroup:
++		out = append(out, collectNodes(n.expr, seen)...)
++	case *negation:
++		out = append(out, collectNodes(n.node, seen)...)
++	default:
++	}
++	return out
++}
++
++// firstSets computes the FIRST set and epsilon property of every node in the
++// grammar. FIRST sets are monotonically increasing, so a simple fixed point
++// iteration is enough to resolve recursive productions.
++func firstSets(nodes []node) map[node]*nodeInfo {
++	infos := map[node]*nodeInfo{}
++	for round := 0; round < 16; round++ {
++		computing := map[node]bool{}
++		var cycle bool
++		for _, n := range nodes {
++			computeFirst(n, infos, computing, &cycle)
++		}
++		if !cycle {
++			break
++		}
++	}
++	return infos
++}
++
++func computeFirst(n node, infos map[node]*nodeInfo, computing map[node]bool, cycle *bool) *nodeInfo {
++	if info, ok := infos[n]; ok && !computing[n] {
++		return info
++	}
++	if computing[n] {
++		// Recursive production; contribute nothing for now, the fixed point
++		// iteration will pick it up in a later round.
++		*cycle = true
++		return &nodeInfo{first: newTokenSet()}
++	}
++	computing[n] = true
++	defer delete(computing, n)
++	info := computeFirstUncached(n, infos, computing, cycle)
++	infos[n] = info
++	return info
++}
++
++func computeFirstUncached(n node, infos map[node]*nodeInfo, computing map[node]bool, cycle *bool) *nodeInfo {
++	child := func(n node) *nodeInfo { return computeFirst(n, infos, computing, cycle) }
++	switch n := n.(type) {
++	case *literal:
++		return &nodeInfo{first: tokenSet{literalSymbol(n): true}}
++
++	case *reference:
++		return &nodeInfo{first: tokenSet{tokenSymbol{symbolToken, n.identifier}: true}}
++
++	case *negation:
++		// Negations consume exactly one token, but which token is not known
++		// statically.
++		return &nodeInfo{first: newTokenSet()}
++
++	case *capture:
++		return child(n.node)
++
++	case *strct:
++		return child(n.expr)
++
++	case *custom, *parseable:
++		return &nodeInfo{first: newTokenSet()}
++
++	case *union:
++		out := &nodeInfo{first: newTokenSet(), empty: true}
++		for _, member := range n.disjunction.nodes {
++			info := child(member)
++			out.first.addAll(info.first)
++			out.empty = out.empty && info.empty
++		}
++		return out
++
++	case *lookaheadGroup:
++		// Lookahead groups never consume input.
++		return &nodeInfo{first: newTokenSet(), empty: true}
++
++	case *group:
++		info := child(n.expr)
++		empty := info.empty
++		switch n.mode {
++		case groupMatchZeroOrOne, groupMatchZeroOrMore:
++			empty = true
++		case groupMatchOneOrMore:
++			// oneOrMore can only be empty if its contents can.
++		default:
++			empty = false
++		}
++		return &nodeInfo{first: info.first, empty: empty}
++
++	case *disjunction:
++		out := &nodeInfo{first: newTokenSet(), empty: true}
++		for _, alt := range n.nodes {
++			info := child(alt)
++			out.first.addAll(info.first)
++			out.empty = out.empty && info.empty
++		}
++		return out
++
++	case *sequence:
++		out := &nodeInfo{first: newTokenSet(), empty: true}
++		for s := n; s != nil; s = s.next {
++			info := child(s.node)
++			out.first.addAll(info.first)
++			if !info.empty {
++				out.empty = false
++				break
++			}
++		}
++		return out
++	}
++	return &nodeInfo{first: newTokenSet()}
++}
++
++func literalSymbol(l *literal) tokenSymbol {
++	if l.s != "" {
++		return tokenSymbol{symbolLiteral, l.s}
++	}
++	if l.t != lexer.EOF {
++		return tokenSymbol{symbolToken, l.tt}
++	}
++	return tokenSymbol{symbolLiteral, ""}
++}
++
++// analysisContext is the grammatical location of the node being analysed.
++type analysisContext struct {
++	typeName  string
++	fieldName string
++}
++
++func (c analysisContext) location() ConflictLocation {
++	return ConflictLocation{TypeName: c.typeName, FieldName: c.fieldName}
++}
++
++// maxStructVisits bounds how often a single production may be expanded. Grammars
++// with many interlinked productions could otherwise expand exponentially.
++const maxStructVisits = 16
++
++type analyzer struct {
++	infos     map[node]*nodeInfo
++	conflicts []Conflict
++	seen      map[string]bool
++	visits    map[*strct]int
++	stack     []*strct
++	lookahead bool
++}
++
++// analyseGrammar statically analyses a grammar and returns a report of all
++// detected ambiguities.
++func analyseGrammar(root node) *AnalysisReport {
++	if root == nil {
++		return &AnalysisReport{Conflicts: []Conflict{}}
++	}
++	nodes := collectNodes(root, map[node]bool{})
++	a := &analyzer{
++		infos:  firstSets(nodes),
++		seen:   map[string]bool{},
++		visits: map[*strct]int{},
++	}
++	a.walk(root, newTokenSet(), analysisContext{})
++	return &AnalysisReport{Conflicts: a.conflicts}
++}
++
++// walk the grammar, reporting conflicts.
++//
++// "follow" is the set of tokens that can immediately follow the node.
++func (a *analyzer) walk(n node, follow tokenSet, c analysisContext) {
++	if n == nil {
++		return
++	}
++	switch n := n.(type) {
++	case *strct:
++		if a.onStack(n) || a.visits[n] >= maxStructVisits {
++			return
++		}
++		a.visits[n]++
++		a.stack = append(a.stack, n)
++		a.walk(n.expr, follow, analysisContext{typeName: n.typ.Name()})
++		a.stack = a.stack[:len(a.stack)-1]
++
++	case *capture:
++		a.walk(n.node, follow, analysisContext{typeName: c.typeName, fieldName: n.field.Name})
++
++	case *sequence:
++		var elements []node
++		for s := n; s != nil; s = s.next {
++			elements = append(elements, s.node)
++		}
++		f := follow.clone()
++		for i := len(elements) - 1; i >= 0; i-- {
++			a.walk(elements[i], f, c)
++			info := a.info(elements[i])
++			if info.empty {
++				// The element can match nothing, so whatever can follow it can
++				// also follow the preceding elements.
++				f.addAll(info.first)
++			} else {
++				f = info.first.clone()
++			}
++		}
++
++	case *disjunction:
++		a.checkDisjunction(n, c)
++		for _, alt := range n.nodes {
++			a.walk(alt, follow.clone(), c)
++		}
++
++	case *group:
++		info := a.info(n)
++		switch n.mode {
++		case groupMatchZeroOrOne, groupMatchZeroOrMore, groupMatchOneOrMore:
++			if !a.lookahead {
++				a.checkFirstFollow(n, info, follow, c)
++			}
++			// The group can repeat, so everything in FIRST(group) can follow the
++			// group as well.
++			a.walk(n.expr, follow.union(info.first), c)
++		default:
++			a.walk(n.expr, follow, c)
++		}
++
++	case *lookaheadGroup:
++		// Lookahead groups suppress conflict detection within their subtree.
++		saved := a.lookahead
++		a.lookahead = true
++		a.walk(n.expr, follow, c)
++		a.lookahead = saved
++
++	case *union:
++		for _, member := range n.disjunction.nodes {
++			a.walk(member, follow, c)
++		}
++
++	case *negation:
++		// Negations consume whatever token is presented to them, and can never
++		// be ambiguous.
++
++	default:
++	}
++}
++
++func (s tokenSet) union(other tokenSet) tokenSet {
++	out := s.clone()
++	out.addAll(other)
++	return out
++}
++
++func (a *analyzer) info(n node) *nodeInfo {
++	if info, ok := a.infos[n]; ok {
++		return info
++	}
++	return &nodeInfo{first: newTokenSet()}
++}
++
++func (a *analyzer) onStack(n *strct) bool {
++	for _, s := range a.stack {
++		if s == n {
++			return true
++		}
++	}
++	return false
++}
++
++// checkDisjunction reports first/first conflicts and unreachable alternatives.
++func (a *analyzer) checkDisjunction(d *disjunction, c analysisContext) {
++	if a.lookahead || len(d.nodes) < 2 {
++		return
++	}
++	type alternative struct {
++		first tokenSet
++		empty bool
++		ebnf  string
++		field string
++	}
++	alts := make([]*alternative, len(d.nodes))
++	for i, alt := range d.nodes {
++		info := a.info(alt)
++		alts[i] = &alternative{
++			first: info.first,
++			empty: info.empty,
++			ebnf:  ebnf(alt),
++			field: firstFieldName(alt),
++		}
++	}
++	for i := 0; i < len(alts); i++ {
++		for j := i + 1; j < len(alts); j++ {
++			earlier, later := alts[i], alts[j]
++			field := earlier.field
++			if field == "" {
++				field = later.field
++			}
++			location := ConflictLocation{TypeName: c.typeName, FieldName: field}
++			if earlier.first.equal(later.first) && earlier.empty == later.empty && earlier.ebnf == later.ebnf {
++				a.add(Conflict{
++					Type:     ConflictUnreachable,
++					Severity: SeverityError,
++					Message: fmt.Sprintf("alternative %d can never match, it is identical to alternative %d",
++						j+1, i+1),
++					Location:       location,
++					GrammarSnippet: snippet(earlier.ebnf),
++					Example:        exampleFor(earlier.first),
++					Suggestion:     "remove the duplicate alternative or make it differ from the earlier one",
++				})
++			}
++			if earlier.empty || later.empty {
++				// An alternative that matches nothing can not be ambiguous with
++				// another alternative.
++				continue
++			}
++			overlap := intersect(earlier.first, later.first)
++			if len(overlap) == 0 {
++				continue
++			}
++			a.add(Conflict{
++				Type:     ConflictFirstFirst,
++				Severity: SeverityWarning,
++				Message: fmt.Sprintf("alternatives %d and %d can both start with %s, the parser can not disambiguate them",
++					i+1, j+1, overlap),
++				Location:       location,
++				GrammarSnippet: snippet(earlier.ebnf + " | " + later.ebnf),
++				Example:        exampleFor(overlap),
++				Suggestion:     "reorder the alternatives so that the most specific one comes first, or factor out the common prefix",
++			})
++		}
++	}
++}
++
++// checkFirstFollow reports groups that can be continued or terminated by the
++// same token.
++func (a *analyzer) checkFirstFollow(g *group, info *nodeInfo, follow tokenSet, c analysisContext) {
++	overlap := intersect(info.first, follow)
++	if len(overlap) == 0 {
++		return
++	}
++	example := exampleToken(overlap.sorted()[0])
++	location := c.location()
++	if field := firstFieldName(g.expr); field != "" {
++		location.FieldName = field
++	}
++	a.add(Conflict{
++		Type:     ConflictFirstFollow,
++		Severity: SeverityWarning,
++		Message: fmt.Sprintf("%s group can also start with %s, which may follow the group, so it is unclear where the group ends",
++			groupModeName(g.mode), overlap),
++		Location:       location,
++		GrammarSnippet: snippet(ebnf(g)),
++		Example:        example + " " + example,
++		Suggestion:     "require a distinct delimiter, or restructure the grammar so the group is not followed by a token it can start with",
++	})
++}
++
++func groupModeName(mode groupMatchMode) string {
++	switch mode {
++	case groupMatchZeroOrOne:
++		return "optional (?)"
++	case groupMatchZeroOrMore:
++		return "zero or more (*)"
++	case groupMatchOneOrMore:
++		return "one or more (+)"
++	default:
++		return "group"
++	}
++}
++
++func (a *analyzer) add(c Conflict) {
++	key := dedupKey(c)
++	if a.seen[key] {
++		return
++	}
++	a.seen[key] = true
++	a.conflicts = append(a.conflicts, c)
++}
++
++// snippet ensures a minimum length for grammar snippets.
++func snippet(s string) string {
++	if len(strings.TrimSpace(s)) >= 4 {
++		return strings.TrimSpace(s)
++	}
++	return "( " + strings.TrimSpace(s) + " )"
++}
++
++// firstFieldName returns the name of the first field captured within "n".
++func firstFieldName(n node) string {
++	return firstFieldNameIn(n, map[node]bool{})
++}
++
++func firstFieldNameIn(n node, seen map[node]bool) string {
++	if n == nil || seen[n] {
++		return ""
++	}
++	seen[n] = true
++	switch n := n.(type) {
++	case *capture:
++		return n.field.Name
++	case *sequence:
++		for s := n; s != nil; s = s.next {
++			if name := firstFieldNameIn(s.node, seen); name != "" {
++				return name
++			}
++		}
++		return ""
++	case *disjunction:
++		for _, alt := range n.nodes {
++			if name := firstFieldNameIn(alt, seen); name != "" {
++				return name
++			}
++		}
++	case *group:
++		return firstFieldNameIn(n.expr, seen)
++	case *strct:
++		return firstFieldNameIn(n.expr, seen)
++	case *union:
++		for _, member := range n.disjunction.nodes {
++			if name := firstFieldNameIn(member, seen); name != "" {
++				return name
++			}
++		}
++	}
++	return ""
++}
++
++// exampleFor returns an example token for the given symbol set.
++func exampleFor(syms tokenSet) string {
++	for _, sym := range syms.sorted() {
++		return exampleToken(sym)
++	}
++	return "input"
++}
++
++func exampleToken(sym tokenSymbol) string {
++	if sym.kind == symbolLiteral {
++		if sym.name == "" {
++			return "value"
++		}
++		return sym.name
++	}
++	if sym.name == "" {
++		return "value"
++	}
++	return strings.ToLower(sym.name)
++}
+diff --git a/parser.go b/parser.go
+index 4692756..5d0c7e9 100644
+--- a/parser.go
++++ b/parser.go
+@@ -31,6 +31,7 @@ type parserOptions struct {
+ 	unionDefs             []unionDef
+ 	customDefs            []customDef
+ 	elide                 []string
++	strictMode            bool
+ }
+ 
+ // A Parser for a particular grammar and lexer.
+@@ -134,6 +135,11 @@ func Build[G any](options ...Option) (parser *Parser[G], err error) {
+ 	p.typeNodes = context.typeNodes
+ 	p.typeNodes[p.rootType] = rootNode
+ 	p.setCaseInsensitiveTokens()
++	if p.strictMode {
++		if err := p.strictAnalysis(); err != nil {
++			return nil, err
++		}
++	}
+ 	return p, nil
+ }
+ 
+diff --git a/strict.go b/strict.go
+new file mode 100644
+index 0000000..99a7bc4
+--- /dev/null
++++ b/strict.go
+@@ -0,0 +1,15 @@
++package participle
++
++// StrictMode enables static analysis of the grammar when the parser is built.
++//
++// If any conflict is detected (including warnings) Build() returns an error.
++//
++// Note that detailed conflict reporting requires building participle with the
++// "analyze" build tag; without it only the conflicts that can be detected
++// without analysis (such as left recursion) are reported.
++func StrictMode() Option {
++	return func(p *parserOptions) error {
++		p.strictMode = true
++		return nil
++	}
++}
+diff --git a/strict_analyze.go b/strict_analyze.go
+new file mode 100644
+index 0000000..2c29676
+--- /dev/null
++++ b/strict_analyze.go
+@@ -0,0 +1,15 @@
++//go:build analyze
++
++package participle
++
++import "fmt"
++
++// strictAnalysis runs static analysis on the constructed grammar, returning an
++// error if any conflict was detected.
++func (p *parserOptions) strictAnalysis() error {
++	report := analyseGrammar(p.typeNodes[p.rootType])
++	if !report.IsClean() {
++		return fmt.Errorf("grammar conflict detected, %s", report.String())
++	}
++	return nil
++}
+diff --git a/strict_noop.go b/strict_noop.go
+new file mode 100644
+index 0000000..fa239d8
+--- /dev/null
++++ b/strict_noop.go
+@@ -0,0 +1,9 @@
++//go:build !analyze
++
++package participle
++
++// strictAnalysis is a no-op unless participle is built with the "analyze" build
++// tag, in which case strict_analyze.go provides the implementation.
++func (p *parserOptions) strictAnalysis() error {
++	return nil
++}

@@ -1,0 +1,1819 @@
+diff --git a/README.md b/README.md
+index 9c8041e..0859034 100644
+--- a/README.md
++++ b/README.md
+@@ -35,6 +35,7 @@
+   - [5. Packet Clocking](#5-packet-clocking)
+   - [6. FEC Design Characteristics](#6-fec-design-characteristics)
+ - [Specification](#specification)
++- [Stream Multiplexing](#stream-multiplexing)
+ - [Performance](#performance)
+ - [Typical Flame Graph](#typical-flame-graph)
+ - [Connection Termination](#connection-termination)
+@@ -171,6 +172,48 @@ KCP Header
+ +------------------------------+
+ ```
+ 
++## Stream Multiplexing
++
++A single KCP connection is an ordered byte stream. The multiplexing layer built
++on top of it turns that one connection into **many independent, ordered
++sub-streams**, each with its own **byte-level flow control** and **priority
++scheduling**, so a stalled or chatty peer on one sub-stream never blocks the
++others.
++
++```go
++// on either side, over any reliable net.Conn (typically a *UDPSession)
++cfg := kcp.DefaultMuxConfig()
++cfg.Side = kcp.MuxSideClient // MuxSideServer on the other end
++session, err := kcp.NewMuxSession(conn, &cfg)
++
++// open a sub-stream, either endpoint may do it
++stream, err := session.OpenStream(kcp.MuxPriorityHigh)
++
++// the peer picks it up with
++stream, err := session.AcceptStream()
++```
++
++Key characteristics:
++
++1. **Stream identifiers** are unique per session and match on both peers: the
++   client side uses odd ids(1, 3, 5, ...) while the server side uses even
++   ids(2, 4, 6, ...).
++2. **Flow control** is per-stream and byte based: a writer blocks once its send
++   window is exhausted and resumes when the receiver drains the data and returns
++   credit. Because blocking happens in the caller's goroutine, a stalled stream
++   never stalls the others.
++3. **Scheduling** is priority based: `MuxPriorityHigh` preempts
++   `MuxPriorityNormal`, which in turn preempts `MuxPriorityLow`. Control frames
++   (open/close/window-update) are transmitted ahead of queued data frames.
++4. **Half-close**: `MuxStream.Close()` stops the local writer only, data already
++   buffered from the peer stays readable until drained. A stream is retired from
++   the session once both sides have closed it and its buffer is empty.
++5. **Termination**: closing a session releases every blocked reader and writer
++   with `io.ErrClosedPipe` and never waits for background goroutines.
++6. **Observability**: the `Snmp` counters `MuxStreamsOpened`, `MuxStreamsClosed`,
++   `MuxFramesSent`, `MuxFramesReceived`, `MuxBytesSent` and `MuxBytesReceived`
++   are maintained on `DefaultSnmp`; the byte counters account for payload only.
++
+ ## Performance
+ ```
+ 2025/11/26 11:12:51 beginning tests, encryption:salsa20, fec:10/3
+diff --git a/mux.go b/mux.go
+new file mode 100644
+index 0000000..f12dbc8
+--- /dev/null
++++ b/mux.go
+@@ -0,0 +1,607 @@
++// The MIT License (MIT)
++//
++// Copyright (c) 2015 xtaci
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files (the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in all
++// copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++// SOFTWARE.
++
++// [STREAM MULTIPLEXING LAYER FOR KCP-GO]
++//
++// The multiplexing layer runs on top of any reliable, ordered byte stream
++// (typically a *UDPSession, but any net.Conn will do) and turns a single
++// connection into many independent, ordered sub-streams.
++//
++//	                            MuxStream #3 (high priority)   MuxStream #1 (low priority)
++//	                                          \                     /
++//	                                           v                   v
++//	                                     +-----------------------------+
++//	                                     |  priority scheduler         |  control frames always go first
++//	                                     +-----------------------------+
++//	                                                            |
++//	                                                            v
++//	                                                    underlying net.Conn
++//	                                                            |
++//	                                                            v
++//	                            MuxStream #2 (normal priority)    ...
++//
++//	Frame layout(on the wire, big endian):
++//
++//	 +--------+--------+------------------+------------------+-----------------------+
++//	 | type   | flags  | stream id(4B)    | length(2B)        | payload[length]         |
++//	 +--------+--------+------------------+------------------+-----------------------+
++//
++//	Frame types:
++//	  SYN  - open a new stream,    payload: priority(1B) + initial recv window(4B)
++//	  FIN  - half close a stream,  payload: empty
++//	  PSH  - stream data,          payload: the application bytes
++//	  WIN  - window update,        payload: consumed bytes(4B), returns credit to the peer
++//
++//	Flow control is byte based and per-stream: a writer consumes credit for every
++//	byte it hands to the peer, and the receiver returns credit(WIN frames) when the
++//	application drains the receive buffer. Blocking always happens in the caller's
++//	goroutine, therefore a stalled stream never stalls the others.
++
++package kcp
++
++import (
++	"encoding/binary"
++	"io"
++	"net"
++	"sync"
++	"sync/atomic"
++)
++
++// MuxSide tells which half of a multiplexed connection a session plays.
++// It also determines the parity of locally originated stream ids.
++type MuxSide uint8
++
++const (
++	// MuxSideClient uses odd stream ids: 1, 3, 5, ...
++	MuxSideClient MuxSide = iota
++	// MuxSideServer uses even stream ids: 2, 4, 6, ...
++	MuxSideServer
++)
++
++// String implements fmt.Stringer
++func (s MuxSide) String() string {
++	if s == MuxSideServer {
++		return "server"
++	}
++	return "client"
++}
++
++// Stream scheduling priorities: the smaller the value, the higher the priority.
++const (
++	// MuxPriorityHigh preempts all queued lower priority traffic.
++	MuxPriorityHigh uint8 = iota
++	// MuxPriorityNormal is the default priority class.
++	MuxPriorityNormal
++	// MuxPriorityLow is scheduled only when no other stream has pending data.
++	MuxPriorityLow
++)
++
++// number of data priority classes
++const muxNumPriorities = 3
++
++// wire frame types
++const (
++	muxFrameSYN uint8 = 1 // open stream
++	muxFrameFIN uint8 = 2 // half-close stream
++	muxFramePSH uint8 = 3 // stream data
++	muxFrameWIN uint8 = 4 // window update
++)
++
++// muxFrameHeaderSize is the size of the fixed part of every frame
++const muxFrameHeaderSize = 8
++
++// limits
++const (
++	muxMinFrameSize     = 16
++	muxMaxFrameSize     = 65535 // payload is carried by a 2-byte length field
++	muxDefaultFrameSize = 4096
++	muxDefaultWindow    = 256 * 1024
++	muxAcceptBacklog    = 1024
++)
++
++// MuxConfig holds the tunables of a MuxSession.
++type MuxConfig struct {
++	// Side determines the role of the local endpoint and the parity of
++	// locally originated stream ids.
++	Side MuxSide
++	// MaxFrameSize is the largest payload carried by a single frame.
++	MaxFrameSize int
++	// SendWindow is the initial per-stream send credit in bytes.
++	SendWindow int
++	// RecvWindow is the per-stream receive window in bytes advertised to the peer.
++	RecvWindow int
++}
++
++// DefaultMuxConfig returns the default configuration for a multiplexing session.
++func DefaultMuxConfig() MuxConfig {
++	return MuxConfig{
++		Side:         MuxSideClient,
++		MaxFrameSize: muxDefaultFrameSize,
++		SendWindow:   muxDefaultWindow,
++		RecvWindow:   muxDefaultWindow,
++	}
++}
++
++// normalize brings a configuration into a sane and usable range.
++func (c *MuxConfig) normalize() {
++	if c.MaxFrameSize <= 0 {
++		c.MaxFrameSize = muxDefaultFrameSize
++	}
++	if c.MaxFrameSize < muxMinFrameSize {
++		c.MaxFrameSize = muxMinFrameSize
++	}
++	if c.MaxFrameSize > muxMaxFrameSize {
++		c.MaxFrameSize = muxMaxFrameSize
++	}
++	if c.SendWindow <= 0 {
++		c.SendWindow = muxDefaultWindow
++	}
++	if c.RecvWindow <= 0 {
++		c.RecvWindow = muxDefaultWindow
++	}
++}
++
++// clampMuxPriority maps an arbitrary priority value into the supported range.
++func clampMuxPriority(priority uint8) uint8 {
++	if priority > MuxPriorityLow {
++		return MuxPriorityLow
++	}
++	return priority
++}
++
++// ---------------------------- frame codec ----------------------------
++
++// muxBuildFrame encodes a complete frame into a freshly allocated buffer.
++func muxBuildFrame(typ uint8, id uint32, payload []byte) []byte {
++	frame := make([]byte, muxFrameHeaderSize+len(payload))
++	frame[0] = typ
++	frame[1] = 0
++	binary.BigEndian.PutUint32(frame[2:6], id)
++	binary.BigEndian.PutUint16(frame[6:8], uint16(len(payload)))
++	copy(frame[muxFrameHeaderSize:], payload)
++	return frame
++}
++
++// ---------------------------- scheduler ----------------------------
++//
++// The scheduler owns every outgoing frame. Control frames are always dequeued
++// before any data frame, and data frames are dequeued strictly by priority, so
++// a high priority stream preempts the queued traffic of lower priority ones.
++//
++// A FIN frame is ordered after the data of its own stream(to never lose data)
++// while still preempting the queued data of all the other streams.
++
++type muxScheduler struct {
++	mu       sync.Mutex
++	ctrl     [][]byte                   // control frames: strict priority over data
++	deferred map[uint32][][]byte        // FIN frames waiting for their stream to be flushed
++	pending  map[uint32]int             // number of queued data frames per stream
++	data     [muxNumPriorities][][]byte // data frames, indexed by priority
++	chWake   chan struct{}              // buffered(1) wake-up signal
++	die      chan struct{}              // closed when the session terminates
++}
++
++func newMuxScheduler(die chan struct{}) *muxScheduler {
++	return &muxScheduler{
++		deferred: make(map[uint32][][]byte),
++		pending:  make(map[uint32]int),
++		chWake:   make(chan struct{}, 1),
++		die:      die,
++	}
++}
++
++func (q *muxScheduler) signal() {
++	select {
++	case q.chWake <- struct{}{}:
++	default:
++	}
++}
++
++// frameID extracts the stream id from an encoded frame.
++func frameID(frame []byte) uint32 { return binary.BigEndian.Uint32(frame[2:6]) }
++
++// push queues a data frame belonging to the given priority class.
++func (q *muxScheduler) push(frame []byte, priority uint8) {
++	priority = clampMuxPriority(priority)
++	id := frameID(frame)
++	q.mu.Lock()
++	q.data[priority] = append(q.data[priority], frame)
++	q.pending[id]++
++	q.mu.Unlock()
++	q.signal()
++}
++
++// pushControl queues a control frame(SYN/WIN) ahead of all queued data frames.
++func (q *muxScheduler) pushControl(frame []byte) {
++	q.mu.Lock()
++	q.ctrl = append(q.ctrl, frame)
++	q.mu.Unlock()
++	q.signal()
++}
++
++// pushClose queues the half-close(FIN) of a stream.
++//
++// The FIN preempts the queued data of *other* streams, but it is only promoted
++// to the control queue after all data frames of its own stream have been handed
++// over to the connection, so that a stream never ends before its data.
++func (q *muxScheduler) pushClose(frame []byte) {
++	id := frameID(frame)
++	q.mu.Lock()
++	if q.pending[id] > 0 {
++		q.deferred[id] = append(q.deferred[id], frame)
++	} else {
++		q.ctrl = append(q.ctrl, frame)
++	}
++	q.mu.Unlock()
++	q.signal()
++}
++
++// pop blocks until a frame is available, it returns false once the scheduler is shut down.
++func (q *muxScheduler) pop() ([]byte, bool) {
++	for {
++		q.mu.Lock()
++		if frame, ok := q.take(&q.ctrl); ok {
++			q.mu.Unlock()
++			return frame, true
++		}
++		for i := range q.data {
++			if frame, ok := q.take(&q.data[i]); ok {
++				q.releaseLocked(frameID(frame))
++				q.mu.Unlock()
++				return frame, true
++			}
++		}
++		q.mu.Unlock()
++
++		select {
++		case <-q.chWake:
++		case <-q.die:
++			return nil, false
++		}
++	}
++}
++
++// take pops the oldest frame from a queue, caller holds q.mu.
++func (q *muxScheduler) take(queue *[][]byte) ([]byte, bool) {
++	if len(*queue) == 0 {
++		return nil, false
++	}
++	frame := (*queue)[0]
++	(*queue)[0] = nil // avoid holding a reference to the payload
++	*queue = (*queue)[1:]
++	return frame, true
++}
++
++// releaseLocked accounts for a dequeued data frame of 'id', promoting the
++// deferred FIN of that stream as soon as its data queue has been flushed.
++func (q *muxScheduler) releaseLocked(id uint32) {
++	left := q.pending[id] - 1
++	if left > 0 {
++		q.pending[id] = left
++		return
++	}
++	delete(q.pending, id)
++	if frames, ok := q.deferred[id]; ok {
++		q.ctrl = append(q.ctrl, frames...)
++		delete(q.deferred, id)
++	}
++}
++
++// ---------------------------- session ----------------------------
++
++// MuxSession multiplexes many independent sub-streams over a single net.Conn.
++type MuxSession struct {
++	conn   net.Conn
++	config MuxConfig
++
++	mu      sync.Mutex
++	streams map[uint32]*MuxStream
++
++	sched *muxScheduler
++
++	chAccept chan *MuxStream
++
++	die     chan struct{}
++	dieOnce sync.Once
++
++	nextID uint32
++	idStep uint32
++
++	closed atomic.Bool
++}
++
++// NewMuxSession creates a multiplexing session over an established, ordered
++// connection. cfg may be nil to select DefaultMuxConfig().
++//
++// The session takes ownership of conn: closing the session closes conn too.
++func NewMuxSession(conn net.Conn, cfg *MuxConfig) (*MuxSession, error) {
++	if conn == nil {
++		return nil, io.ErrClosedPipe
++	}
++
++	config := DefaultMuxConfig()
++	if cfg != nil {
++		config = *cfg
++	}
++	config.normalize()
++
++	s := new(MuxSession)
++	s.conn = conn
++	s.config = config
++	s.streams = make(map[uint32]*MuxStream)
++	s.chAccept = make(chan *MuxStream, muxAcceptBacklog)
++	s.die = make(chan struct{})
++	s.sched = newMuxScheduler(s.die)
++
++	// ids are allocated atomically: client -> 1,3,5,... server -> 2,4,6,...
++	s.idStep = 2
++	if config.Side == MuxSideServer {
++		s.nextID = 0 // first allocation -> 2
++	} else {
++		s.nextID = ^uint32(0) // first allocation -> 1
++	}
++
++	go s.sendLoop()
++	go s.readLoop()
++	return s, nil
++}
++
++// RemoteAddr returns the address of the peer
++func (s *MuxSession) RemoteAddr() net.Addr { return s.conn.RemoteAddr() }
++
++// LocalAddr returns the address of the local endpoint
++func (s *MuxSession) LocalAddr() net.Addr { return s.conn.LocalAddr() }
++
++// isClosed reports whether the session has been closed.
++func (s *MuxSession) isClosed() bool { return s.closed.Load() }
++
++// NumStreams returns the number of sub-streams currently tracked by the session.
++//
++// A stream stays registered until both sides have closed it and all its
++// buffered data has been drained.
++func (s *MuxSession) NumStreams() int {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return len(s.streams)
++}
++
++// OpenStream creates a new sub-stream on the session, either endpoint may call it.
++//
++// priority selects the scheduling class of the stream, see MuxPriority*.
++func (s *MuxSession) OpenStream(priority uint8) (*MuxStream, error) {
++	if s.isClosed() {
++		return nil, io.ErrClosedPipe
++	}
++
++	id := s.nextStreamID()
++	stream := newMuxStream(s, id, clampMuxPriority(priority), s.config.SendWindow)
++
++	// register before announcing, so that inbound frames can never race the map insert.
++	s.mu.Lock()
++	if s.isClosed() {
++		s.mu.Unlock()
++		return nil, io.ErrClosedPipe
++	}
++	s.streams[id] = stream
++	s.mu.Unlock()
++
++	payload := make([]byte, 5)
++	payload[0] = stream.priority
++	binary.BigEndian.PutUint32(payload[1:], uint32(s.config.RecvWindow))
++	if err := s.pushControl(muxBuildFrame(muxFrameSYN, id, payload)); err != nil {
++		s.removeStream(id)
++		return nil, err
++	}
++
++	atomic.AddUint64(&DefaultSnmp.MuxStreamsOpened, 1)
++	return stream, nil
++}
++
++// AcceptStream waits for and returns the next stream opened by the remote peer.
++func (s *MuxSession) AcceptStream() (*MuxStream, error) {
++	select {
++	case stream := <-s.chAccept:
++		return stream, nil
++	case <-s.die:
++		// prefer delivering a stream that was queued before the shutdown
++		select {
++		case stream := <-s.chAccept:
++			return stream, nil
++		default:
++			return nil, io.ErrClosedPipe
++		}
++	}
++}
++
++// Close terminates the session: every pending stream and all its readers and
++// writers are released with io.ErrClosedPipe, and the underlying connection is
++// closed as well.
++//
++// Close only signals the shutdown, it never waits for background goroutines to
++// drain their work.
++func (s *MuxSession) Close() error {
++	if s.isClosed() {
++		return io.ErrClosedPipe
++	}
++	if !s.closed.CompareAndSwap(false, true) {
++		return io.ErrClosedPipe
++	}
++
++	s.dieOnce.Do(func() { close(s.die) })
++
++	// release every stream, this unblocks all their readers and writers.
++	s.mu.Lock()
++	streams := make([]*MuxStream, 0, len(s.streams))
++	for id, stream := range s.streams {
++		streams = append(streams, stream)
++		delete(s.streams, id)
++	}
++	s.mu.Unlock()
++
++	for _, stream := range streams {
++		stream.shutdown()
++	}
++
++	// closing the connection unblocks the read loop and any in-flight Write().
++	err := s.conn.Close()
++	return err
++}
++
++// nextStreamID allocates a unique stream id, odd for clients and even for servers.
++func (s *MuxSession) nextStreamID() uint32 {
++	for {
++		id := atomic.AddUint32(&s.nextID, s.idStep)
++		if id != 0 { // 0 is not a valid stream id
++			return id
++		}
++	}
++}
++
++// removeStream drops a stream from the session registry.
++func (s *MuxSession) removeStream(id uint32) {
++	s.mu.Lock()
++	delete(s.streams, id)
++	s.mu.Unlock()
++}
++
++// pushControl queues a control frame for transmission.
++func (s *MuxSession) pushControl(frame []byte) error {
++	if s.isClosed() {
++		return io.ErrClosedPipe
++	}
++	s.sched.pushControl(frame)
++	return nil
++}
++
++// pushClose queues the half-close of a stream for transmission.
++func (s *MuxSession) pushClose(frame []byte) error {
++	if s.isClosed() {
++		return io.ErrClosedPipe
++	}
++	s.sched.pushClose(frame)
++	return nil
++}
++
++// getStream looks up a stream by its id.
++func (s *MuxSession) getStream(id uint32) (*MuxStream, bool) {
++	s.mu.Lock()
++	stream, ok := s.streams[id]
++	s.mu.Unlock()
++	return stream, ok
++}
++
++// sendLoop is the single owner of the underlying connection for writing.
++func (s *MuxSession) sendLoop() {
++	for {
++		frame, ok := s.sched.pop()
++		if !ok {
++			return
++		}
++		if _, err := s.conn.Write(frame); err != nil {
++			s.Close()
++			return
++		}
++		atomic.AddUint64(&DefaultSnmp.MuxFramesSent, 1)
++	}
++}
++
++// readLoop demultiplexes the incoming frame sequence to the sub-streams.
++func (s *MuxSession) readLoop() {
++	header := make([]byte, muxFrameHeaderSize)
++	for {
++		if _, err := io.ReadFull(s.conn, header); err != nil {
++			s.Close()
++			return
++		}
++
++		length := int(binary.BigEndian.Uint16(header[6:8]))
++		var payload []byte
++		if length > 0 {
++			payload = make([]byte, length)
++			if _, err := io.ReadFull(s.conn, payload); err != nil {
++				s.Close()
++				return
++			}
++		}
++
++		atomic.AddUint64(&DefaultSnmp.MuxFramesReceived, 1)
++		s.handleFrame(header[0], binary.BigEndian.Uint32(header[2:6]), payload)
++
++		if s.isClosed() {
++			return
++		}
++	}
++}
++
++// handleFrame dispatches a single decoded frame.
++func (s *MuxSession) handleFrame(typ uint8, id uint32, payload []byte) {
++	switch typ {
++	case muxFrameSYN:
++		s.handleSYN(id, payload)
++	case muxFramePSH:
++		if stream, ok := s.getStream(id); ok {
++			stream.pushBytes(payload)
++		}
++		// data for an unknown(closed) stream is silently discarded
++	case muxFrameFIN:
++		if stream, ok := s.getStream(id); ok {
++			stream.pushFIN()
++		}
++	case muxFrameWIN:
++		if len(payload) >= 4 {
++			if stream, ok := s.getStream(id); ok {
++				stream.pushCredit(int(binary.BigEndian.Uint32(payload)))
++			}
++		}
++	}
++}
++
++// handleSYN registers a stream created by the remote peer and queues it for AcceptStream.
++func (s *MuxSession) handleSYN(id uint32, payload []byte) {
++	priority := uint8(MuxPriorityNormal)
++	window := s.config.RecvWindow
++	if len(payload) >= 1 {
++		priority = clampMuxPriority(payload[0])
++	}
++	if len(payload) >= 5 {
++		if advertised := int(binary.BigEndian.Uint32(payload[1:])); advertised < window {
++			window = advertised
++		}
++	}
++	if window > s.config.SendWindow {
++		window = s.config.SendWindow
++	}
++
++	s.mu.Lock()
++	if s.isClosed() || s.streams[id] != nil {
++		s.mu.Unlock()
++		return
++	}
++	stream := newMuxStream(s, id, priority, window)
++	s.streams[id] = stream
++	s.mu.Unlock()
++
++	select {
++	case s.chAccept <- stream:
++	case <-s.die:
++	}
++}
+diff --git a/mux_stream.go b/mux_stream.go
+new file mode 100644
+index 0000000..6a9e028
+--- /dev/null
++++ b/mux_stream.go
+@@ -0,0 +1,358 @@
++// The MIT License (MIT)
++//
++// Copyright (c) 2015 xtaci
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files (the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in all
++// copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++// SOFTWARE.
++
++// The stream side of the multiplexing layer: per-stream receive buffering,
++// byte based send flow control and half-close semantics.
++
++package kcp
++
++import (
++	"encoding/binary"
++	"io"
++	"net"
++	"sync"
++	"sync/atomic"
++	"time"
++)
++
++// MuxStream is an independent, ordered sub-stream carried by a MuxSession.
++// It implements net.Conn.
++type MuxStream struct {
++	id       uint32
++	sess     *MuxSession
++	priority uint8
++
++	mu         sync.Mutex
++	recvBuf    [][]byte      // received, not yet consumed payloads
++	recvLen    int           // number of buffered bytes
++	recvClosed bool          // remote peer performed a half-close(FIN received)
++	sendClosed bool          // local half-close has been sent(FIN sent)
++	sendWindow int           // remaining send credit in bytes
++	chRecv     chan struct{} // buffered(1), notifies new inbound data / FIN
++	chWrite    chan struct{} // buffered(1), notifies additional send credit
++	chDone     chan struct{} // closed once the stream is no longer writable
++	doneOnce   sync.Once
++
++	rdDeadline atomic.Value
++	wrDeadline atomic.Value
++}
++
++// newMuxStream creates a stream bound to a session.
++func newMuxStream(sess *MuxSession, id uint32, priority uint8, sendWindow int) *MuxStream {
++	st := new(MuxStream)
++	st.id = id
++	st.sess = sess
++	st.priority = priority
++	st.sendWindow = sendWindow
++	st.chRecv = make(chan struct{}, 1)
++	st.chWrite = make(chan struct{}, 1)
++	st.chDone = make(chan struct{})
++	return st
++}
++
++// ID returns the stream identifier, it is identical on both endpoints.
++func (st *MuxStream) ID() uint32 { return st.id }
++
++// Priority returns the scheduling class of the stream.
++func (st *MuxStream) Priority() uint8 { return st.priority }
++
++// LocalAddr returns the address of the local endpoint
++func (st *MuxStream) LocalAddr() net.Addr { return st.sess.conn.LocalAddr() }
++
++// RemoteAddr returns the address of the remote peer
++func (st *MuxStream) RemoteAddr() net.Addr { return st.sess.conn.RemoteAddr() }
++
++// SetReadDeadline sets the deadline of future Read() calls,
++// a zero value disables the deadline.
++func (st *MuxStream) SetReadDeadline(t time.Time) error {
++	st.rdDeadline.Store(t)
++	return nil
++}
++
++// SetWriteDeadline sets the deadline of future Write() calls,
++// a zero value disables the deadline.
++func (st *MuxStream) SetWriteDeadline(t time.Time) error {
++	st.wrDeadline.Store(t)
++	return nil
++}
++
++// SetDeadline sets both the read and the write deadline.
++func (st *MuxStream) SetDeadline(t time.Time) error {
++	if err := st.SetReadDeadline(t); err != nil {
++		return err
++	}
++	return st.SetWriteDeadline(t)
++}
++
++// Read implements net.Conn.
++//
++// Buffered data of a closed stream stays readable until it has been drained:
++// once the peer has half-closed and everything has been consumed, Read returns
++// io.EOF, while a locally closed stream without pending data reports
++// io.ErrClosedPipe.
++func (st *MuxStream) Read(b []byte) (n int, err error) {
++	if len(b) == 0 {
++		return 0, nil
++	}
++
++	// an absolute deadline is honoured across all the waits below.
++	var timeout <-chan time.Time
++	if deadline, ok := st.rdDeadline.Load().(time.Time); ok && !deadline.IsZero() {
++		timer := time.NewTimer(time.Until(deadline))
++		defer timer.Stop()
++		timeout = timer.C
++	}
++
++	for {
++		if st.sess.isClosed() {
++			return 0, io.ErrClosedPipe
++		}
++
++		st.mu.Lock()
++		if st.recvLen > 0 {
++			n = st.readLocked(b)
++			st.mu.Unlock()
++			// return the drained credit to the peer so its writer can proceed.
++			st.sendWindowUpdate(n)
++			return n, nil
++		}
++		recvClosed, sendClosed := st.recvClosed, st.sendClosed
++		st.mu.Unlock()
++
++		if recvClosed { // the peer half-closed and the buffer is drained
++			return 0, io.EOF
++		}
++		if sendClosed { // locally closed and nothing left to read
++			return 0, io.ErrClosedPipe
++		}
++
++		select {
++		case <-st.chRecv:
++		case <-timeout:
++			return 0, errTimeout
++		case <-st.sess.die:
++			return 0, io.ErrClosedPipe
++		}
++	}
++}
++
++// readLocked copies the buffered bytes into b, caller holds st.mu.
++func (st *MuxStream) readLocked(b []byte) int {
++	n := 0
++	for n < len(b) && len(st.recvBuf) > 0 {
++		take := copy(b[n:], st.recvBuf[0])
++		n += take
++		st.recvLen -= take
++		if take == len(st.recvBuf[0]) {
++			st.recvBuf[0] = nil
++			st.recvBuf = st.recvBuf[1:]
++		} else {
++			st.recvBuf[0] = st.recvBuf[0][take:]
++		}
++	}
++	st.maybeRemoveLocked()
++	return n
++}
++
++// Write implements net.Conn.
++//
++// It blocks while the per-stream send window is exhausted and never returns a
++// short write, either all bytes are accepted or an error is returned.
++func (st *MuxStream) Write(b []byte) (int, error) {
++	// an absolute deadline is honoured across all the waits below.
++	var timeout <-chan time.Time
++	if deadline, ok := st.wrDeadline.Load().(time.Time); ok && !deadline.IsZero() {
++		timer := time.NewTimer(time.Until(deadline))
++		defer timer.Stop()
++		timeout = timer.C
++	}
++
++	written := 0
++	for len(b) > 0 {
++		// wait for send credit
++		st.mu.Lock()
++		if st.sess.isClosed() || st.sendClosed || st.recvClosed {
++			st.mu.Unlock()
++			return written, io.ErrClosedPipe
++		}
++		if st.sendWindow <= 0 { // out of credit, release the lock and block
++			st.mu.Unlock()
++			select {
++			case <-st.chWrite:
++			case <-st.chDone:
++				return written, io.ErrClosedPipe
++			case <-timeout:
++				return written, errTimeout
++			case <-st.sess.die:
++				return written, io.ErrClosedPipe
++			}
++			continue
++		}
++
++		maxFrame := st.sess.config.MaxFrameSize
++		take := st.sendWindow
++		if len(b) < take {
++			take = len(b)
++		}
++		if take > maxFrame {
++			take = maxFrame
++		}
++
++		frame := muxBuildFrame(muxFramePSH, st.id, b[:take])
++		st.sendWindow -= take
++		st.mu.Unlock()
++
++		// the frame is handed to the priority scheduler, a blocked scheduler never
++		// stops other streams since our credit accounting is per-stream.
++		st.sess.sched.push(frame, st.priority)
++		atomic.AddUint64(&DefaultSnmp.MuxBytesSent, uint64(take))
++		written += take
++		b = b[take:]
++	}
++	return written, nil
++}
++
++// Close performs a half-close of the stream: the local side stops writing while
++// data already buffered from the peer remains readable until drained.
++//
++// Closing releases any writer blocked on flow control with io.ErrClosedPipe.
++func (st *MuxStream) Close() error {
++	st.mu.Lock()
++	if st.sendClosed {
++		st.mu.Unlock()
++		return io.ErrClosedPipe
++	}
++	st.sendClosed = true
++	st.maybeRemoveLocked()
++	st.mu.Unlock()
++
++	// wake up writers blocked on flow control
++	st.shutdown()
++
++	// announce the half-close
++	_ = st.sess.pushClose(muxBuildFrame(muxFrameFIN, st.id, nil))
++
++	atomic.AddUint64(&DefaultSnmp.MuxStreamsClosed, 1)
++	return nil
++}
++
++// shutdown makes the stream unwritable, it is idempotent and never blocks.
++func (st *MuxStream) shutdown() { st.doneOnce.Do(func() { close(st.chDone) }) }
++
++// pushBytes delivers inbound data to the stream.
++func (st *MuxStream) pushBytes(payload []byte) {
++	st.mu.Lock()
++	if st.sess.isClosed() || st.recvClosed {
++		st.mu.Unlock()
++		return
++	}
++	if len(payload) > 0 {
++		buf := make([]byte, len(payload))
++		copy(buf, payload)
++		st.recvBuf = append(st.recvBuf, buf)
++		st.recvLen += len(buf)
++	}
++	st.mu.Unlock()
++
++	atomic.AddUint64(&DefaultSnmp.MuxBytesReceived, uint64(len(payload)))
++
++	select {
++	case st.chRecv <- struct{}{}:
++	default:
++	}
++}
++
++// pushFIN handles a half-close issued by the remote peer.
++func (st *MuxStream) pushFIN() {
++	st.mu.Lock()
++	if st.recvClosed {
++		st.mu.Unlock()
++		return
++	}
++	st.recvClosed = true
++	st.maybeRemoveLocked()
++	st.mu.Unlock()
++
++	// writers blocked on flow control must not hang forever.
++	st.shutdown()
++
++	// wake up readers so they can observe the end of stream.
++	select {
++	case st.chRecv <- struct{}{}:
++	default:
++	}
++}
++
++// pushCredit returns flow control credit to the local sender.
++func (st *MuxStream) pushCredit(bytes int) {
++	if bytes <= 0 {
++		return
++	}
++	st.mu.Lock()
++	if st.sendClosed {
++		st.mu.Unlock()
++		return
++	}
++	st.sendWindow += bytes
++	st.mu.Unlock()
++
++	select {
++	case st.chWrite <- struct{}{}:
++	default:
++	}
++}
++
++// sendWindowUpdate tells the peer that 'bytes' have been consumed by the application.
++func (st *MuxStream) sendWindowUpdate(bytes int) {
++	if bytes <= 0 {
++		return
++	}
++	st.mu.Lock()
++	if st.sess.isClosed() || st.sendClosed || st.recvClosed {
++		st.mu.Unlock()
++		return
++	}
++	st.mu.Unlock()
++
++	payload := make([]byte, 4)
++	binary.BigEndian.PutUint32(payload, uint32(bytes))
++	_ = st.sess.pushControl(muxBuildFrame(muxFrameWIN, st.id, payload))
++}
++
++// maybeRemoveLocked retires a stream once both sides have closed it and all its
++// data has been consumed, caller holds st.mu.
++func (st *MuxStream) maybeRemoveLocked() bool {
++	if !st.sendClosed || !st.recvClosed || st.recvLen > 0 {
++		return false
++	}
++	st.sess.retireStream(st)
++	return true
++}
++
++// retireStream drops the stream from the session registry if it is the one registered.
++func (s *MuxSession) retireStream(stream *MuxStream) {
++	s.mu.Lock()
++	if s.streams[stream.id] == stream {
++		delete(s.streams, stream.id)
++	}
++	s.mu.Unlock()
++}
+diff --git a/mux_test.go b/mux_test.go
+new file mode 100644
+index 0000000..c3c180c
+--- /dev/null
++++ b/mux_test.go
+@@ -0,0 +1,706 @@
++package kcp
++
++import (
++	"bytes"
++	"crypto/rand"
++	"errors"
++	"io"
++	"net"
++	"sync"
++	"testing"
++	"time"
++)
++
++func muxTestPair(t *testing.T, ccfg, scfg *MuxConfig) (*MuxSession, *MuxSession, func()) {
++	t.Helper()
++	c1, c2 := net.Pipe()
++	client, err := NewMuxSession(c1, ccfg)
++	if err != nil {
++		t.Fatal(err)
++	}
++	server, err := NewMuxSession(c2, scfg)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return client, server, func() { client.Close(); server.Close() }
++}
++
++func TestMuxLayerEcho(t *testing.T) {
++	client, server, done := muxTestPair(t, nil, nil)
++	defer done()
++
++	go func() {
++		for {
++			st, err := server.AcceptStream()
++			if err != nil {
++				return
++			}
++			if st.ID() != 1 {
++				t.Errorf("server accepted id = %d, want 1", st.ID())
++			}
++			go func(st *MuxStream) {
++				io.Copy(st, st)
++				st.Close()
++			}(st)
++		}
++	}()
++
++	payload := make([]byte, 1<<20)
++	rand.Read(payload)
++
++	st, err := client.OpenStream(MuxPriorityNormal)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if st.ID() != 1 {
++		t.Fatalf("client stream id = %d, want 1", st.ID())
++	}
++	go io.Copy(st, bytes.NewReader(payload))
++	got := make([]byte, len(payload))
++	if _, err := io.ReadFull(st, got); err != nil {
++		t.Error("readback:", err)
++	}
++	if !bytes.Equal(got, payload) {
++		t.Error("data mismatch")
++	}
++	st.Close()
++}
++
++func TestMuxLayerServerIDs(t *testing.T) {
++	scfg := DefaultMuxConfig()
++	scfg.Side = MuxSideServer
++	client, server, done := muxTestPair(t, nil, &scfg)
++	defer done()
++	st, err := server.OpenStream(MuxPriorityHigh)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if st.ID() != 2 {
++		t.Fatalf("server stream id = %d want 2", st.ID())
++	}
++	st2, _ := server.OpenStream(MuxPriorityLow)
++	if st2.ID() != 4 {
++		t.Fatalf("server stream id = %d want 4", st2.ID())
++	}
++	cst, err := client.AcceptStream()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if cst.ID() != 2 {
++		t.Fatalf("client accepted id = %d want 2", cst.ID())
++	}
++	if client.NumStreams() < 1 || server.NumStreams() < 2 {
++		t.Fatalf("NumStreams client=%d server=%d", client.NumStreams(), server.NumStreams())
++	}
++}
++
++func TestMuxLayerFlowControl(t *testing.T) {
++	cfg := DefaultMuxConfig()
++	cfg.SendWindow = 1024
++	cfg.RecvWindow = 1024
++	cfg.MaxFrameSize = 256
++	client, server, done := muxTestPair(t, &cfg, &cfg)
++	defer done()
++
++	st, _ := client.OpenStream(MuxPriorityNormal)
++	sst, err := server.AcceptStream()
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	payload := make([]byte, 8192)
++	written := make(chan int, 1)
++	go func() {
++		n, err := st.Write(payload)
++		if err != nil {
++			t.Error("write:", err)
++		}
++		written <- n
++	}()
++
++	select {
++	case <-written:
++		t.Fatal("write completed although window is exhausted")
++	case <-time.After(200 * time.Millisecond):
++	}
++
++	// a blocked stream must not stall other streams
++	st2, err := client.OpenStream(MuxPriorityHigh)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := st2.Write([]byte("hello")); err != nil {
++		t.Fatal("other stream stalled:", err)
++	}
++
++	// drain on the peer to release the credit
++	go func() {
++		buf := make([]byte, 4096)
++		for {
++			if _, err := sst.Read(buf); err != nil {
++				return
++			}
++		}
++	}()
++	select {
++	case n := <-written:
++		if n != len(payload) {
++			t.Fatalf("wrote %d want %d", n, len(payload))
++		}
++	case <-time.After(3 * time.Second):
++		t.Fatal("write never completed")
++	}
++}
++
++func TestMuxLayerFlowControlBlocksUntilDrained(t *testing.T) {
++	cfg := DefaultMuxConfig()
++	cfg.SendWindow = 2048
++	cfg.RecvWindow = 2048
++	cfg.MaxFrameSize = 512
++	client, server, done := muxTestPair(t, &cfg, &cfg)
++	defer done()
++
++	st, _ := client.OpenStream(MuxPriorityNormal)
++	sst, err := server.AcceptStream()
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = sst // accepted, but never read: no window updates
++
++	errc := make(chan error, 1)
++	go func() {
++		buf := make([]byte, 100000)
++		_, err := st.Write(buf)
++		errc <- err
++	}()
++	select {
++	case <-errc:
++		t.Fatal("write should be blocked by flow control")
++	case <-time.After(300 * time.Millisecond):
++	}
++	if client.NumStreams() != 1 {
++		t.Fatalf("numstreams=%d", client.NumStreams())
++	}
++
++	// now drain everything
++	total := 0
++	buf := make([]byte, 777)
++	for total < 100000 {
++		n, err := sst.Read(buf)
++		if err != nil {
++			t.Fatal(err)
++		}
++		total += n
++	}
++	select {
++	case err := <-errc:
++		if err != nil {
++			t.Fatal(err)
++		}
++	case <-time.After(3 * time.Second):
++		t.Fatal("write never completed after draining")
++	}
++	if total != 100000 {
++		t.Fatalf("read %d bytes", total)
++	}
++}
++
++func TestMuxLayerDeadline(t *testing.T) {
++	client, _, done := muxTestPair(t, nil, nil)
++	defer done()
++	st, _ := client.OpenStream(MuxPriorityNormal)
++	st.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
++	start := time.Now()
++	_, err := st.Read(make([]byte, 16))
++	if err == nil {
++		t.Fatal("expected timeout")
++	}
++	var ne net.Error
++	if !errors.As(err, &ne) || !ne.Timeout() {
++		t.Fatalf("error %v does not implement net.Error timeout", err)
++	}
++	if time.Since(start) > time.Second {
++		t.Fatal("read blocked too long")
++	}
++	// deadline expired path with data available
++	if _, err := client.OpenStream(MuxPriorityNormal); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestMuxLayerHalfClose(t *testing.T) {
++	client, server, done := muxTestPair(t, nil, nil)
++	defer done()
++
++	go func() {
++		st, err := server.AcceptStream()
++		if err != nil {
++			return
++		}
++		st.Write([]byte("server-data"))
++		st.Close()
++	}()
++
++	st, _ := client.OpenStream(MuxPriorityNormal)
++	// wait until the peer data is buffered locally
++	st.mu.Lock()
++	buffered := st.recvLen
++	st.mu.Unlock()
++	for i := 0; i < 100 && buffered == 0; i++ {
++		time.Sleep(10 * time.Millisecond)
++		st.mu.Lock()
++		buffered = st.recvLen
++		st.mu.Unlock()
++	}
++	if buffered == 0 {
++		t.Fatal("peer data never buffered")
++	}
++	if err := st.Close(); err != nil {
++		t.Fatal(err)
++	}
++	// writing after close
++	if _, err := st.Write([]byte("x")); !errors.Is(err, io.ErrClosedPipe) {
++		t.Fatalf("write after close: %v", err)
++	}
++	// buffered data still readable after a local half-close
++	buf := make([]byte, 64)
++	n, err := st.Read(buf)
++	if err != nil {
++		t.Fatalf("read after local close: %v (%d)", err, n)
++	}
++	if string(buf[:n]) != "server-data" {
++		t.Fatalf("got %q", buf[:n])
++	}
++	// after drain: EOF-ish error
++	st.mu.Lock()
++	st.recvClosed = true
++	st.mu.Unlock()
++	_, err = st.Read(buf)
++	if err == nil {
++		t.Fatal("expected error after drain")
++	}
++	if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrClosedPipe) {
++		t.Fatalf("unexpected drain error %v", err)
++	}
++}
++
++func TestMuxLayerCloseUnblocks(t *testing.T) {
++	cfg := DefaultMuxConfig()
++	cfg.SendWindow = 512
++	client, server, done := muxTestPair(t, &cfg, &cfg)
++	defer done()
++
++	go func() {
++		st, err := server.AcceptStream()
++		if err != nil {
++			return
++		}
++		go func() { io.Copy(io.Discard, st) }()
++	}()
++
++	st, _ := client.OpenStream(MuxPriorityNormal)
++	// reader blocked
++	readDone := make(chan error, 1)
++	go func() {
++		_, err := st.Read(make([]byte, 10))
++		readDone <- err
++	}()
++	// writer blocked (no reader draining on server? it is draining; use small window & big data)
++	writeDone := make(chan error, 1)
++	go func() {
++		_, err := st.Write(make([]byte, 1<<20))
++		writeDone <- err
++	}()
++	time.Sleep(200 * time.Millisecond)
++	client.Close()
++	select {
++	case err := <-readDone:
++		if !errors.Is(err, io.ErrClosedPipe) {
++			t.Fatalf("reader err %v", err)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("reader not unblocked")
++	}
++	select {
++	case err := <-writeDone:
++		if err != nil && !errors.Is(err, io.ErrClosedPipe) {
++			t.Fatalf("writer err %v", err)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("writer not unblocked")
++	}
++	if client.NumStreams() != 0 {
++		t.Fatalf("streams left %d", client.NumStreams())
++	}
++	if _, err := client.OpenStream(MuxPriorityNormal); !errors.Is(err, io.ErrClosedPipe) {
++		t.Fatalf("open after close %v", err)
++	}
++	if _, err := client.AcceptStream(); !errors.Is(err, io.ErrClosedPipe) {
++		t.Fatalf("accept after close %v", err)
++	}
++}
++
++func TestMuxLayerStreamCloseUnblocksWriter(t *testing.T) {
++	cfg := DefaultMuxConfig()
++	cfg.SendWindow = 512
++	client, server, done := muxTestPair(t, &cfg, &cfg)
++	defer done()
++	// server never reads
++	st, _ := client.OpenStream(MuxPriorityNormal)
++	errc := make(chan error, 1)
++	go func() {
++		_, err := st.Write(make([]byte, 1<<20))
++		errc <- err
++	}()
++	time.Sleep(200 * time.Millisecond)
++	select {
++	case <-errc:
++		t.Fatal("write should be blocked")
++	default:
++	}
++	st.Close()
++	select {
++	case err := <-errc:
++		if !errors.Is(err, io.ErrClosedPipe) {
++			t.Fatalf("err=%v", err)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("writer not unblocked by stream close")
++	}
++	_ = server
++}
++
++func TestMuxLayerSnmp(t *testing.T) {
++	before := DefaultSnmp.Copy()
++	client, server, done := muxTestPair(t, nil, nil)
++	defer done()
++	go func() {
++		for {
++			st, err := server.AcceptStream()
++			if err != nil {
++				return
++			}
++			go func(st *MuxStream) { io.CopyN(io.Discard, st, 4096); st.Close() }(st)
++		}
++	}()
++	st, _ := client.OpenStream(MuxPriorityNormal)
++	payload := make([]byte, 4096)
++	if n, err := st.Write(payload); err != nil || n != len(payload) {
++		t.Fatal(n, err)
++	}
++	io.CopyN(io.Discard, st, 4096)
++	st.Close()
++	after := DefaultSnmp.Copy()
++	t.Logf("opened=%d closed=%d framesS=%d framesR=%d bytesS=%d bytesR=%d",
++		after.MuxStreamsOpened-before.MuxStreamsOpened,
++		after.MuxStreamsClosed-before.MuxStreamsClosed,
++		after.MuxFramesSent-before.MuxFramesSent,
++		after.MuxFramesReceived-before.MuxFramesReceived,
++		after.MuxBytesSent-before.MuxBytesSent,
++		after.MuxBytesReceived-before.MuxBytesReceived)
++	if after.MuxBytesSent-before.MuxBytesSent != 4096 {
++		t.Fatalf("MuxBytesSent delta = %d want 4096", after.MuxBytesSent-before.MuxBytesSent)
++	}
++	if after.MuxStreamsOpened-before.MuxStreamsOpened != 1 {
++		t.Fatalf("MuxStreamsOpened delta = %d want 1", after.MuxStreamsOpened-before.MuxStreamsOpened)
++	}
++	if after.MuxStreamsClosed-before.MuxStreamsClosed < 1 {
++		t.Fatal("MuxStreamsClosed not incremented")
++	}
++	if len(DefaultSnmp.Header()) != len(DefaultSnmp.ToSlice()) {
++		t.Fatal("header/slice length mismatch")
++	}
++}
++
++type muxTestBlockedConn struct {
++	net.Conn
++	gate chan struct{}
++}
++
++func (c *muxTestBlockedConn) Write(b []byte) (int, error) {
++	<-c.gate
++	return c.Conn.Write(b)
++}
++
++func TestMuxLayerClosePromptWhenWriteBlocked(t *testing.T) {
++	c1, c2 := net.Pipe()
++	// drain the peer side so writes on the wire would succeed normally
++	go io.Copy(io.Discard, c2)
++	blocked := &muxTestBlockedConn{Conn: c1, gate: make(chan struct{})}
++	sess, err := NewMuxSession(blocked, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	st, err := sess.OpenStream(MuxPriorityNormal)
++	if err != nil {
++		t.Fatal(err)
++	}
++	go st.Write(make([]byte, 1<<20))
++	time.Sleep(100 * time.Millisecond)
++	start := time.Now()
++	sess.Close()
++	if d := time.Since(start); d > time.Second {
++		t.Fatalf("Close took %v", d)
++	}
++}
++
++func TestMuxLayerPriorityPreemption(t *testing.T) {
++	c1, c2 := net.Pipe()
++	gate := make(chan struct{})
++	client, err := NewMuxSession(&muxTestBlockedConn{Conn: c1, gate: gate}, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer client.Close()
++
++	type wireFrame struct {
++		typ uint8
++		id  uint32
++	}
++	frames := make(chan wireFrame, 8192)
++	go func() {
++		hdr := make([]byte, muxFrameHeaderSize)
++		for {
++			if _, err := io.ReadFull(c2, hdr); err != nil {
++				return
++			}
++			l := int(hdr[6])<<8 | int(hdr[7])
++			if l > 0 {
++				if _, err := io.ReadFull(c2, make([]byte, l)); err != nil {
++					return
++				}
++			}
++			frames <- wireFrame{hdr[0], uint32(hdr[2])<<24 | uint32(hdr[3])<<16 | uint32(hdr[4])<<8 | uint32(hdr[5])}
++		}
++	}()
++
++	lo, _ := client.OpenStream(MuxPriorityLow)
++	hi, _ := client.OpenStream(MuxPriorityHigh)
++
++	// everything queues up while the connection is blocked
++	for i := 0; i < 200; i++ {
++		if _, err := lo.Write([]byte("low")); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if _, err := hi.Write([]byte("hi")); err != nil {
++		t.Fatal(err)
++	}
++	close(gate) // let it out
++
++	gotHigh := false
++	gotLow := 0
++	deadline := time.After(3 * time.Second)
++	for gotLow < 200 {
++		select {
++		case f := <-frames:
++			switch {
++			case f.id == hi.ID() && f.typ == muxFramePSH:
++				if gotHigh {
++					t.Fatal("duplicated high priority frame")
++				}
++				gotHigh = true
++			case f.id == lo.ID() && f.typ == muxFramePSH:
++				gotLow++
++			}
++		case <-deadline:
++			t.Fatalf("only %d low priority frames arrived", gotLow)
++		}
++	}
++	if !gotHigh {
++		t.Fatal("high priority frame lost")
++	}
++}
++
++func TestMuxLayerRemoteCloseUnblocksWriter(t *testing.T) {
++	cfg := DefaultMuxConfig()
++	cfg.SendWindow = 512
++	cfg.RecvWindow = 512
++	client, server, done := muxTestPair(t, &cfg, &cfg)
++	defer done()
++
++	st, _ := client.OpenStream(MuxPriorityNormal)
++	sst, err := server.AcceptStream()
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	errc := make(chan error, 1)
++	go func() {
++		_, err := st.Write(make([]byte, 1<<20))
++		errc <- err
++	}()
++	time.Sleep(200 * time.Millisecond)
++	select {
++	case err := <-errc:
++		t.Fatalf("writer should be blocked, got %v", err)
++	default:
++	}
++	// remote half-close must release the local writer
++	if err := sst.Close(); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case err := <-errc:
++		if !errors.Is(err, io.ErrClosedPipe) {
++			t.Fatalf("writer err = %v", err)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("remote close did not unblock the writer")
++	}
++}
++
++func TestMuxLayerConcurrentStreams(t *testing.T) {
++	const numStreams = 32
++	const payloadSize = 64 * 1024
++	client, server, done := muxTestPair(t, nil, nil)
++	defer done()
++
++	var wg sync.WaitGroup
++	for i := 0; i < numStreams; i++ {
++		wg.Add(1)
++		go func(i int) {
++			defer wg.Done()
++			st, err := client.OpenStream(uint8(uint8(i % muxNumPriorities)))
++			if err != nil {
++				t.Error(err)
++				return
++			}
++			defer st.Close()
++			payload := bytes.Repeat([]byte{byte(i)}, payloadSize)
++			go func() { st.Write(payload) }()
++			got := make([]byte, payloadSize)
++			if _, err := io.ReadFull(st, got); err != nil {
++				t.Error("read:", err)
++				return
++			}
++			for _, b := range got {
++				if b != byte(i) {
++					t.Error("corrupted stream", i)
++					return
++				}
++			}
++		}(i)
++	}
++	for i := 0; i < numStreams; i++ {
++		st, err := server.AcceptStream()
++		if err != nil {
++			t.Fatal(err)
++		}
++		go func(st *MuxStream) {
++			io.Copy(st, st)
++		}(st)
++	}
++	wg.Wait()
++}
++
++func TestMuxLayerNumStreamsLifecycle(t *testing.T) {
++	client, server, done := muxTestPair(t, nil, nil)
++	defer done()
++
++	st, _ := client.OpenStream(MuxPriorityNormal)
++	sst, err := server.AcceptStream()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if client.NumStreams() != 1 || server.NumStreams() != 1 {
++		t.Fatalf("client=%d server=%d", client.NumStreams(), server.NumStreams())
++	}
++	// local half close only: stream must stay registered
++	if err := st.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if client.NumStreams() != 1 {
++		t.Fatalf("client streams after local close = %d, want 1", client.NumStreams())
++	}
++	// peer drains and closes
++	if err := sst.Close(); err != nil {
++		t.Fatal(err)
++	}
++	// give the FIN a chance to be processed
++	deadline := time.Now().Add(2 * time.Second)
++	for client.NumStreams() != 0 && time.Now().Before(deadline) {
++		time.Sleep(10 * time.Millisecond)
++	}
++	if client.NumStreams() != 0 {
++		t.Fatalf("client streams after both closed = %d, want 0", client.NumStreams())
++	}
++	for server.NumStreams() != 0 {
++		time.Sleep(10 * time.Millisecond)
++	}
++}
++
++func TestMuxLayerStreamRemovedOnlyWhenDrained(t *testing.T) {
++	client, server, done := muxTestPair(t, nil, nil)
++	defer done()
++	st, _ := client.OpenStream(MuxPriorityNormal)
++	sst, _ := server.AcceptStream()
++	sst.Write([]byte("payload"))
++	// peer closes while data is still buffered on our side
++	time.Sleep(50 * time.Millisecond)
++	sst.Close()
++	time.Sleep(100 * time.Millisecond)
++	st.Close()
++	if client.NumStreams() != 1 {
++		t.Fatalf("streams=%d, want 1 (undrained)", client.NumStreams())
++	}
++	buf := make([]byte, 16)
++	if n, err := st.Read(buf); err != nil || string(buf[:n]) != "payload" {
++		t.Fatalf("read %d %v", n, err)
++	}
++	deadline := time.Now().Add(2 * time.Second)
++	for client.NumStreams() != 0 && time.Now().Before(deadline) {
++		time.Sleep(10 * time.Millisecond)
++	}
++	if client.NumStreams() != 0 {
++		t.Fatalf("streams=%d after drain, want 0", client.NumStreams())
++	}
++}
++
++func TestMuxLayerWriteDeadline(t *testing.T) {
++	cfg := DefaultMuxConfig()
++	cfg.SendWindow = 256
++	client, server, done := muxTestPair(t, &cfg, &cfg)
++	defer done()
++	st, _ := client.OpenStream(MuxPriorityNormal)
++	if _, err := server.AcceptStream(); err != nil {
++		t.Fatal(err)
++	}
++	st.SetWriteDeadline(time.Now().Add(150 * time.Millisecond))
++	n, err := st.Write(make([]byte, 1<<20))
++	if err == nil {
++		t.Fatal("expected write timeout")
++	}
++	var ne net.Error
++	if !errors.As(err, &ne) || !ne.Timeout() {
++		t.Fatalf("err %v is not a timeout", err)
++	}
++	if n != 256 {
++		t.Logf("partial write n=%d", n)
++	}
++}
++
++func TestMuxLayerConnErrorPropagates(t *testing.T) {
++	client, server, done := muxTestPair(t, nil, nil)
++	defer done()
++	st, _ := client.OpenStream(MuxPriorityNormal)
++	if _, err := server.AcceptStream(); err != nil {
++		t.Fatal(err)
++	}
++	errc := make(chan error, 1)
++	go func() {
++		_, err := st.Read(make([]byte, 8))
++		errc <- err
++	}()
++	time.Sleep(50 * time.Millisecond)
++	// kill the underlying connection behind the session's back
++	server.conn.Close()
++	select {
++	case err := <-errc:
++		if !errors.Is(err, io.ErrClosedPipe) {
++			t.Fatalf("err = %v", err)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("reader not released by conn failure")
++	}
++}
+diff --git a/snmp.go b/snmp.go
+index a09a1db..4e7079e 100644
+--- a/snmp.go
++++ b/snmp.go
+@@ -59,6 +59,12 @@ type Snmp struct {
+ 	RingBufferRcvQueue  uint64 // Len of segments in receive queue ring buffer
+ 	RingBufferSndBuffer uint64 // Len of segments in send buffer ring buffer
+ 	OOBPackets          uint64 // number of OOB packets received
++	MuxStreamsOpened    uint64 // accumulated mux sub-streams opened locally
++	MuxStreamsClosed    uint64 // accumulated mux sub-streams closed locally
++	MuxFramesSent       uint64 // accumulated mux frames written to the wire(including control frames)
++	MuxFramesReceived   uint64 // accumulated mux frames read from the wire(including control frames)
++	MuxBytesSent        uint64 // accumulated mux data payload bytes sent, control overhead excluded
++	MuxBytesReceived    uint64 // accumulated mux data payload bytes received, control overhead excluded
+ }
+ 
+ func newSnmp() *Snmp {
+@@ -98,6 +104,12 @@ func (s *Snmp) Header() []string {
+ 		"RingBufferRcvQueue",
+ 		"RingBufferSndBuffer",
+ 		"OOBPackets",
++		"MuxStreamsOpened",
++		"MuxStreamsClosed",
++		"MuxFramesSent",
++		"MuxFramesReceived",
++		"MuxBytesSent",
++		"MuxBytesReceived",
+ 	}
+ }
+ 
+@@ -135,6 +147,12 @@ func (s *Snmp) ToSlice() []string {
+ 		strconv.FormatUint(snmp.RingBufferRcvQueue, 10),
+ 		strconv.FormatUint(snmp.RingBufferSndBuffer, 10),
+ 		strconv.FormatUint(snmp.OOBPackets, 10),
++		strconv.FormatUint(snmp.MuxStreamsOpened, 10),
++		strconv.FormatUint(snmp.MuxStreamsClosed, 10),
++		strconv.FormatUint(snmp.MuxFramesSent, 10),
++		strconv.FormatUint(snmp.MuxFramesReceived, 10),
++		strconv.FormatUint(snmp.MuxBytesSent, 10),
++		strconv.FormatUint(snmp.MuxBytesReceived, 10),
+ 	}
+ }
+ 
+@@ -171,6 +189,12 @@ func (s *Snmp) Copy() *Snmp {
+ 	d.RingBufferRcvQueue = atomic.LoadUint64(&s.RingBufferRcvQueue)
+ 	d.RingBufferSndBuffer = atomic.LoadUint64(&s.RingBufferSndBuffer)
+ 	d.OOBPackets = atomic.LoadUint64(&s.OOBPackets)
++	d.MuxStreamsOpened = atomic.LoadUint64(&s.MuxStreamsOpened)
++	d.MuxStreamsClosed = atomic.LoadUint64(&s.MuxStreamsClosed)
++	d.MuxFramesSent = atomic.LoadUint64(&s.MuxFramesSent)
++	d.MuxFramesReceived = atomic.LoadUint64(&s.MuxFramesReceived)
++	d.MuxBytesSent = atomic.LoadUint64(&s.MuxBytesSent)
++	d.MuxBytesReceived = atomic.LoadUint64(&s.MuxBytesReceived)
+ 	return d
+ }
+ 
+@@ -206,6 +230,12 @@ func (s *Snmp) Reset() {
+ 	atomic.StoreUint64(&s.RingBufferRcvQueue, 0)
+ 	atomic.StoreUint64(&s.RingBufferSndBuffer, 0)
+ 	atomic.StoreUint64(&s.OOBPackets, 0)
++	atomic.StoreUint64(&s.MuxStreamsOpened, 0)
++	atomic.StoreUint64(&s.MuxStreamsClosed, 0)
++	atomic.StoreUint64(&s.MuxFramesSent, 0)
++	atomic.StoreUint64(&s.MuxFramesReceived, 0)
++	atomic.StoreUint64(&s.MuxBytesSent, 0)
++	atomic.StoreUint64(&s.MuxBytesReceived, 0)
+ }
+ 
+ // DefaultSnmp is the global KCP connection statistics collector

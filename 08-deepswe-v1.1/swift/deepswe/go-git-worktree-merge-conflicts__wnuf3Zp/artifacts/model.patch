@@ -1,0 +1,1672 @@
+diff --git a/COMPATIBILITY.md b/COMPATIBILITY.md
+index a2e59e68..934b3365 100644
+--- a/COMPATIBILITY.md
++++ b/COMPATIBILITY.md
+@@ -31,7 +31,7 @@ compatibility status with go-git.
+ | ----------- | ----------- | ------------ | --------------------------------------- | ----------------------------------------------------------------------------------------------- |
+ | `branch`    |             | ✅           |                                         | - [branch](_examples/branch/main.go)                                                            |
+ | `checkout`  |             | ✅           | Basic usages of checkout are supported. | - [checkout](_examples/checkout/main.go)                                                        |
+-| `merge`     |             | ⚠️ (partial) | Fast-forward only                       |                                                                                                 |
++| `merge`     |             | ✅           | Fast-forward and 3-way merges with conflict markers are supported. The `ort` strategy options are not supported. |                                                                                                 |
+ | `mergetool` |             | ❌           |                                         |                                                                                                 |
+ | `stash`     |             | ❌           |                                         |                                                                                                 |
+ | `sparse-checkout`     |             | ✅           |                                         | - [sparse-checkout](_examples/sparse-checkout/main.go)                                                                                               |
+diff --git a/worktree_commit.go b/worktree_commit.go
+index 8a662ce1..f4e88cf3 100644
+--- a/worktree_commit.go
++++ b/worktree_commit.go
+@@ -59,6 +59,19 @@ func (w *Worktree) Commit(msg string, opts *CommitOptions) (plumbing.Hash, error
+ 		opts.Parents = headCommit.ParentHashes
+ 	}
+ 
++	// When a merge is in progress, the commit being merged is the second
++	// parent of the new commit.
++	mergeHead, merging, err := w.readMergeHead()
++	if err != nil {
++		return plumbing.ZeroHash, err
++	}
++
++	if merging && !opts.Amend {
++		parents := make([]plumbing.Hash, 0, len(opts.Parents)+1)
++		parents = append(parents, opts.Parents...)
++		opts.Parents = append(parents, mergeHead)
++	}
++
+ 	idx, err := w.r.Storer.Index()
+ 	if err != nil {
+ 		return plumbing.ZeroHash, err
+@@ -88,7 +101,7 @@ func (w *Worktree) Commit(msg string, opts *CommitOptions) (plumbing.Hash, error
+ 		previousTree = parentCommit.TreeHash
+ 	}
+ 
+-	if treeHash == previousTree && !opts.AllowEmptyCommits {
++	if treeHash == previousTree && !opts.AllowEmptyCommits && !merging {
+ 		return plumbing.ZeroHash, ErrEmptyCommit
+ 	}
+ 
+@@ -97,7 +110,18 @@ func (w *Worktree) Commit(msg string, opts *CommitOptions) (plumbing.Hash, error
+ 		return plumbing.ZeroHash, err
+ 	}
+ 
+-	return commit, w.updateHEAD(commit)
++	if err := w.updateHEAD(commit); err != nil {
++		return commit, err
++	}
++
++	// The merge is finished, so MERGE_HEAD is not required anymore.
++	if merging {
++		if err := w.removeMergeHead(); err != nil {
++			return commit, err
++		}
++	}
++
++	return commit, nil
+ }
+ 
+ // CherryPick cherry picks commits and merge them into the worktree based on the selected
+diff --git a/worktree_merge.go b/worktree_merge.go
+new file mode 100644
+index 00000000..7bd7fe6f
+--- /dev/null
++++ b/worktree_merge.go
+@@ -0,0 +1,1112 @@
++package git
++
++import (
++	"bytes"
++	"errors"
++	"fmt"
++	"io"
++	"os"
++	"path"
++	"path/filepath"
++	"sort"
++	"strings"
++	"time"
++
++	"github.com/go-git/go-billy/v6"
++	"github.com/sergi/go-diff/diffmatchpatch"
++
++	"github.com/go-git/go-git/v6/config"
++	"github.com/go-git/go-git/v6/plumbing"
++	"github.com/go-git/go-git/v6/plumbing/filemode"
++	"github.com/go-git/go-git/v6/plumbing/format/index"
++	"github.com/go-git/go-git/v6/plumbing/object"
++	"github.com/go-git/go-git/v6/storage"
++	"github.com/go-git/go-git/v6/utils/diff"
++)
++
++// Merge related constants.
++const (
++	// mergeHeadFile is the name of the file, within the .git directory, that
++	// holds the hash of the commit being merged into the current branch.
++	mergeHeadFile = "MERGE_HEAD"
++
++	// conflict markers, as used by Git, written into the working tree files
++	// when a merge cannot be automatically resolved.
++	conflictStart     = "<<<<<<< HEAD"
++	conflictSeparator = "======="
++	conflictEndPrefix = ">>>>>>> "
++)
++
++// Merge errors.
++var (
++	// ErrMergeConflicts is returned when a merge cannot be completed
++	// automatically, due to conflicting changes between both branches. The
++	// conflicts are recorded in the index (using the conflict stages) and the
++	// conflict markers are written into the working tree files, so that they
++	// can be resolved and committed afterwards.
++	ErrMergeConflicts = errors.New("merge conflicts")
++	// ErrUncommittedChanges is returned when a merge is requested and the
++	// worktree is not clean.
++	ErrUncommittedChanges = errors.New("worktree contains uncommitted changes")
++)
++
++// Merge merges the given target commit into the current branch.
++//
++// The default behaviour, using an empty MergeOptions, is as follows: when the
++// merge can be resolved as a fast-forward, the current branch is simply moved
++// to the target commit and the worktree is updated accordingly. Otherwise a
++// 3-way merge, using the best common ancestor of both commits as merge base,
++// is performed:
++//
++//   - Changes that do not conflict are merged into the worktree and the index,
++//     and a merge commit is created.
++//   - Conflicting changes are written into the worktree files, using conflict
++//     markers, and recorded in the index using the conflict stages (1, 2 and
++//     3). The hash of the target commit is stored in .git/MERGE_HEAD and
++//     ErrMergeConflicts is returned. The conflicts must then be resolved and
++//     the resulting merge commit created with Commit, which uses
++//     .git/MERGE_HEAD as the second parent.
++//
++// ErrUncommittedChanges is returned when the worktree is not clean, and
++// NoErrAlreadyUpToDate is returned when the target commit is already part of
++// the current branch history.
++func (w *Worktree) Merge(target plumbing.Hash, opts *MergeOptions) error {
++	if opts == nil {
++		opts = &MergeOptions{}
++	}
++
++	status, err := w.Status()
++	if err != nil {
++		return err
++	}
++
++	if !status.IsClean() {
++		return ErrUncommittedChanges
++	}
++
++	head, err := w.r.Head()
++	if err != nil {
++		return err
++	}
++
++	ours, err := w.r.CommitObject(head.Hash())
++	if err != nil {
++		return err
++	}
++
++	theirs, err := w.r.CommitObject(target)
++	if err != nil {
++		return err
++	}
++
++	if ours.Hash == theirs.Hash {
++		return NoErrAlreadyUpToDate
++	}
++
++	base, err := mergeBaseCommit(ours, theirs)
++	if err != nil {
++		return err
++	}
++
++	// The target commit is already part of the current branch history,
++	// nothing to do.
++	if base != nil && base.Hash == theirs.Hash {
++		return NoErrAlreadyUpToDate
++	}
++
++	// The current branch is an ancestor of the target commit, a fast-forward
++	// is enough.
++	if base != nil && base.Hash == ours.Hash {
++		return w.Reset(&ResetOptions{Commit: theirs.Hash, Mode: HardReset})
++	}
++
++	return w.mergeCommits(base, ours, theirs, target)
++}
++
++// mergeBaseCommit returns the best common ancestor of both commits, nil is
++// returned when they do not share any common history.
++func mergeBaseCommit(a, b *object.Commit) (*object.Commit, error) {
++	bases, err := a.MergeBase(b)
++	if err != nil {
++		return nil, err
++	}
++
++	if len(bases) == 0 {
++		return nil, nil
++	}
++
++	return bases[0], nil
++}
++
++// mergeCommits performs a 3-way merge of the target commit, using base as
++// merge base, into the current branch. When no conflicts are found a merge
++// commit is created, otherwise the conflicts are left in the worktree and the
++// index, and ErrMergeConflicts is returned.
++func (w *Worktree) mergeCommits(base, ours, theirs *object.Commit, target plumbing.Hash) error {
++	m, err := newMerger(w, base, ours, theirs, target)
++	if err != nil {
++		return err
++	}
++
++	changes, err := m.merge()
++	if err != nil {
++		return err
++	}
++
++	var hasConflicts bool
++	for _, c := range changes {
++		if c.state == mergeConflict {
++			hasConflicts = true
++			break
++		}
++	}
++
++	if err := w.applyMergeChanges(changes); err != nil {
++		return err
++	}
++
++	// MERGE_HEAD is required for the merge commit to have the correct parents,
++	// and is also required to inform the user that the merge is not finished.
++	if err := w.writeMergeHead(target); err != nil {
++		return err
++	}
++
++	if hasConflicts {
++		return ErrMergeConflicts
++	}
++
++	sig := w.mergeSignature()
++	if _, err := w.Commit(fmt.Sprintf("Merge commit '%s'", target), &CommitOptions{
++		Author:            sig,
++		Committer:         sig,
++		AllowEmptyCommits: true,
++	}); err != nil {
++		return err
++	}
++
++	return nil
++}
++
++// mergeSignature returns the signature used for the commits created by the
++// merge operations. When no user configuration is available, an empty
++// signature is used, as merges should not fail due to missing configuration.
++func (w *Worktree) mergeSignature() *object.Signature {
++	sig := &object.Signature{When: time.Now()}
++
++	cfg, err := w.r.ConfigScoped(config.SystemScope)
++	if err != nil {
++		return sig
++	}
++
++	if cfg.User.Name != "" || cfg.User.Email != "" {
++		sig.Name = cfg.User.Name
++		sig.Email = cfg.User.Email
++	}
++
++	return sig
++}
++
++// writeMergeHead stores the hash of the target commit in .git/MERGE_HEAD, so
++// that Commit can use it as the second parent of the merge commit.
++func (w *Worktree) writeMergeHead(target plumbing.Hash) error {
++	if _, err := w.Filesystem.Stat(GitDirName); err != nil {
++		if err := w.Filesystem.MkdirAll(GitDirName, 0o755); err != nil {
++			return err
++		}
++	}
++
++	f, err := w.Filesystem.Create(w.Filesystem.Join(GitDirName, mergeHeadFile))
++	if err != nil {
++		return err
++	}
++
++	_, err = f.Write([]byte(target.String()))
++	if cerr := f.Close(); err == nil {
++		err = cerr
++	}
++
++	return err
++}
++
++// removeMergeHead deletes .git/MERGE_HEAD.
++func (w *Worktree) removeMergeHead() error {
++	err := w.Filesystem.Remove(w.Filesystem.Join(GitDirName, mergeHeadFile))
++	if err != nil && !os.IsNotExist(err) {
++		return err
++	}
++
++	return nil
++}
++
++// readMergeHead returns the hash stored in .git/MERGE_HEAD, the second return
++// value is false when the file does not exist.
++func (w *Worktree) readMergeHead() (plumbing.Hash, bool, error) {
++	f, err := w.Filesystem.Open(w.Filesystem.Join(GitDirName, mergeHeadFile))
++	if err != nil {
++		if os.IsNotExist(err) {
++			return plumbing.ZeroHash, false, nil
++		}
++
++		return plumbing.ZeroHash, false, err
++	}
++
++	data, readErr := io.ReadAll(f)
++	if cerr := f.Close(); readErr == nil {
++		readErr = cerr
++	}
++
++	if readErr != nil {
++		return plumbing.ZeroHash, false, readErr
++	}
++
++	fields := strings.Fields(string(data))
++	if len(fields) == 0 {
++		return plumbing.ZeroHash, false, nil
++	}
++
++	h := plumbing.NewHash(fields[0])
++	if h.IsZero() {
++		return plumbing.ZeroHash, false, fmt.Errorf("invalid %s content: %q", mergeHeadFile, fields[0])
++	}
++
++	return h, true, nil
++}
++
++// mergeState represents the outcome of merging a given path.
++type mergeState int
++
++const (
++	// mergeNone means that no changes are required.
++	mergeNone mergeState = iota
++	// mergeUpdate means that the path content should be updated.
++	mergeUpdate
++	// mergeDelete means that the path should be removed.
++	mergeDelete
++	// mergeConflict means that the path could not be merged automatically.
++	mergeConflict
++)
++
++// conflictStage is a single stage of a conflicting path, to be recorded in the
++// index. Stages with a zero hash are not recorded.
++type conflictStage struct {
++	stage index.Stage
++	mode  filemode.FileMode
++	hash  plumbing.Hash
++}
++
++// mergeChange is the result of merging a single path.
++type mergeChange struct {
++	path  string
++	state mergeState
++	// mode and hash of the resulting blob, for mergeUpdate changes.
++	mode filemode.FileMode
++	hash plumbing.Hash
++	// content of the file to be written into the worktree. It can be nil when
++	// the file already contains the expected content.
++	content []byte
++	// stages to be recorded in the index, for mergeConflict changes.
++	stages []conflictStage
++}
++
++// mergeFile holds the information of a file within a tree.
++type mergeFile struct {
++	mode filemode.FileMode
++	hash plumbing.Hash
++}
++
++func (f mergeFile) isZero() bool { return f.hash.IsZero() }
++
++func (f mergeFile) equal(o mergeFile) bool {
++	return f.hash == o.hash && f.mode == o.mode
++}
++
++// merger performs the 3-way merge of two commits using a merge base.
++type merger struct {
++	s storage.Storer
++
++	// base, ours and theirs are the files of the merge base, the current
++	// branch and the target commit respectively.
++	base   map[string]mergeFile
++	ours   map[string]mergeFile
++	theirs map[string]mergeFile
++
++	// oursDirs and theirsDirs contain all the directory paths of the current
++	// branch and the target commit.
++	oursDirs   map[string]struct{}
++	theirsDirs map[string]struct{}
++
++	// theirsLabel is used in the conflict markers of the target side.
++	theirsLabel string
++}
++
++func newMerger(w *Worktree, base, ours, theirs *object.Commit, target plumbing.Hash) (*merger, error) {
++	m := &merger{
++		s:           w.r.Storer,
++		theirsLabel: target.String(),
++	}
++
++	var err error
++	if m.base, _, err = flattenTreeFiles(base, false); err != nil {
++		return nil, err
++	}
++
++	if m.ours, m.oursDirs, err = flattenTreeFiles(ours, true); err != nil {
++		return nil, err
++	}
++
++	if m.theirs, m.theirsDirs, err = flattenTreeFiles(theirs, false); err != nil {
++		return nil, err
++	}
++
++	return m, nil
++}
++
++// flattenTreeFiles returns the set of files, keyed by their relative path, of
++// the given commit. When wantDirs is true, the set of directory paths is
++// returned as well.
++func flattenTreeFiles(c *object.Commit, wantDirs bool) (map[string]mergeFile, map[string]struct{}, error) {
++	files := map[string]mergeFile{}
++	dirsSet := map[string]struct{}{}
++
++	if c == nil {
++		return files, dirsSet, nil
++	}
++
++	t, err := c.Tree()
++	if err != nil {
++		return nil, nil, err
++	}
++
++	walker := object.NewTreeWalker(t, true, nil)
++	defer walker.Close()
++
++	for {
++		name, entry, err := walker.Next()
++		if err == io.EOF {
++			break
++		}
++
++		if err != nil {
++			return nil, nil, err
++		}
++
++		if entry.Mode == filemode.Dir {
++			if wantDirs {
++				dirsSet[name] = struct{}{}
++			}
++			continue
++		}
++
++		files[name] = mergeFile{mode: entry.Mode, hash: entry.Hash}
++
++		if wantDirs {
++			for d := path.Dir(name); d != "" && d != "." && d != "/"; d = path.Dir(d) {
++				dirsSet[d] = struct{}{}
++			}
++		}
++	}
++
++	return files, dirsSet, nil
++}
++
++// paths returns the sorted list of all the paths involved in the merge.
++func (m *merger) paths() []string {
++	set := make(map[string]struct{}, len(m.base)+len(m.ours)+len(m.theirs))
++	for p := range m.base {
++		set[p] = struct{}{}
++	}
++	for p := range m.ours {
++		set[p] = struct{}{}
++	}
++	for p := range m.theirs {
++		set[p] = struct{}{}
++	}
++
++	paths := make([]string, 0, len(set))
++	for p := range set {
++		paths = append(paths, p)
++	}
++
++	sort.Strings(paths)
++
++	return paths
++}
++
++// merge computes the merge result for all the paths involved.
++func (m *merger) merge() ([]*mergeChange, error) {
++	var changes []*mergeChange
++
++	for _, p := range m.paths() {
++		c, err := m.mergePath(p)
++		if err != nil {
++			return nil, err
++		}
++
++		if c != nil {
++			changes = append(changes, c)
++		}
++	}
++
++	return changes, nil
++}
++
++func (m *merger) mergePath(p string) (*mergeChange, error) {
++	o, oOK := m.ours[p]
++	t, tOK := m.theirs[p]
++	b := m.base[p]
++
++	// Directory/file clashes: the path is a directory in one of the branches,
++	// whilst the other branch has a file with the same name.
++	if _, oIsDir := m.oursDirs[p]; oIsDir && tOK {
++		return m.contentConflict(p, b, mergeFile{}, t), nil
++	}
++
++	if _, tIsDir := m.theirsDirs[p]; tIsDir && oOK {
++		return m.contentConflict(p, b, o, mergeFile{}), nil
++	}
++
++	// Both sides have the same content, nothing to do.
++	if o.equal(t) {
++		return nil, nil
++	}
++
++	// Only one side changed the file, take the other version.
++	if b.equal(o) {
++		if t.isZero() {
++			return &mergeChange{path: p, state: mergeDelete}, nil
++		}
++
++		return m.updateChange(p, t)
++	}
++
++	if b.equal(t) {
++		// Our changes are kept as they are.
++		return nil, nil
++	}
++
++	// Both sides changed the file.
++	if o.isZero() {
++		// Ours deleted the file and theirs modified it, so the version of
++		// theirs is kept in the worktree.
++		return m.deleteModifyConflict(p, b, mergeFile{}, t)
++	}
++
++	if t.isZero() {
++		// Theirs deleted the file and ours modified it, so our version is kept
++		// in the worktree.
++		return m.contentConflict(p, b, o, mergeFile{}), nil
++	}
++
++	if b.isZero() {
++		// Both sides added the file, with different contents. The conflict
++		// markers of the whole content are used.
++		return m.addAddConflict(p, o, t)
++	}
++
++	return m.threeWayMerge(p, b, o, t)
++}
++
++// threeWayMerge attempts to merge the contents of a file changed by both
++// sides.
++func (m *merger) threeWayMerge(p string, b, o, t mergeFile) (*mergeChange, error) {
++	if !isMergeableMode(b.mode) || !isMergeableMode(o.mode) || !isMergeableMode(t.mode) {
++		return m.contentConflict(p, b, o, t), nil
++	}
++
++	base, err := m.blobContent(b.hash)
++	if err != nil {
++		return nil, err
++	}
++
++	ours, err := m.blobContent(o.hash)
++	if err != nil {
++		return nil, err
++	}
++
++	theirs, err := m.blobContent(t.hash)
++	if err != nil {
++		return nil, err
++	}
++
++	if isBinary(base) || isBinary(ours) || isBinary(theirs) {
++		return m.contentConflict(p, b, o, t), nil
++	}
++
++	merged, conflict := mergeFileContents(base, ours, theirs, m.theirsLabel)
++	if conflict {
++		// The content of the file, with the conflict markers, is written into
++		// the worktree so that the conflict can be resolved.
++		c := m.contentConflict(p, b, o, t)
++		c.content = merged
++
++		return c, nil
++	}
++
++	// Nothing to do when the merge result matches our version.
++	if bytes.Equal(merged, ours) {
++		return nil, nil
++	}
++
++	h, err := m.setBlob(merged)
++	if err != nil {
++		return nil, err
++	}
++
++	return &mergeChange{
++		path:    p,
++		state:   mergeUpdate,
++		mode:    o.mode,
++		hash:    h,
++		content: merged,
++	}, nil
++}
++
++// contentConflict returns a conflict for a path that could not be merged
++// automatically. The conflicting stages are recorded for the sides having a
++// version of the file: stages without a version, e.g. a file deleted by one of
++// the sides, are not recorded.
++func (m *merger) contentConflict(p string, b, o, t mergeFile) *mergeChange {
++	return &mergeChange{
++		path:  p,
++		state: mergeConflict,
++		stages: []conflictStage{
++			{stage: index.AncestorMode, mode: b.mode, hash: b.hash},
++			{stage: index.OurMode, mode: o.mode, hash: o.hash},
++			{stage: index.TheirMode, mode: t.mode, hash: t.hash},
++		},
++	}
++}
++
++// deleteModifyConflict returns the conflict for a path deleted by one of the
++// sides and modified by the other. The surviving version of the file is left
++// in the worktree.
++func (m *merger) deleteModifyConflict(p string, b, o, t mergeFile) (*mergeChange, error) {
++	c := m.contentConflict(p, b, o, t)
++	if o.isZero() && !t.isZero() && isMergeableMode(t.mode) {
++		content, err := m.blobContent(t.hash)
++		if err != nil {
++			return nil, err
++		}
++
++		c.content = content
++	}
++
++	return c, nil
++}
++
++// addAddConflict returns the conflict for a path added by both sides with
++// different contents.
++func (m *merger) addAddConflict(p string, o, t mergeFile) (*mergeChange, error) {
++	c := m.contentConflict(p, mergeFile{}, o, t)
++	if !isMergeableMode(o.mode) || !isMergeableMode(t.mode) {
++		return c, nil
++	}
++
++	ours, err := m.blobContent(o.hash)
++	if err != nil {
++		return nil, err
++	}
++
++	theirs, err := m.blobContent(t.hash)
++	if err != nil {
++		return nil, err
++	}
++
++	// Both sides added the whole file, so the merge base is empty.
++	content, _ := mergeFileContents(nil, ours, theirs, m.theirsLabel)
++	c.content = content
++
++	return c, nil
++}
++
++// updateChange returns the change required to update the given path with the
++// content of the f file.
++func (m *merger) updateChange(p string, f mergeFile) (*mergeChange, error) {
++	// Submodules are only recorded in the index, as they have no content of
++	// their own.
++	if f.mode == filemode.Submodule {
++		return &mergeChange{path: p, state: mergeUpdate, mode: f.mode, hash: f.hash}, nil
++	}
++
++	content, err := m.blobContent(f.hash)
++	if err != nil {
++		return nil, err
++	}
++
++	return &mergeChange{path: p, state: mergeUpdate, mode: f.mode, hash: f.hash, content: content}, nil
++}
++
++func (m *merger) blobContent(h plumbing.Hash) ([]byte, error) {
++	if h.IsZero() {
++		return nil, nil
++	}
++
++	blob, err := object.GetBlob(m.s, h)
++	if err != nil {
++		return nil, err
++	}
++
++	r, err := blob.Reader()
++	if err != nil {
++		return nil, err
++	}
++
++	content, readErr := io.ReadAll(r)
++	if cerr := r.Close(); readErr == nil {
++		readErr = cerr
++	}
++
++	return content, readErr
++}
++
++func (m *merger) setBlob(content []byte) (plumbing.Hash, error) {
++	obj := m.s.NewEncodedObject()
++	obj.SetType(plumbing.BlobObject)
++	obj.SetSize(int64(len(content)))
++
++	w, err := obj.Writer()
++	if err != nil {
++		return plumbing.ZeroHash, err
++	}
++
++	if _, err := w.Write(content); err != nil {
++		return plumbing.ZeroHash, err
++	}
++
++	if err := w.Close(); err != nil {
++		return plumbing.ZeroHash, err
++	}
++
++	return m.s.SetEncodedObject(obj)
++}
++
++// isMergeableMode reports whether contents of the given mode can be merged.
++func isMergeableMode(m filemode.FileMode) bool {
++	return m == filemode.Regular || m == filemode.Executable
++}
++
++// isBinary reports whether the given content contains binary data.
++func isBinary(content []byte) bool {
++	return bytes.IndexByte(content, 0) >= 0
++}
++
++// applyMergeChanges writes the merge results into the worktree and the index.
++func (w *Worktree) applyMergeChanges(changes []*mergeChange) error {
++	idx, err := w.r.Storer.Index()
++	if err != nil {
++		return err
++	}
++
++	for _, c := range changes {
++		switch c.state {
++		case mergeUpdate:
++			// Submodules have no content of their own, so only the index is
++			// updated for them.
++			if c.mode != filemode.Submodule {
++				if err := w.writeWorktreeFile(c.path, c.mode, c.content); err != nil {
++					return err
++				}
++			}
++
++			if err := w.setIndexEntry(idx, c.path, c.hash, c.mode); err != nil {
++				return err
++			}
++		case mergeDelete:
++			if err := w.deleteWorktreeFile(c.path); err != nil {
++				return err
++			}
++
++			removeIndexEntries(idx, c.path)
++		case mergeConflict:
++			if c.content != nil {
++				if err := w.writeWorktreeFile(c.path, filemode.Regular, c.content); err != nil {
++					return err
++				}
++			}
++
++			removeIndexEntries(idx, c.path)
++			for _, s := range c.stages {
++				if s.hash.IsZero() {
++					// Stages without a version of the file, e.g. a file
++					// deleted by one of the sides, are not recorded.
++					continue
++				}
++
++				addIndexStageEntry(idx, c.path, s)
++			}
++		case mergeNone:
++		}
++	}
++
++	sortIndexEntries(idx)
++
++	return w.r.Storer.SetIndex(idx)
++}
++
++// writeWorktreeFile writes the given content into the worktree file.
++func (w *Worktree) writeWorktreeFile(name string, mode filemode.FileMode, content []byte) error {
++	// The path may currently be a directory, e.g. when the other branch
++	// replaced the file by a directory.
++	if fi, err := w.Filesystem.Lstat(name); err == nil && fi.IsDir() {
++		if err := w.Filesystem.Remove(name); err != nil {
++			return err
++		}
++	}
++
++	if dir := path.Dir(name); dir != "" && dir != "." && dir != "/" {
++		if err := w.Filesystem.MkdirAll(dir, 0o755); err != nil {
++			return err
++		}
++	}
++
++	if mode == filemode.Symlink {
++		if err := w.Filesystem.Remove(name); err != nil && !os.IsNotExist(err) {
++			return err
++		}
++
++		return w.Filesystem.Symlink(string(content), name)
++	}
++
++	f, err := w.Filesystem.Create(name)
++	if err != nil {
++		return err
++	}
++
++	if _, err := f.Write(content); err != nil {
++		_ = f.Close()
++		return err
++	}
++
++	if err := f.Close(); err != nil {
++		return err
++	}
++
++	if mode == filemode.Executable {
++		// Ignore errors: some file systems do not support the executable bit.
++		if c, ok := w.Filesystem.(billy.Chmod); ok {
++			_ = c.Chmod(name, 0o755)
++		}
++	}
++
++	return nil
++}
++
++// deleteWorktreeFile removes the given path from the worktree, if it exists.
++func (w *Worktree) deleteWorktreeFile(name string) error {
++	if err := w.Filesystem.Remove(name); err != nil && !os.IsNotExist(err) {
++		// Directories are not removed, the contents are only relevant when the
++		// merge cannot be completed.
++		if _, err := w.Filesystem.Lstat(name); err != nil {
++			return err
++		}
++	}
++
++	return nil
++}
++
++// setIndexEntry updates the index entry for the given path, replacing any
++// existing entries, including conflict stages.
++func (w *Worktree) setIndexEntry(idx *index.Index, name string, h plumbing.Hash, mode filemode.FileMode) error {
++	removeIndexEntries(idx, name)
++
++	e := idx.Add(name)
++	e.Hash = h
++	e.Mode = mode
++	e.Stage = index.Stage(0)
++
++	now := time.Now()
++	e.CreatedAt = now
++	e.ModifiedAt = now
++
++	if fi, err := w.Filesystem.Lstat(name); err == nil {
++		e.Size = uint32(fi.Size())
++		e.ModifiedAt = fi.ModTime()
++		if fillSystemInfo != nil {
++			fillSystemInfo(e, fi.Sys())
++		}
++	}
++
++	return nil
++}
++
++// addIndexStageEntry adds a conflict stage entry to the index.
++func addIndexStageEntry(idx *index.Index, name string, s conflictStage) {
++	e := idx.Add(name)
++	e.Hash = s.hash
++	e.Mode = s.mode
++	e.Stage = s.stage
++}
++
++// removeIndexEntries removes all the entries, including conflict stages, for
++// the given path.
++func removeIndexEntries(idx *index.Index, name string) {
++	name = filepath.ToSlash(name)
++
++	entries := idx.Entries[:0]
++	for _, e := range idx.Entries {
++		if e.Name != name {
++			entries = append(entries, e)
++		}
++	}
++
++	idx.Entries = entries
++}
++
++// sortIndexEntries sorts the index entries by name, as required by the index
++// format, keeping the conflict stages of each path grouped and ordered.
++func sortIndexEntries(idx *index.Index) {
++	sort.SliceStable(idx.Entries, func(i, j int) bool {
++		return idx.Entries[i].Name < idx.Entries[j].Name
++	})
++}
++
++// mergeFileContents performs a line based 3-way merge of ours and theirs,
++// using base as the merge base. The conflict markers are added to the result
++// when the changes of both sides overlap, and the second return value reports
++// whether there were conflicts.
++func mergeFileContents(base, ours, theirs []byte, theirsLabel string) ([]byte, bool) {
++	const (
++		oursSide   = 1
++		theirsSide = 2
++	)
++
++	baseLines := splitLines(base)
++	oursEdits := diffEdits(baseLines, splitLines(ours), oursSide)
++	theirsEdits := diffEdits(baseLines, splitLines(theirs), theirsSide)
++
++	// All the changes of both sides, sorted by their position within the merge
++	// base, so that overlapping changes can be detected.
++	edits := make([]taggedEdit, 0, len(oursEdits)+len(theirsEdits))
++	edits = append(edits, oursEdits...)
++	edits = append(edits, theirsEdits...)
++
++	sort.SliceStable(edits, func(i, j int) bool {
++		if edits[i].start != edits[j].start {
++			return edits[i].start < edits[j].start
++		}
++		return edits[i].side < edits[j].side
++	})
++
++	var (
++		out       []string
++		conflicts bool
++		pos       int
++	)
++
++	for i := 0; i < len(edits); {
++		// Group all the overlapping changes into a single cluster.
++		start, end := edits[i].start, edits[i].end
++		j := i + 1
++		for j < len(edits) && editOverlaps(start, end, edits[j].start, edits[j].end) {
++			if edits[j].end > end {
++				end = edits[j].end
++			}
++			j++
++		}
++
++		cluster := edits[i:j]
++
++		var oursRegion, theirsRegion []string
++		hasOurs, hasTheirs := false, false
++		for _, e := range cluster {
++			if e.side == oursSide {
++				hasOurs = true
++			} else {
++				hasTheirs = true
++			}
++		}
++
++		prefix := baseLines[pos:start]
++		if hasOurs {
++			oursRegion = applyMergeEdits(prefix, baseLines, start, end, cluster, oursSide)
++		}
++		if hasTheirs {
++			theirsRegion = applyMergeEdits(prefix, baseLines, start, end, cluster, theirsSide)
++		}
++
++		switch {
++		case !hasOurs:
++			out = append(out, theirsRegion...)
++		case !hasTheirs:
++			out = append(out, oursRegion...)
++		case equalLines(oursRegion, theirsRegion):
++			out = append(out, oursRegion...)
++		default:
++			conflicts = true
++			out = append(out, conflictBlock(oursRegion, theirsRegion, theirsLabel)...)
++		}
++
++		pos = end
++		i = j
++	}
++
++	out = append(out, baseLines[pos:]...)
++
++	content := []byte(joinLines(out))
++	if !endsWithNewline(base) && !endsWithNewline(ours) && !endsWithNewline(theirs) {
++		// None of the versions ends with a line ending, so the merged result
++		// should not have one either.
++		content = bytes.TrimSuffix(content, []byte("\n"))
++	}
++
++	return content, conflicts
++}
++
++// endsWithNewline reports whether the given content ends with a line ending.
++func endsWithNewline(content []byte) bool {
++	return len(content) == 0 || content[len(content)-1] == '\n'
++}
++
++// applyMergeEdits applies the changes of a single side within the [start, end)
++// range of the merge base to the given prefix of base lines.
++func applyMergeEdits(prefix, base []string, start, end int, edits []taggedEdit, side int) []string {
++	var lines []string
++	total := len(prefix)
++	for _, e := range edits {
++		if e.side == side {
++			total += len(e.lines)
++		}
++	}
++
++	lines = make([]string, 0, total)
++	lines = append(lines, prefix...)
++
++	p := start
++	for _, e := range edits {
++		if e.side != side {
++			continue
++		}
++
++		if e.start > p {
++			lines = append(lines, base[p:e.start]...)
++		}
++
++		lines = append(lines, e.lines...)
++		if e.end > p {
++			p = e.end
++		}
++	}
++
++	if p < end {
++		lines = append(lines, base[p:end]...)
++	}
++
++	return lines
++}
++
++// conflictBlock returns the conflicting region of both sides, delimited by the
++// conflict markers.
++func conflictBlock(ours, theirs []string, theirsLabel string) []string {
++	block := make([]string, 0, len(ours)+len(theirs)+3)
++	block = append(block, conflictStart)
++	block = append(block, ours...)
++	block = append(block, conflictSeparator)
++	block = append(block, theirs...)
++
++	return append(block, conflictEndPrefix+theirsLabel)
++}
++
++// taggedEdit is a change of a set of lines, relative to the merge base, that
++// was made by one of the sides being merged.
++type taggedEdit struct {
++	side       int
++	start, end int
++	lines      []string
++}
++
++// diffEdits computes the set of line changes required to transform the base
++// lines into the side lines.
++func diffEdits(base, side []string, sideID int) []taggedEdit {
++	diffs := diff.Do(joinLines(base), joinLines(side))
++
++	var (
++		edits []taggedEdit
++		cur   *taggedEdit
++		pos   int
++	)
++
++	flush := func() {
++		if cur != nil {
++			edits = append(edits, *cur)
++			cur = nil
++		}
++	}
++
++	for _, d := range diffs {
++		switch d.Type {
++		case diffmatchpatch.DiffEqual:
++			flush()
++			pos += len(splitLines([]byte(d.Text)))
++		case diffmatchpatch.DiffDelete:
++			n := len(splitLines([]byte(d.Text)))
++			if cur == nil {
++				cur = &taggedEdit{side: sideID, start: pos, end: pos}
++			}
++			cur.end += n
++			pos += n
++		case diffmatchpatch.DiffInsert:
++			if cur == nil {
++				cur = &taggedEdit{side: sideID, start: pos, end: pos}
++			}
++			cur.lines = append(cur.lines, splitLines([]byte(d.Text))...)
++		}
++	}
++
++	flush()
++
++	return edits
++}
++
++// editOverlaps reports whether the line changes of both sides, represented by
++// the [aStart, aEnd) and [bStart, bEnd) ranges of the merge base, conflict
++// with each other. As Git does, changes that are not separated by a common
++// unchanged line, including those merely touching each other, are considered
++// to overlap.
++func editOverlaps(aStart, aEnd, bStart, bEnd int) bool {
++	return aStart <= bEnd && bStart <= aEnd
++}
++
++// equalLines reports whether both sets of lines are equal.
++func equalLines(a, b []string) bool {
++	if len(a) != len(b) {
++		return false
++	}
++
++	for i := range a {
++		if a[i] != b[i] {
++			return false
++		}
++	}
++
++	return true
++}
++
++// splitLines splits the given content into lines, discarding the line endings.
++func splitLines(content []byte) []string {
++	if len(content) == 0 {
++		return nil
++	}
++
++	lines := strings.Split(string(content), "\n")
++	if lines[len(lines)-1] == "" {
++		lines = lines[:len(lines)-1]
++	}
++
++	return lines
++}
++
++// joinLines joins the given lines into a single content, terminated by a line
++// ending.
++func joinLines(lines []string) string {
++	if len(lines) == 0 {
++		return ""
++	}
++
++	var b strings.Builder
++	for _, l := range lines {
++		b.WriteString(l)
++		b.WriteString("\n")
++	}
++
++	return b.String()
++}
+diff --git a/worktree_merge_test.go b/worktree_merge_test.go
+new file mode 100644
+index 00000000..1ef1f1b2
+--- /dev/null
++++ b/worktree_merge_test.go
+@@ -0,0 +1,409 @@
++package git
++
++import (
++	"io"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/go-git/go-billy/v6/memfs"
++	"github.com/go-git/go-git/v6/plumbing"
++	"github.com/go-git/go-git/v6/plumbing/object"
++	"github.com/go-git/go-git/v6/storage/memory"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func mergeTestSig() *object.Signature {
++	return &object.Signature{Name: "go-git", Email: "go-git@fake.local", When: time.Now()}
++}
++
++func mergeTestStr(s string) *string { return &s }
++
++// mergeTestCommit writes the given contents into the worktree, removes the
++// files with a nil content, stages them and creates a commit.
++func mergeTestCommit(t *testing.T, wt *Worktree, msg string, files map[string]*string) plumbing.Hash {
++	t.Helper()
++
++	for _, name := range []string{"a.txt", "new.txt", "x"} {
++		if content, ok := files[name]; ok && content != nil {
++			continue
++		}
++
++		_ = wt.Filesystem.Remove(name)
++		_, _ = wt.Remove(name)
++	}
++
++	for name, content := range files {
++		if content == nil {
++			continue
++		}
++
++		f, err := wt.Filesystem.Create(name)
++		require.NoError(t, err)
++		_, err = f.Write([]byte(*content))
++		require.NoError(t, err)
++		require.NoError(t, f.Close())
++
++		_, err = wt.Add(name)
++		require.NoError(t, err)
++	}
++
++	h, err := wt.Commit(msg, &CommitOptions{
++		Author: mergeTestSig(), Committer: mergeTestSig(),
++	})
++	require.NoError(t, err)
++
++	return h
++}
++
++// mergeTestFile returns the content of the worktree file, an empty string is
++// returned when the file does not exist.
++func mergeTestFile(t *testing.T, wt *Worktree, name string) string {
++	t.Helper()
++
++	f, err := wt.Filesystem.Open(name)
++	if err != nil {
++		return ""
++	}
++
++	defer f.Close()
++
++	data, err := io.ReadAll(f)
++	require.NoError(t, err)
++
++	return string(data)
++}
++
++// mergeTestBranch creates a branch at HEAD, commits the given files on it and
++// returns the branch head. The originally checked out branch is left in place.
++func mergeTestBranch(t *testing.T, r *Repository, wt *Worktree, name, msg string, files map[string]*string) plumbing.Hash {
++	t.Helper()
++
++	cur, err := r.Head()
++	require.NoError(t, err)
++
++	require.NoError(t, wt.Checkout(&CheckoutOptions{
++		Branch: plumbing.NewBranchReferenceName(name), Create: true,
++	}))
++	h := mergeTestCommit(t, wt, msg, files)
++	require.NoError(t, wt.Checkout(&CheckoutOptions{Branch: cur.Name()}))
++
++	return h
++}
++
++// mergeTestIndexStages returns the conflict stages of the given path.
++func mergeTestIndexStages(t *testing.T, r *Repository, path string) []int {
++	t.Helper()
++
++	idx, err := r.Storer.Index()
++	require.NoError(t, err)
++
++	var stages []int
++	for _, e := range idx.Entries {
++		if e.Name == path {
++			stages = append(stages, int(e.Stage))
++		}
++	}
++
++	return stages
++}
++
++func TestMergeWorktreeFastForward(t *testing.T) {
++	r, err := Init(memory.NewStorage(), WithWorkTree(memfs.New()))
++	require.NoError(t, err)
++	wt, err := r.Worktree()
++	require.NoError(t, err)
++
++	mergeTestCommit(t, wt, "base", map[string]*string{"a.txt": mergeTestStr("foo\n")})
++	target := mergeTestBranch(t, r, wt, "feature", "next", map[string]*string{"a.txt": mergeTestStr("bar\n")})
++
++	require.NoError(t, wt.Merge(target, &MergeOptions{}))
++
++	head, err := r.Head()
++	require.NoError(t, err)
++	assert.Equal(t, target, head.Hash())
++	assert.Equal(t, "bar\n", mergeTestFile(t, wt, "a.txt"))
++
++	status, err := wt.Status()
++	require.NoError(t, err)
++	assert.True(t, status.IsClean(), status.String())
++}
++
++func TestMergeWorktreeAlreadyUpToDate(t *testing.T) {
++	r, err := Init(memory.NewStorage(), WithWorkTree(memfs.New()))
++	require.NoError(t, err)
++	wt, err := r.Worktree()
++	require.NoError(t, err)
++
++	mergeTestCommit(t, wt, "base", map[string]*string{"a.txt": mergeTestStr("foo\n")})
++	target := mergeTestBranch(t, r, wt, "feature", "next", map[string]*string{"a.txt": mergeTestStr("bar\n")})
++
++	require.NoError(t, wt.Checkout(&CheckoutOptions{
++		Branch: plumbing.NewBranchReferenceName("feature"),
++	}))
++
++	// Merging the branch head is a no-op, as it is already part of the
++	// current history.
++	assert.ErrorIs(t, wt.Merge(target, &MergeOptions{}), NoErrAlreadyUpToDate)
++	assert.ErrorIs(t, wt.Merge(plumbing.ZeroHash, &MergeOptions{}), plumbing.ErrObjectNotFound)
++}
++
++func mergeTestHead(t *testing.T, r *Repository) plumbing.Hash {
++	t.Helper()
++
++	head, err := r.Head()
++	require.NoError(t, err)
++
++	return head.Hash()
++}
++
++func TestMergeWorktreeNonConflicting(t *testing.T) {
++	r, err := Init(memory.NewStorage(), WithWorkTree(memfs.New()))
++	require.NoError(t, err)
++	wt, err := r.Worktree()
++	require.NoError(t, err)
++
++	mergeTestCommit(t, wt, "base", map[string]*string{
++		"a.txt": mergeTestStr("line1\n"),
++		"b.txt": mergeTestStr("a\n"),
++	})
++
++	target := mergeTestBranch(t, r, wt, "feature", "theirs", map[string]*string{
++		"a.txt": mergeTestStr("line1\n"),
++		"b.txt": mergeTestStr("b\n"),
++	})
++	ours := mergeTestCommit(t, wt, "ours", map[string]*string{
++		"a.txt": mergeTestStr("line1\nline2\n"),
++		"c.txt": mergeTestStr("c\n"),
++	})
++
++	require.NoError(t, wt.Merge(target, &MergeOptions{}))
++
++	commit, err := r.CommitObject(mergeTestHead(t, r))
++	require.NoError(t, err)
++	assert.Equal(t, []plumbing.Hash{ours, target}, commit.ParentHashes)
++
++	assert.Equal(t, "b\n", mergeTestFile(t, wt, "b.txt"))
++	assert.Equal(t, "line1\nline2\n", mergeTestFile(t, wt, "a.txt"))
++	assert.Equal(t, "c\n", mergeTestFile(t, wt, "c.txt"))
++
++	status, err := wt.Status()
++	require.NoError(t, err)
++	assert.True(t, status.IsClean(), status.String())
++}
++
++func TestMergeWorktreeSameFileNonOverlapping(t *testing.T) {
++	r, err := Init(memory.NewStorage(), WithWorkTree(memfs.New()))
++	require.NoError(t, err)
++	wt, err := r.Worktree()
++	require.NoError(t, err)
++
++	mergeTestCommit(t, wt, "base", map[string]*string{"a.txt": mergeTestStr("1\n2\n3\n4\n5\n")})
++
++	target := mergeTestBranch(t, r, wt, "feature", "theirs", map[string]*string{
++		"a.txt": mergeTestStr("1\n2\n3\n4\nCHANGED-THEIRS\n"),
++	})
++	mergeTestCommit(t, wt, "ours", map[string]*string{
++		"a.txt": mergeTestStr("1\n2\nCHANGED-OURS\n4\n5\n"),
++	})
++
++	require.NoError(t, wt.Merge(target, &MergeOptions{}))
++	assert.Equal(t, "1\n2\nCHANGED-OURS\n4\nCHANGED-THEIRS\n", mergeTestFile(t, wt, "a.txt"))
++
++	status, err := wt.Status()
++	require.NoError(t, err)
++	assert.True(t, status.IsClean(), status.String())
++}
++
++func TestMergeWorktreeContentConflict(t *testing.T) {
++	r, err := Init(memory.NewStorage(), WithWorkTree(memfs.New()))
++	require.NoError(t, err)
++	wt, err := r.Worktree()
++	require.NoError(t, err)
++
++	mergeTestCommit(t, wt, "base", map[string]*string{"a.txt": mergeTestStr("1\n2\n3\n")})
++
++	target := mergeTestBranch(t, r, wt, "feature", "theirs", map[string]*string{
++		// Non conflicting file, must be merged even when there are conflicts.
++		"a.txt":     mergeTestStr("1\nTHEIRS\n3\n"),
++		"other.txt": mergeTestStr("other\n"),
++	})
++	ours := mergeTestCommit(t, wt, "ours", map[string]*string{
++		"a.txt": mergeTestStr("1\nOURS\n3\n"),
++	})
++
++	err = wt.Merge(target, &MergeOptions{})
++	require.ErrorIs(t, err, ErrMergeConflicts)
++
++	// The conflicts are written into the worktree, using conflict markers.
++	content := mergeTestFile(t, wt, "a.txt")
++	assert.Contains(t, content, "<<<<<<< HEAD")
++	assert.Contains(t, content, "OURS")
++	assert.Contains(t, content, "=======")
++	assert.Contains(t, content, "THEIRS")
++	assert.Contains(t, content, ">>>>>>>")
++
++	// Non conflicting files are still merged.
++	assert.Equal(t, "other\n", mergeTestFile(t, wt, "other.txt"))
++
++	// The merged commit is recorded in .git/MERGE_HEAD.
++	assert.Equal(t, target.String(), mergeTestFile(t, wt, ".git/MERGE_HEAD"))
++
++	// The conflicts are recorded in the index.
++	assert.Equal(t, []int{1, 2, 3}, mergeTestIndexStages(t, r, "a.txt"))
++
++	// Resolving the conflict and committing creates the merge commit.
++	f, err := wt.Filesystem.Create("a.txt")
++	require.NoError(t, err)
++	_, err = f.Write([]byte("1\nRESOLVED\n3\n"))
++	require.NoError(t, err)
++	require.NoError(t, f.Close())
++
++	_, err = wt.Add("a.txt")
++	require.NoError(t, err)
++	assert.Equal(t, []int{0}, mergeTestIndexStages(t, r, "a.txt"))
++
++	h, err := wt.Commit("merge", &CommitOptions{
++		Author: mergeTestSig(), Committer: mergeTestSig(),
++	})
++	require.NoError(t, err)
++
++	commit, err := r.CommitObject(h)
++	require.NoError(t, err)
++	assert.Equal(t, []plumbing.Hash{ours, target}, commit.ParentHashes)
++
++	// MERGE_HEAD is removed after the merge commit is created.
++	_, err = wt.Filesystem.Open(".git/MERGE_HEAD")
++	assert.True(t, os.IsNotExist(err))
++
++	status, err := wt.Status()
++	require.NoError(t, err)
++	assert.True(t, status.IsClean(), status.String())
++}
++
++func TestMergeWorktreeRepeatedLinesConflict(t *testing.T) {
++	r, err := Init(memory.NewStorage(), WithWorkTree(memfs.New()))
++	require.NoError(t, err)
++	wt, err := r.Worktree()
++	require.NoError(t, err)
++
++	mergeTestCommit(t, wt, "base", map[string]*string{"a.txt": mergeTestStr("a\na\na\n")})
++
++	target := mergeTestBranch(t, r, wt, "feature", "theirs", map[string]*string{
++		"a.txt": mergeTestStr("a\nTHEIRS\na\n"),
++	})
++	mergeTestCommit(t, wt, "ours", map[string]*string{
++		"a.txt": mergeTestStr("a\nOURS\na\n"),
++	})
++
++	err = wt.Merge(target, &MergeOptions{})
++	require.ErrorIs(t, err, ErrMergeConflicts)
++
++	content := mergeTestFile(t, wt, "a.txt")
++	assert.Contains(t, content, "<<<<<<< HEAD")
++	assert.Contains(t, content, "OURS")
++	assert.Contains(t, content, "=======")
++	assert.Contains(t, content, "THEIRS")
++	assert.Contains(t, content, ">>>>>>>")
++}
++
++func TestMergeWorktreeDeleteModifyConflict(t *testing.T) {
++	r, err := Init(memory.NewStorage(), WithWorkTree(memfs.New()))
++	require.NoError(t, err)
++	wt, err := r.Worktree()
++	require.NoError(t, err)
++
++	mergeTestCommit(t, wt, "base", map[string]*string{"a.txt": mergeTestStr("1\n")})
++
++	// Theirs deletes the file, whilst ours modifies it.
++	target := mergeTestBranch(t, r, wt, "feature", "theirs-deletes", map[string]*string{"a.txt": nil})
++	mergeTestCommit(t, wt, "ours-modifies", map[string]*string{"a.txt": mergeTestStr("2\n")})
++
++	err = wt.Merge(target, &MergeOptions{})
++	require.ErrorIs(t, err, ErrMergeConflicts)
++
++	// Only the stages with a version of the file are recorded, as theirs
++	// deleted it.
++	assert.Equal(t, []int{1, 2}, mergeTestIndexStages(t, r, "a.txt"))
++
++	// Our version is kept in the worktree.
++	assert.Equal(t, "2\n", mergeTestFile(t, wt, "a.txt"))
++}
++
++func TestMergeWorktreeAddAddConflict(t *testing.T) {
++	r, err := Init(memory.NewStorage(), WithWorkTree(memfs.New()))
++	require.NoError(t, err)
++	wt, err := r.Worktree()
++	require.NoError(t, err)
++
++	mergeTestCommit(t, wt, "base", map[string]*string{"seed.txt": mergeTestStr("x\n")})
++
++	target := mergeTestBranch(t, r, wt, "feature", "theirs-adds", map[string]*string{"new.txt": mergeTestStr("theirs\n")})
++	mergeTestCommit(t, wt, "ours-adds", map[string]*string{"new.txt": mergeTestStr("ours\n")})
++
++	err = wt.Merge(target, &MergeOptions{})
++	require.ErrorIs(t, err, ErrMergeConflicts)
++
++	// There is no common ancestor for the file, so there is no stage 1.
++	assert.Equal(t, []int{2, 3}, mergeTestIndexStages(t, r, "new.txt"))
++	assert.Contains(t, mergeTestFile(t, wt, "new.txt"), "<<<<<<< HEAD")
++}
++
++func TestMergeWorktreeFileDirConflict(t *testing.T) {
++	r, err := Init(memory.NewStorage(), WithWorkTree(memfs.New()))
++	require.NoError(t, err)
++	wt, err := r.Worktree()
++	require.NoError(t, err)
++
++	mergeTestCommit(t, wt, "base", map[string]*string{"seed.txt": mergeTestStr("x\n")})
++
++	// Theirs adds a file, whilst ours adds a directory with the same name.
++	target := mergeTestBranch(t, r, wt, "feature", "theirs-file", map[string]*string{"x": mergeTestStr("file\n")})
++	mergeTestCommit(t, wt, "ours-dir", map[string]*string{"x/inner.txt": mergeTestStr("inner\n")})
++
++	err = wt.Merge(target, &MergeOptions{})
++	require.ErrorIs(t, err, ErrMergeConflicts)
++
++	assert.NotEmpty(t, mergeTestIndexStages(t, r, "x"))
++}
++
++func TestMergeWorktreeUncommittedChanges(t *testing.T) {
++	r, err := Init(memory.NewStorage(), WithWorkTree(memfs.New()))
++	require.NoError(t, err)
++	wt, err := r.Worktree()
++	require.NoError(t, err)
++
++	mergeTestCommit(t, wt, "base", map[string]*string{"a.txt": mergeTestStr("1\n")})
++	target := mergeTestBranch(t, r, wt, "feature", "theirs", map[string]*string{"b.txt": mergeTestStr("2\n")})
++
++	f, err := wt.Filesystem.Create("a.txt")
++	require.NoError(t, err)
++	_, err = f.Write([]byte("uncommitted"))
++	require.NoError(t, err)
++	require.NoError(t, f.Close())
++
++	err = wt.Merge(target, &MergeOptions{})
++	require.ErrorIs(t, err, ErrUncommittedChanges)
++}
++
++func TestMergeWorktreeMergeHeadOnWorktreeFilesystem(t *testing.T) {
++	dir := t.TempDir()
++
++	r, err := PlainInit(dir, false)
++	require.NoError(t, err)
++	wt, err := r.Worktree()
++	require.NoError(t, err)
++
++	mergeTestCommit(t, wt, "base", map[string]*string{"a.txt": mergeTestStr("1\n")})
++	target := mergeTestBranch(t, r, wt, "feature", "theirs", map[string]*string{"a.txt": mergeTestStr("theirs\n")})
++	mergeTestCommit(t, wt, "ours", map[string]*string{"a.txt": mergeTestStr("ours\n")})
++
++	err = wt.Merge(target, &MergeOptions{})
++	require.ErrorIs(t, err, ErrMergeConflicts)
++
++	data, err := os.ReadFile(filepath.Join(dir, ".git", "MERGE_HEAD"))
++	require.NoError(t, err)
++	assert.Equal(t, target.String(), string(data))
++}
+diff --git a/worktree_status.go b/worktree_status.go
+index 296530e1..c8bdfa1a 100644
+--- a/worktree_status.go
++++ b/worktree_status.go
+@@ -462,7 +462,7 @@ func (w *Worktree) AddGlob(pattern string) error {
+ // the file added is different from the index.
+ // if s status is nil will skip the status check and update the index anyway
+ func (w *Worktree) doAddFile(idx *index.Index, s Status, path string, ignorePattern []gitignore.Pattern) (added bool, h plumbing.Hash, err error) {
+-	if s != nil && s.File(path).Worktree == Unmodified {
++	if s != nil && s.File(path).Worktree == Unmodified && !hasConflictStages(idx, path) {
+ 		return false, h, nil
+ 	}
+ 	if len(ignorePattern) > 0 {
+@@ -576,9 +576,43 @@ func (w *Worktree) addOrUpdateFileToIndex(idx *index.Index, filename string, h p
+ 		return w.doAddFileToIndex(idx, filename, h)
+ 	}
+ 
++	// Staging a file with conflict stages resolves the conflict, as the
++	// conflict stages are replaced by the single merged entry.
++	resolveConflictStages(idx, e)
++
+ 	return w.doUpdateFileToIndex(e, filename, h)
+ }
+ 
++// hasConflictStages reports whether the index has conflict stage entries
++// (1, 2 and 3) for the given path.
++func hasConflictStages(idx *index.Index, path string) bool {
++	path = filepath.ToSlash(path)
++	for _, e := range idx.Entries {
++		if e.Name == path && e.Stage != 0 {
++			return true
++		}
++	}
++
++	return false
++}
++
++// resolveConflictStages removes the conflict stages (1, 2 and 3) of the file
++// represented by the given entry, keeping the entry as the only stage 0 entry
++// of the path.
++func resolveConflictStages(idx *index.Index, e *index.Entry) {
++	entries := idx.Entries[:0]
++	for _, cur := range idx.Entries {
++		if cur.Name == e.Name && cur.Stage != 0 && cur != e {
++			continue
++		}
++
++		entries = append(entries, cur)
++	}
++
++	idx.Entries = entries
++	e.Stage = 0
++}
++
+ func (w *Worktree) doAddFileToIndex(idx *index.Index, filename string, h plumbing.Hash) error {
+ 	return w.doUpdateFileToIndex(idx.Add(filename), filename, h)
+ }
+@@ -684,11 +718,14 @@ func (w *Worktree) doRemoveFile(idx *index.Index, path string) (plumbing.Hash, e
+ }
+ 
+ func (w *Worktree) deleteFromIndex(idx *index.Index, path string) (plumbing.Hash, error) {
+-	e, err := idx.Remove(path)
++	e, err := idx.Entry(path)
+ 	if err != nil {
+ 		return plumbing.ZeroHash, err
+ 	}
+ 
++	// All the conflict stages of the path are removed as well.
++	removeIndexEntries(idx, path)
++
+ 	return e.Hash, nil
+ }
+ 

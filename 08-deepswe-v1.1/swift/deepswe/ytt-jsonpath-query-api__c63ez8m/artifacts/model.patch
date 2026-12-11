@@ -1,0 +1,1774 @@
+diff --git a/pkg/orderedmap/jsonpath.go b/pkg/orderedmap/jsonpath.go
+new file mode 100644
+index 0000000..2d81644
+--- /dev/null
++++ b/pkg/orderedmap/jsonpath.go
+@@ -0,0 +1,1264 @@
++// Copyright 2024 The Carvel Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package orderedmap
++
++import (
++	"fmt"
++	"reflect"
++	"sort"
++	"strconv"
++	"strings"
++)
++
++// SyntaxError describes a malformed JSONPath expression.
++type SyntaxError struct {
++	// Message describes the nature of the problem.
++	Message string
++	// Position is the byte offset (within the expression) at which the
++	// problem was detected.
++	Position int
++}
++
++var _ error = &SyntaxError{}
++
++// Error renders this SyntaxError as a message, including where it occurred.
++func (e *SyntaxError) Error() string {
++	return fmt.Sprintf("syntax error at position %d: %s", e.Position, e.Message)
++}
++
++// Query evaluates the JSONPath expression "path" over "doc", returning each
++// value selected by that expression (in the order in which it is selected).
++//
++// Supported syntax includes child names ("$.a", "$['a']"), indices ("$[0]",
++// "$[-1]"), unions ("$['a','b']", "$[1,2]"), wildcards ("$.*", "$[*]"),
++// recursive descent ("$..a", "$..*"), filters ("$.items[?(@.a=='b')]"),
++// logical filters ("$.items[?(@.a=='b' && @.c)]"), and lengths ("$.items.length()").
++//
++// The returned slice is empty (never nil) when the expression selects nothing;
++// a *SyntaxError is returned when "path" is not a valid expression. Selecting
++// from a value of an incompatible type (e.g. an index over a map) selects
++// nothing rather than reporting an error.
++func Query(doc interface{}, path string) ([]interface{}, error) {
++	selectors, err := parseJSONPath(path)
++	if err != nil {
++		return nil, err
++	}
++
++	results := evalJSONPathSelectors(selectors, doc)
++	if results == nil {
++		results = []interface{}{}
++	}
++	return results, nil
++}
++
++// QueryOne evaluates the JSONPath expression "path" over "doc", returning the
++// first value selected by that expression. When the expression selects nothing,
++// the returned value is nil and "found" is false. A *SyntaxError is returned
++// when "path" is not a valid expression.
++func QueryOne(doc interface{}, path string) (interface{}, bool, error) {
++	results, err := Query(doc, path)
++	if err != nil {
++		return nil, false, err
++	}
++	if len(results) == 0 {
++		return nil, false, nil
++	}
++	return results[0], true, nil
++}
++
++// jsonPathSelector selects zero or more values from a given value.
++type jsonPathSelector interface {
++	// selectFrom appends the values selected from "val" to "results".
++	selectFrom(val interface{}, results []interface{}) []interface{}
++}
++
++func evalJSONPathSelectors(selectors []jsonPathSelector, doc interface{}) []interface{} {
++	current := []interface{}{doc}
++
++	for _, selector := range selectors {
++		next := []interface{}{}
++		for _, val := range current {
++			next = selector.selectFrom(val, next)
++		}
++		current = next
++	}
++	return current
++}
++
++// unionItem is a single entry within a union of names and/or indices
++// (e.g. the 'b' within "$['a','b']").
++type unionItem struct {
++	name    string
++	index   int
++	isIndex bool
++}
++
++func unionItemName(name string) unionItem { return unionItem{name: name} }
++func unionItemIndex(index int) unionItem  { return unionItem{index: index, isIndex: true} }
++
++// childSelector selects children by name and/or index
++// (e.g. ".a", "[0]", "['a','b']", "[1,2]").
++type childSelector struct {
++	items []unionItem
++}
++
++func (s childSelector) selectFrom(val interface{}, results []interface{}) []interface{} {
++	for _, item := range s.items {
++		if item.isIndex {
++			if list, ok := asJSONList(val); ok {
++				if index, ok := resolveJSONIndex(item.index, len(list)); ok {
++					results = append(results, list[index])
++				}
++			}
++			continue
++		}
++
++		if child, ok := jsonMapValue(val, item.name); ok {
++			results = append(results, child)
++		}
++	}
++	return results
++}
++
++// wildcardSelector selects all children of a value (e.g. ".*", "[*]").
++type wildcardSelector struct{}
++
++func (wildcardSelector) selectFrom(val interface{}, results []interface{}) []interface{} {
++	return append(results, jsonChildren(val)...)
++}
++
++// allSelector selects the value itself (i.e. the target of "$..*").
++type allSelector struct{}
++
++func (allSelector) selectFrom(val interface{}, results []interface{}) []interface{} {
++	return append(results, val)
++}
++
++// lengthSelector selects the length of a value (e.g. "length()").
++type lengthSelector struct{}
++
++func (lengthSelector) selectFrom(val interface{}, results []interface{}) []interface{} {
++	if length, ok := jsonLengthOf(val); ok {
++		return append(results, length)
++	}
++	return results
++}
++
++// scriptSelector selects the item found an offset from the end of a list
++// (e.g. "[(@.length-1)]").
++type scriptSelector struct {
++	offset int
++}
++
++func (s scriptSelector) selectFrom(val interface{}, results []interface{}) []interface{} {
++	if list, ok := asJSONList(val); ok {
++		index := len(list) - s.offset
++		if index >= 0 && index < len(list) {
++			return append(results, list[index])
++		}
++	}
++	return results
++}
++
++// recursiveSelector applies a selector to a value and to all of that value's
++// descendants (e.g. "$..a").
++type recursiveSelector struct {
++	target jsonPathSelector
++}
++
++func (s recursiveSelector) selectFrom(val interface{}, results []interface{}) []interface{} {
++	for _, node := range flattenJSONNode(val, nil) {
++		results = s.target.selectFrom(node, results)
++	}
++	return results
++}
++
++// filterSelector selects the children of a value that satisfy an expression
++// (e.g. "[?(@.a=='b')]").
++type filterSelector struct {
++	expr jsonFilterExpr
++}
++
++func (s filterSelector) selectFrom(val interface{}, results []interface{}) []interface{} {
++	for _, child := range jsonChildren(val) {
++		if s.expr.eval(child) {
++			results = append(results, child)
++		}
++	}
++	return results
++}
++
++// flattenJSONNode appends "val" and each of its descendants (depth first) to "results".
++func flattenJSONNode(val interface{}, results []interface{}) []interface{} {
++	results = append(results, val)
++	for _, child := range jsonChildren(val) {
++		results = flattenJSONNode(child, results)
++	}
++	return results
++}
++
++// jsonFilterExpr evaluates to true/false for a given value (i.e. "@").
++type jsonFilterExpr interface {
++	eval(val interface{}) bool
++}
++
++// jsonFilterAnd is true when both of its operands are true.
++type jsonFilterAnd struct {
++	left, right jsonFilterExpr
++}
++
++func (e jsonFilterAnd) eval(val interface{}) bool {
++	return e.left.eval(val) && e.right.eval(val)
++}
++
++// jsonFilterOr is true when either of its operands is true.
++type jsonFilterOr struct {
++	left, right jsonFilterExpr
++}
++
++func (e jsonFilterOr) eval(val interface{}) bool {
++	return e.left.eval(val) || e.right.eval(val)
++}
++
++// jsonFilterNot inverts its operand.
++type jsonFilterNot struct {
++	expr jsonFilterExpr
++}
++
++func (e jsonFilterNot) eval(val interface{}) bool {
++	return !e.expr.eval(val)
++}
++
++// jsonFilterOperand yields a value to be compared within a filter expression.
++type jsonFilterOperand interface {
++	value(val interface{}) (interface{}, bool)
++}
++
++// jsonFilterStep is one step within a filter's path (i.e. the "b" within "@.a.b").
++type jsonFilterStep struct {
++	name    string
++	index   int
++	isIndex bool
++}
++
++// jsonFilterPathOperand is a value described relative to the current value (i.e. "@").
++type jsonFilterPathOperand struct {
++	steps    []jsonFilterStep
++	isLength bool
++}
++
++func (o jsonFilterPathOperand) value(val interface{}) (interface{}, bool) {
++	current := val
++
++	for _, step := range o.steps {
++		if step.isIndex {
++			list, ok := asJSONList(current)
++			if !ok {
++				return nil, false
++			}
++			index, ok := resolveJSONIndex(step.index, len(list))
++			if !ok {
++				return nil, false
++			}
++			current = list[index]
++			continue
++		}
++
++		child, ok := jsonMapValue(current, step.name)
++		if !ok {
++			return nil, false
++		}
++		current = child
++	}
++
++	if o.isLength {
++		length, ok := jsonLengthOf(current)
++		if !ok {
++			return nil, false
++		}
++		return length, true
++	}
++
++	return current, true
++}
++
++// jsonFilterLiteralOperand is a literal value (e.g. 1, 'a', true, null).
++type jsonFilterLiteralOperand struct {
++	val interface{}
++}
++
++func (o jsonFilterLiteralOperand) value(interface{}) (interface{}, bool) {
++	return o.val, true
++}
++
++// jsonFilterExists selects values for which its operand is truthy.
++type jsonFilterExists struct {
++	operand jsonFilterOperand
++}
++
++func (e jsonFilterExists) eval(val interface{}) bool {
++	resolved, ok := e.operand.value(val)
++	if !ok {
++		return false
++	}
++	return jsonTruthy(resolved)
++}
++
++// jsonFilterComparison compares two operands using a given operator.
++type jsonFilterComparison struct {
++	left, right jsonFilterOperand
++	op          string
++}
++
++func (e jsonFilterComparison) eval(val interface{}) bool {
++	left, ok := e.left.value(val)
++	if !ok {
++		return false
++	}
++	right, ok := e.right.value(val)
++	if !ok {
++		return false
++	}
++	return jsonCompareValues(e.op, left, right)
++}
++
++// parseJSONPath parses "path" into the selectors it describes.
++func parseJSONPath(path string) ([]jsonPathSelector, error) {
++	parser := &jsonPathParser{path: path}
++	return parser.parse()
++}
++
++type jsonPathParser struct {
++	path string
++	pos  int
++}
++
++func (p *jsonPathParser) parse() ([]jsonPathSelector, error) {
++	if !p.accept('$') {
++		return nil, p.errorf("expected path to begin with '$'")
++	}
++
++	var selectors []jsonPathSelector
++	for p.pos < len(p.path) {
++		var (
++			selector jsonPathSelector
++			err      error
++		)
++
++		switch p.path[p.pos] {
++		case '.':
++			if p.pos+1 < len(p.path) && p.path[p.pos+1] == '.' {
++				p.pos += 2
++				selector, err = p.parseRecursiveSelector()
++			} else {
++				p.pos++
++				selector, err = p.parseDotSelector()
++			}
++		case '[':
++			p.pos++
++			selector, err = p.parseBracketSelector()
++		default:
++			return nil, p.errorf("expected '.' or '[' but found %q", p.path[p.pos])
++		}
++
++		if err != nil {
++			return nil, err
++		}
++		selectors = append(selectors, selector)
++	}
++	return selectors, nil
++}
++
++// parseDotSelector parses a child, wildcard, or function (i.e. ".a", ".*", ".length()").
++func (p *jsonPathParser) parseDotSelector() (jsonPathSelector, error) {
++	if p.accept('*') {
++		return wildcardSelector{}, nil
++	}
++
++	name, err := p.parseIdentifier()
++	if err != nil {
++		return nil, err
++	}
++	return p.parseNameSelector(name)
++}
++
++// parseRecursiveSelector parses the target of a recursive descent (i.e. "$..a", "$..*", "$..['a']").
++func (p *jsonPathParser) parseRecursiveSelector() (jsonPathSelector, error) {
++	if p.accept('*') {
++		return recursiveSelector{target: allSelector{}}, nil
++	}
++
++	if p.pos < len(p.path) && p.path[p.pos] == '[' {
++		p.pos++
++		target, err := p.parseBracketSelector()
++		if err != nil {
++			return nil, err
++		}
++		return recursiveSelector{target: target}, nil
++	}
++
++	name, err := p.parseIdentifier()
++	if err != nil {
++		return nil, err
++	}
++	target, err := p.parseNameSelector(name)
++	if err != nil {
++		return nil, err
++	}
++	return recursiveSelector{target: target}, nil
++}
++
++// parseNameSelector completes the interpretation of a name (i.e. "a" or "length()").
++func (p *jsonPathParser) parseNameSelector(name string) (jsonPathSelector, error) {
++	if p.pos+1 < len(p.path) && p.path[p.pos] == '(' && p.path[p.pos+1] == ')' {
++		if name != "length" {
++			return nil, p.errorf("unsupported function %q", name)
++		}
++		p.pos += 2
++		return lengthSelector{}, nil
++	}
++
++	if p.accept('(') {
++		return nil, p.errorf("unsupported function %q", name)
++	}
++
++	return childSelector{items: []unionItem{unionItemName(name)}}, nil
++}
++
++// parseBracketSelector parses a selector enclosed in brackets
++// (e.g. "[0]", "['a','b']", "[*]", "[?(...)]", "[(...)]").
++func (p *jsonPathParser) parseBracketSelector() (jsonPathSelector, error) {
++	p.skipWhitespace()
++	if p.pos >= len(p.path) {
++		return nil, p.errorf("unexpected end of path")
++	}
++
++	switch ch := p.path[p.pos]; {
++	case ch == '?':
++		p.pos++
++		return p.parseFilterSelector()
++	case ch == '(':
++		p.pos++
++		return p.parseScriptSelector()
++	case ch == '*':
++		p.pos++
++		p.skipWhitespace()
++		if !p.accept(']') {
++			return nil, p.errorf("expected ']'")
++		}
++		return wildcardSelector{}, nil
++	case ch == '\'' || ch == '"' || ch == '-' || ch == '+' || isJSONDigit(ch):
++		return p.parseBracketUnion()
++	default:
++		return nil, p.errorf("expected a name, index, '*', '?', or '(' but found %q", ch)
++	}
++}
++
++// parseBracketUnion parses one or more comma separated names and/or indices.
++func (p *jsonPathParser) parseBracketUnion() (jsonPathSelector, error) {
++	var items []unionItem
++
++	for {
++		p.skipWhitespace()
++		if p.pos >= len(p.path) {
++			return nil, p.errorf("unexpected end of path")
++		}
++
++		switch ch := p.path[p.pos]; {
++		case ch == '\'' || ch == '"':
++			name, err := p.parseQuotedString()
++			if err != nil {
++				return nil, err
++			}
++			items = append(items, unionItemName(name))
++		case ch == '-' || ch == '+' || isJSONDigit(ch):
++			index, err := p.parseInt(true)
++			if err != nil {
++				return nil, err
++			}
++			items = append(items, unionItemIndex(index))
++		default:
++			return nil, p.errorf("expected a name or index but found %q", ch)
++		}
++
++		p.skipWhitespace()
++		if !p.accept(',') {
++			break
++		}
++	}
++
++	p.skipWhitespace()
++	if !p.accept(']') {
++		return nil, p.errorf("expected ']'")
++	}
++	return childSelector{items: items}, nil
++}
++
++// parseFilterSelector parses a filter expression (i.e. "?(@.a=='b')").
++func (p *jsonPathParser) parseFilterSelector() (jsonPathSelector, error) {
++	if !p.accept('(') {
++		return nil, p.errorf("expected '(' after '?'")
++	}
++
++	expr, err := p.parseFilterExpr()
++	if err != nil {
++		return nil, err
++	}
++
++	p.skipWhitespace()
++	if !p.accept(')') {
++		return nil, p.errorf("expected ')' to close filter expression")
++	}
++	p.skipWhitespace()
++	if !p.accept(']') {
++		return nil, p.errorf("expected ']'")
++	}
++	return filterSelector{expr: expr}, nil
++}
++
++// parseScriptSelector parses a script expression (i.e. "(@.length-1)").
++func (p *jsonPathParser) parseScriptSelector() (jsonPathSelector, error) {
++	p.skipWhitespace()
++	if !p.accept('@') {
++		return nil, p.errorf("expected '@' within script expression")
++	}
++	p.skipWhitespace()
++	if !p.accept('.') {
++		return nil, p.errorf("expected '.' within script expression")
++	}
++
++	if err := p.acceptScriptFunction(); err != nil {
++		return nil, err
++	}
++
++	offset := 0
++	for {
++		p.skipWhitespace()
++		if !p.accept('-') {
++			break
++		}
++		p.skipWhitespace()
++
++		amount, err := p.parseInt(false)
++		if err != nil {
++			return nil, err
++		}
++		offset += amount
++	}
++
++	p.skipWhitespace()
++	if !p.accept(')') {
++		return nil, p.errorf("expected ')' to close script expression")
++	}
++	p.skipWhitespace()
++	if !p.accept(']') {
++		return nil, p.errorf("expected ']'")
++	}
++	return scriptSelector{offset: offset}, nil
++}
++
++// acceptScriptFunction consumes the "length" function within a script expression.
++// Note: unlike other names, "length" is followed by an offset (e.g. "length-1")
++// and is thus not parsed as a generic identifier.
++func (p *jsonPathParser) acceptScriptFunction() error {
++	const name = "length"
++	if !strings.HasPrefix(p.path[p.pos:], name) {
++		return p.errorf("expected 'length' within script expression")
++	}
++
++	end := p.pos + len(name)
++	if end < len(p.path) && isJSONIdentifierChar(p.path[end]) && p.path[end] != '-' {
++		return p.errorf("expected 'length' within script expression")
++	}
++	p.pos = end
++	return nil
++}
++
++func (p *jsonPathParser) parseFilterExpr() (jsonFilterExpr, error) {
++	return p.parseFilterOrExpr()
++}
++
++func (p *jsonPathParser) parseFilterOrExpr() (jsonFilterExpr, error) {
++	left, err := p.parseFilterAndExpr()
++	if err != nil {
++		return nil, err
++	}
++
++	for {
++		p.skipWhitespace()
++		if !strings.HasPrefix(p.path[p.pos:], "||") {
++			return left, nil
++		}
++		p.pos += 2
++
++		right, err := p.parseFilterAndExpr()
++		if err != nil {
++			return nil, err
++		}
++		left = jsonFilterOr{left: left, right: right}
++	}
++}
++
++func (p *jsonPathParser) parseFilterAndExpr() (jsonFilterExpr, error) {
++	left, err := p.parseFilterUnaryExpr()
++	if err != nil {
++		return nil, err
++	}
++
++	for {
++		p.skipWhitespace()
++		if !strings.HasPrefix(p.path[p.pos:], "&&") {
++			return left, nil
++		}
++		p.pos += 2
++
++		right, err := p.parseFilterUnaryExpr()
++		if err != nil {
++			return nil, err
++		}
++		left = jsonFilterAnd{left: left, right: right}
++	}
++}
++
++func (p *jsonPathParser) parseFilterUnaryExpr() (jsonFilterExpr, error) {
++	p.skipWhitespace()
++	if p.accept('!') {
++		expr, err := p.parseFilterUnaryExpr()
++		if err != nil {
++			return nil, err
++		}
++		return jsonFilterNot{expr: expr}, nil
++	}
++	return p.parseFilterPrimaryExpr()
++}
++
++func (p *jsonPathParser) parseFilterPrimaryExpr() (jsonFilterExpr, error) {
++	p.skipWhitespace()
++	if p.pos >= len(p.path) {
++		return nil, p.errorf("unexpected end of filter expression")
++	}
++
++	if p.accept('(') {
++		expr, err := p.parseFilterExpr()
++		if err != nil {
++			return nil, err
++		}
++		p.skipWhitespace()
++		if !p.accept(')') {
++			return nil, p.errorf("expected ')'")
++		}
++		return expr, nil
++	}
++
++	left, err := p.parseFilterOperand()
++	if err != nil {
++		return nil, err
++	}
++
++	p.skipWhitespace()
++	op, found, err := p.parseFilterComparisonOp()
++	if err != nil {
++		return nil, err
++	}
++	if !found {
++		return jsonFilterExists{operand: left}, nil
++	}
++
++	right, err := p.parseFilterOperand()
++	if err != nil {
++		return nil, err
++	}
++	return jsonFilterComparison{left: left, op: op, right: right}, nil
++}
++
++func (p *jsonPathParser) parseFilterComparisonOp() (string, bool, error) {
++	rest := p.path[p.pos:]
++
++	for _, op := range []string{"==", "!=", "<=", ">=", "<", ">"} {
++		if strings.HasPrefix(rest, op) {
++			p.pos += len(op)
++			return op, true, nil
++		}
++	}
++
++	if strings.HasPrefix(rest, "=") {
++		return "", false, p.errorf("expected '==' but found '='")
++	}
++	return "", false, nil
++}
++
++func (p *jsonPathParser) parseFilterOperand() (jsonFilterOperand, error) {
++	p.skipWhitespace()
++	if p.pos >= len(p.path) {
++		return nil, p.errorf("unexpected end of filter expression")
++	}
++
++	switch ch := p.path[p.pos]; {
++	case ch == '@':
++		p.pos++
++		steps, isLength, err := p.parseFilterPath()
++		if err != nil {
++			return nil, err
++		}
++		return jsonFilterPathOperand{steps: steps, isLength: isLength}, nil
++
++	case ch == '\'' || ch == '"':
++		str, err := p.parseQuotedString()
++		if err != nil {
++			return nil, err
++		}
++		return jsonFilterLiteralOperand{val: str}, nil
++
++	case ch == '-' || ch == '+' || isJSONDigit(ch):
++		num, err := p.parseJSONNumber()
++		if err != nil {
++			return nil, err
++		}
++		return jsonFilterLiteralOperand{val: num}, nil
++
++	case p.acceptJSONKeyword("true"):
++		return jsonFilterLiteralOperand{val: true}, nil
++
++	case p.acceptJSONKeyword("false"):
++		return jsonFilterLiteralOperand{val: false}, nil
++
++	case p.acceptJSONKeyword("null"):
++		return jsonFilterLiteralOperand{val: nil}, nil
++
++	case p.acceptJSONKeyword("length"):
++		if !p.acceptOpenParen() {
++			return nil, p.errorf("expected '()' after 'length'")
++		}
++		return jsonFilterPathOperand{isLength: true}, nil
++
++	default:
++		return nil, p.errorf("expected a value but found %q", ch)
++	}
++}
++
++// parseFilterPath parses the remainder of a filter's path (i.e. ".a.b[0]")
++// reporting whether it ends with a call to "length()".
++func (p *jsonPathParser) parseFilterPath() ([]jsonFilterStep, bool, error) {
++	var steps []jsonFilterStep
++	isLength := false
++
++	for p.pos < len(p.path) {
++		switch p.path[p.pos] {
++		case '.':
++			p.pos++
++			name, err := p.parseIdentifier()
++			if err != nil {
++				return nil, false, err
++			}
++			if name == "length" && p.pos+1 < len(p.path) && p.path[p.pos] == '(' && p.path[p.pos+1] == ')' {
++				p.pos += 2
++				isLength = true
++				continue
++			}
++			steps = append(steps, jsonFilterStep{name: name})
++
++		case '[':
++			p.pos++
++			p.skipWhitespace()
++			if p.pos >= len(p.path) {
++				return nil, false, p.errorf("unexpected end of path")
++			}
++
++			switch ch := p.path[p.pos]; {
++			case ch == '\'' || ch == '"':
++				name, err := p.parseQuotedString()
++				if err != nil {
++					return nil, false, err
++				}
++				steps = append(steps, jsonFilterStep{name: name})
++			case ch == '-' || ch == '+' || isJSONDigit(ch):
++				index, err := p.parseInt(true)
++				if err != nil {
++					return nil, false, err
++				}
++				steps = append(steps, jsonFilterStep{index: index, isIndex: true})
++			default:
++				return nil, false, p.errorf("expected a name or index but found %q", ch)
++			}
++
++			p.skipWhitespace()
++			if !p.accept(']') {
++				return nil, false, p.errorf("expected ']'")
++			}
++
++		default:
++			return steps, isLength, nil
++		}
++	}
++	return steps, isLength, nil
++}
++
++func (p *jsonPathParser) parseIdentifier() (string, error) {
++	start := p.pos
++	for p.pos < len(p.path) && isJSONIdentifierChar(p.path[p.pos]) {
++		p.pos++
++	}
++
++	if p.pos == start {
++		if p.pos >= len(p.path) {
++			return "", p.errorf("expected a name")
++		}
++		return "", p.errorf("expected a name but found %q", p.path[p.pos])
++	}
++	return p.path[start:p.pos], nil
++}
++
++// parseQuotedString parses a single (or double) quoted string, honoring escape sequences.
++func (p *jsonPathParser) parseQuotedString() (string, error) {
++	quote := p.path[p.pos]
++	p.pos++
++
++	var result strings.Builder
++	for p.pos < len(p.path) {
++		switch ch := p.path[p.pos]; ch {
++		case '\\':
++			p.pos++
++			if p.pos >= len(p.path) {
++				return "", p.errorf("unexpected end of string")
++			}
++
++			switch escaped := p.path[p.pos]; escaped {
++			case 'n':
++				result.WriteByte('\n')
++			case 't':
++				result.WriteByte('\t')
++			case 'r':
++				result.WriteByte('\r')
++			case 'b':
++				result.WriteByte('\b')
++			case 'f':
++				result.WriteByte('\f')
++			case 'u':
++				if p.pos+4 >= len(p.path) {
++					return "", p.errorf("expected four hexadecimal digits after '\\u'")
++				}
++				code, err := strconv.ParseUint(p.path[p.pos+1:p.pos+5], 16, 32)
++				if err != nil {
++					return "", p.errorf("expected four hexadecimal digits after '\\u'")
++				}
++				result.WriteRune(rune(code))
++				p.pos += 4
++			default:
++				result.WriteByte(escaped)
++			}
++			p.pos++
++
++		case quote:
++			p.pos++
++			return result.String(), nil
++
++		default:
++			result.WriteByte(ch)
++			p.pos++
++		}
++	}
++	return "", p.errorf("unterminated string")
++}
++
++// parseInt parses an integer, optionally prefixed with a sign.
++func (p *jsonPathParser) parseInt(allowSign bool) (int, error) {
++	start := p.pos
++	if allowSign && p.pos < len(p.path) && (p.path[p.pos] == '-' || p.path[p.pos] == '+') {
++		p.pos++
++	}
++
++	digits := p.pos
++	for p.pos < len(p.path) && isJSONDigit(p.path[p.pos]) {
++		p.pos++
++	}
++	if p.pos == digits {
++		if p.pos >= len(p.path) {
++			return 0, p.errorf("expected a number")
++		}
++		return 0, p.errorf("expected a number but found %q", p.path[p.pos])
++	}
++
++	text := p.path[start:p.pos]
++	num, err := strconv.Atoi(text)
++	if err != nil {
++		return 0, p.errorf("invalid number %q", text)
++	}
++	return num, nil
++}
++
++// parseJSONNumber parses a number, returning an int64 (or float64 when it has
++// a fractional part or exponent).
++func (p *jsonPathParser) parseJSONNumber() (interface{}, error) {
++	start := p.pos
++	if p.pos < len(p.path) && (p.path[p.pos] == '-' || p.path[p.pos] == '+') {
++		p.pos++
++	}
++
++	isFloat := false
++	for p.pos < len(p.path) && isJSONDigit(p.path[p.pos]) {
++		p.pos++
++	}
++
++	if p.pos < len(p.path) && p.path[p.pos] == '.' {
++		isFloat = true
++		p.pos++
++		for p.pos < len(p.path) && isJSONDigit(p.path[p.pos]) {
++			p.pos++
++		}
++	}
++
++	if p.pos < len(p.path) && (p.path[p.pos] == 'e' || p.path[p.pos] == 'E') {
++		isFloat = true
++		p.pos++
++		if p.pos < len(p.path) && (p.path[p.pos] == '-' || p.path[p.pos] == '+') {
++			p.pos++
++		}
++		for p.pos < len(p.path) && isJSONDigit(p.path[p.pos]) {
++			p.pos++
++		}
++	}
++
++	text := p.path[start:p.pos]
++	if text == "" || text == "-" || text == "+" || text == "." || text == "-." || text == "+." {
++		if p.pos >= len(p.path) {
++			return nil, p.errorf("unexpected end of path")
++		}
++		return nil, p.errorf("expected a number but found %q", p.path[p.pos])
++	}
++
++	if !isFloat {
++		if num, err := strconv.ParseInt(text, 10, 64); err == nil {
++			return num, nil
++		}
++	}
++
++	num, err := strconv.ParseFloat(text, 64)
++	if err != nil {
++		return nil, p.errorf("invalid number %q", text)
++	}
++	return num, nil
++}
++
++// acceptOpenParen consumes an empty pair of parentheses (i.e. "()").
++func (p *jsonPathParser) acceptOpenParen() bool {
++	if !p.accept('(') {
++		return false
++	}
++	if !p.accept(')') {
++		return false
++	}
++	return true
++}
++
++func (p *jsonPathParser) accept(ch byte) bool {
++	if p.pos < len(p.path) && p.path[p.pos] == ch {
++		p.pos++
++		return true
++	}
++	return false
++}
++
++// acceptJSONKeyword consumes "keyword" only when it is not part of a larger name.
++func (p *jsonPathParser) acceptJSONKeyword(keyword string) bool {
++	if !strings.HasPrefix(p.path[p.pos:], keyword) {
++		return false
++	}
++
++	end := p.pos + len(keyword)
++	if end < len(p.path) && isJSONIdentifierChar(p.path[end]) {
++		return false
++	}
++	p.pos = end
++	return true
++}
++
++func (p *jsonPathParser) skipWhitespace() {
++	for p.pos < len(p.path) {
++		switch p.path[p.pos] {
++		case ' ', '\t', '\n', '\r':
++			p.pos++
++		default:
++			return
++		}
++	}
++}
++
++func (p *jsonPathParser) errorf(format string, args ...interface{}) error {
++	return &SyntaxError{Message: fmt.Sprintf(format, args...), Position: p.pos}
++}
++
++func resolveJSONIndex(index, length int) (int, bool) {
++	if index < 0 {
++		index += length
++	}
++	if index < 0 || index >= length {
++		return 0, false
++	}
++	return index, true
++}
++
++func isJSONDigit(ch byte) bool { return ch >= '0' && ch <= '9' }
++
++func isJSONIdentifierChar(ch byte) bool {
++	switch {
++	case ch >= 'a' && ch <= 'z', ch >= 'A' && ch <= 'Z', isJSONDigit(ch), ch == '_', ch == '-':
++		return true
++	}
++	// allow multi-byte (i.e. non-ASCII) characters within names
++	return ch >= 0x80
++}
++
++// asJSONList returns the items held by "val" when "val" is a list.
++func asJSONList(val interface{}) ([]interface{}, bool) {
++	if list, ok := val.([]interface{}); ok {
++		return list, true
++	}
++	if val == nil {
++		return nil, false
++	}
++
++	rv := reflect.ValueOf(val)
++	switch rv.Kind() {
++	case reflect.Slice, reflect.Array:
++		items := make([]interface{}, rv.Len())
++		for i := 0; i < rv.Len(); i++ {
++			items[i] = rv.Index(i).Interface()
++		}
++		return items, true
++	}
++	return nil, false
++}
++
++// jsonMapValue returns the value stored under "name" when "val" is a map that has that name.
++func jsonMapValue(val interface{}, name string) (interface{}, bool) {
++	switch typed := val.(type) {
++	case *Map:
++		return typed.Get(name)
++	case map[string]interface{}:
++		child, ok := typed[name]
++		return child, ok
++	case map[interface{}]interface{}:
++		child, ok := typed[name]
++		return child, ok
++	}
++
++	rv := reflect.ValueOf(val)
++	if rv.Kind() == reflect.Map && rv.Type().Key().Kind() == reflect.String {
++		key := reflect.ValueOf(name)
++		if key.Type() != rv.Type().Key() {
++			key = key.Convert(rv.Type().Key())
++		}
++		if child := rv.MapIndex(key); child.IsValid() {
++			return child.Interface(), true
++		}
++	}
++	return nil, false
++}
++
++// jsonChildren returns the values held by "val" (in order) when "val" is a map or list.
++func jsonChildren(val interface{}) []interface{} {
++	switch typed := val.(type) {
++	case *Map:
++		var result []interface{}
++		typed.Iterate(func(_, child interface{}) {
++			result = append(result, child)
++		})
++		return result
++
++	case []interface{}:
++		return typed
++
++	case map[string]interface{}:
++		names := make([]string, 0, len(typed))
++		for name := range typed {
++			names = append(names, name)
++		}
++		sort.Strings(names)
++
++		result := make([]interface{}, 0, len(names))
++		for _, name := range names {
++			result = append(result, typed[name])
++		}
++		return result
++
++	case map[interface{}]interface{}:
++		keys := make([]interface{}, 0, len(typed))
++		for key := range typed {
++			keys = append(keys, key)
++		}
++		keys = Conversion{}.sortedMapKeys(keys)
++
++		result := make([]interface{}, 0, len(keys))
++		for _, key := range keys {
++			result = append(result, typed[key])
++		}
++		return result
++	}
++
++	if list, ok := asJSONList(val); ok {
++		return list
++	}
++
++	rv := reflect.ValueOf(val)
++	if rv.Kind() == reflect.Map {
++		var keys []interface{}
++		for _, key := range rv.MapKeys() {
++			keys = append(keys, key.Interface())
++		}
++		keys = Conversion{}.sortedMapKeys(keys)
++
++		result := make([]interface{}, 0, len(keys))
++		for _, key := range keys {
++			result = append(result, rv.MapIndex(reflect.ValueOf(key)).Interface())
++		}
++		return result
++	}
++	return nil
++}
++
++// jsonLengthOf returns the length of "val" when it is a list, map, or string.
++func jsonLengthOf(val interface{}) (int, bool) {
++	switch typed := val.(type) {
++	case string:
++		return len(typed), true
++	case *Map:
++		return typed.Len(), true
++	}
++
++	if list, ok := asJSONList(val); ok {
++		return len(list), true
++	}
++
++	rv := reflect.ValueOf(val)
++	if rv.Kind() == reflect.Map {
++		return rv.Len(), true
++	}
++	return 0, false
++}
++
++// jsonTruthy reports whether "val" is considered truthy (nil, false, 0, "",
++// empty lists, and empty maps are falsy).
++func jsonTruthy(val interface{}) bool {
++	switch typed := val.(type) {
++	case nil:
++		return false
++	case bool:
++		return typed
++	case string:
++		return typed != ""
++	case *Map:
++		return typed.Len() > 0
++	}
++
++	if num, ok := jsonNumberValue(val); ok {
++		return num != 0
++	}
++
++	if list, ok := asJSONList(val); ok {
++		return len(list) > 0
++	}
++
++	rv := reflect.ValueOf(val)
++	switch rv.Kind() {
++	case reflect.Slice, reflect.Array, reflect.Map:
++		return rv.Len() > 0
++	}
++	return true
++}
++
++// jsonNumberValue returns "val" as a float64 when "val" is a number.
++func jsonNumberValue(val interface{}) (float64, bool) {
++	switch typed := val.(type) {
++	case float64:
++		return typed, true
++	case float32:
++		return float64(typed), true
++	case int:
++		return float64(typed), true
++	case int64:
++		return float64(typed), true
++	}
++
++	rv := reflect.ValueOf(val)
++	switch rv.Kind() {
++	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
++		return float64(rv.Int()), true
++	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
++		return float64(rv.Uint()), true
++	case reflect.Float32, reflect.Float64:
++		return rv.Float(), true
++	}
++	return 0, false
++}
++
++func jsonEqualValues(left, right interface{}) bool {
++	if left == nil || right == nil {
++		return left == nil && right == nil
++	}
++
++	if leftNum, ok := jsonNumberValue(left); ok {
++		rightNum, ok := jsonNumberValue(right)
++		return ok && leftNum == rightNum
++	}
++
++	switch typedLeft := left.(type) {
++	case string:
++		typedRight, ok := right.(string)
++		return ok && typedLeft == typedRight
++	case bool:
++		typedRight, ok := right.(bool)
++		return ok && typedLeft == typedRight
++	}
++	return reflect.DeepEqual(left, right)
++}
++
++func jsonCompareValues(op string, left, right interface{}) bool {
++	switch op {
++	case "==":
++		return jsonEqualValues(left, right)
++	case "!=":
++		return !jsonEqualValues(left, right)
++	}
++
++	if leftNum, ok := jsonNumberValue(left); ok {
++		if rightNum, ok := jsonNumberValue(right); ok {
++			return jsonCompareNumbers(op, leftNum, rightNum)
++		}
++	}
++
++	leftStr, leftOK := left.(string)
++	rightStr, rightOK := right.(string)
++	if leftOK && rightOK {
++		return jsonCompareStrings(op, leftStr, rightStr)
++	}
++	return false
++}
++
++func jsonCompareNumbers(op string, left, right float64) bool {
++	switch op {
++	case "<":
++		return left < right
++	case ">":
++		return left > right
++	case "<=":
++		return left <= right
++	case ">=":
++		return left >= right
++	}
++	return false
++}
++
++func jsonCompareStrings(op string, left, right string) bool {
++	switch op {
++	case "<":
++		return left < right
++	case ">":
++		return left > right
++	case "<=":
++		return left <= right
++	case ">=":
++		return left >= right
++	}
++	return false
++}
+diff --git a/pkg/orderedmap/jsonpath_test.go b/pkg/orderedmap/jsonpath_test.go
+new file mode 100644
+index 0000000..8a6e8da
+--- /dev/null
++++ b/pkg/orderedmap/jsonpath_test.go
+@@ -0,0 +1,353 @@
++// Copyright 2024 The Carvel Authors.
++// SPDX-License-Identifier: Apache-2.0
++package orderedmap_test
++
++import (
++	"testing"
++
++	"carvel.dev/ytt/pkg/orderedmap"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// jsonPathTestDoc builds a document (using ordered maps to keep order deterministic)
++func jsonPathTestDoc() interface{} {
++	firstBook := orderedmap.NewMapWithItems([]orderedmap.MapItem{
++		{Key: "title", Value: "Sayings"},
++		{Key: "price", Value: int64(5)},
++		{Key: "category", Value: "reference"},
++		{Key: "isbn", Value: nil},
++	})
++	secondBook := orderedmap.NewMapWithItems([]orderedmap.MapItem{
++		{Key: "title", Value: "Sword"},
++		{Key: "price", Value: int64(15)},
++		{Key: "category", Value: "fiction"},
++	})
++	thirdBook := orderedmap.NewMapWithItems([]orderedmap.MapItem{
++		{Key: "title", Value: "Moby"},
++		{Key: "price", Value: float64(8.99)},
++		{Key: "category", Value: "fiction"},
++		{Key: "in-stock", Value: true},
++		{Key: "_tags_1", Value: []interface{}{"a", "b"}},
++	})
++
++	bicycle := orderedmap.NewMapWithItems([]orderedmap.MapItem{
++		{Key: "color", Value: "red"},
++		{Key: "price", Value: int64(399)},
++	})
++	store := orderedmap.NewMapWithItems([]orderedmap.MapItem{
++		{Key: "book", Value: []interface{}{firstBook, secondBook, thirdBook}},
++		{Key: "bicycle", Value: bicycle},
++	})
++
++	return orderedmap.NewMapWithItems([]orderedmap.MapItem{
++		{Key: "my-key", Value: "dashed"},
++		{Key: "store", Value: store},
++		{Key: "expensive", Value: int64(10)},
++	})
++}
++
++func TestJSONPathQueryBehaviors(t *testing.T) {
++	doc := jsonPathTestDoc()
++
++	for _, testcase := range []struct {
++		name string
++		path string
++		want []interface{}
++	}{
++		{
++			name: "root",
++			path: "$",
++			want: []interface{}{doc},
++		},
++		{
++			name: "root is a list",
++			path: "$[1]",
++			want: []interface{}{},
++		},
++		{
++			name: "dot notation",
++			path: "$.my-key",
++			want: []interface{}{"dashed"},
++		},
++		{
++			name: "dot notation with underscore and digits",
++			path: "$.store.book[2]._tags_1[1]",
++			want: []interface{}{"b"},
++		},
++		{
++			name: "nested dot notation",
++			path: "$.store.bicycle.color",
++			want: []interface{}{"red"},
++		},
++		{
++			name: "single quoted bracket notation",
++			path: "$['store']['bicycle']['color']",
++			want: []interface{}{"red"},
++		},
++		{
++			name: "double quoted bracket notation",
++			path: `$["store"]["bicycle"]["color"]`,
++			want: []interface{}{"red"},
++		},
++		{
++			name: "bracket notation with escape",
++			path: `$['store']["book"][0]['title']`,
++			want: []interface{}{"Sayings"},
++		},
++		{
++			name: "index",
++			path: "$.store.book[1].title",
++			want: []interface{}{"Sword"},
++		},
++		{
++			name: "negative index",
++			path: "$.store.book[-1].title",
++			want: []interface{}{"Moby"},
++		},
++		{
++			name: "index out of range",
++			path: "$.store.book[3]",
++			want: []interface{}{},
++		},
++		{
++			name: "negative index out of range",
++			path: "$.store.book[-4]",
++			want: []interface{}{},
++		},
++		{
++			name: "wildcard",
++			path: "$.store.book[*].title",
++			want: []interface{}{"Sayings", "Sword", "Moby"},
++		},
++		{
++			name: "wildcard on map",
++			path: "$.store.bicycle.*",
++			want: []interface{}{"red", int64(399)},
++		},
++		{
++			name: "union of names",
++			path: "$.store.book[0]['title','price']",
++			want: []interface{}{"Sayings", int64(5)},
++		},
++		{
++			name: "union of names is in order given",
++			path: "$.store.book[0]['price','title']",
++			want: []interface{}{int64(5), "Sayings"},
++		},
++		{
++			name: "union of indices is in order given",
++			path: "$.store.book[2,0].title",
++			want: []interface{}{"Moby", "Sayings"},
++		},
++		{
++			name: "recursive descent",
++			path: "$..title",
++			want: []interface{}{"Sayings", "Sword", "Moby"},
++		},
++		{
++			name: "recursive descent over a list",
++			path: "$.store.book[*]..price",
++			want: []interface{}{int64(5), int64(15), float64(8.99)},
++		},
++		{
++			name: "recursive descent wildcard includes root",
++			path: "$..color",
++			want: []interface{}{"red"},
++		},
++		{
++			name: "recursive descent union",
++			path: "$.store.bicycle..['color','nope']",
++			want: []interface{}{"red"},
++		},
++		{
++			name: "filter equality",
++			path: "$.store.book[?(@.category=='fiction')].title",
++			want: []interface{}{"Sword", "Moby"},
++		},
++		{
++			name: "filter inequality",
++			path: "$.store.book[?(@.category!='fiction')].title",
++			want: []interface{}{"Sayings"},
++		},
++		{
++			name: "filter comparison",
++			path: "$.store.book[?(@.price>=8.99)].title",
++			want: []interface{}{"Sword", "Moby"},
++		},
++		{
++			name: "filter less than",
++			path: "$.store.book[?(@.price<10)].title",
++			want: []interface{}{"Sayings", "Moby"},
++		},
++		{
++			name: "filter on boolean",
++			path: "$.store.book[?(@.in-stock==true)].title",
++			want: []interface{}{"Moby"},
++		},
++		{
++			name: "filter on null",
++			path: "$.store.book[?(@.isbn==null)].title",
++			want: []interface{}{"Sayings"},
++		},
++		{
++			name: "filter existence (truthiness)",
++			path: "$.store.book[?(@.in_stock_nope)]",
++			want: []interface{}{},
++		},
++		{
++			name: "filter existence",
++			path: "$.store.book[?(@.in-stock)].title",
++			want: []interface{}{"Moby"},
++		},
++		{
++			name: "filter over multi-level path",
++			path: "$.store.book[?(@._tags_1[0]=='a')].title",
++			want: []interface{}{"Moby"},
++		},
++		{
++			name: "filter with and",
++			path: "$.store.book[?(@.category=='fiction' && @.price>10)].title",
++			want: []interface{}{"Sword"},
++		},
++		{
++			name: "filter with or",
++			path: "$.store.book[?(@.price<6 || @.price>14)].title",
++			want: []interface{}{"Sayings", "Sword"},
++		},
++		{
++			name: "filter precedence (and binds tighter)",
++			path: "$.store.book[?(@.price<6 || @.category=='fiction' && @.price>10)].title",
++			want: []interface{}{"Sayings", "Sword"},
++		},
++		{
++			name: "filter on root children",
++			path: "$[?(@.price)]",
++			want: []interface{}{},
++		},
++		{
++			name: "length of a list",
++			path: "$.store.book.length()",
++			want: []interface{}{3},
++		},
++		{
++			name: "length of a map",
++			path: "$.store.bicycle.length()",
++			want: []interface{}{2},
++		},
++		{
++			name: "length of a string",
++			path: "$.my-key.length()",
++			want: []interface{}{6},
++		},
++		{
++			name: "length within a filter",
++			path: "$.store.book[?(@._tags_1.length()==2)].title",
++			want: []interface{}{"Moby"},
++		},
++		{
++			name: "script from end of list",
++			path: "$.store.book[(@.length-1)].title",
++			want: []interface{}{"Moby"},
++		},
++		{
++			name: "script from end of list with whitespace",
++			path: "$.store.book[(@.length - 2)].title",
++			want: []interface{}{"Sword"},
++		},
++		{
++			name: "script out of range",
++			path: "$.store.book[(@.length-4)]",
++			want: []interface{}{},
++		},
++		{
++			name: "index over a map",
++			path: "$.store[0]",
++			want: []interface{}{},
++		},
++		{
++			name: "name over a list",
++			path: "$.store.book.color",
++			want: []interface{}{},
++		},
++		{
++			name: "name over a scalar",
++			path: "$.expensive.color",
++			want: []interface{}{},
++		},
++		{
++			name: "missing name",
++			path: "$.store.nope",
++			want: []interface{}{},
++		},
++	} {
++		t.Run(testcase.name, func(t *testing.T) {
++			results, err := orderedmap.Query(doc, testcase.path)
++			require.NoError(t, err)
++			assert.Equal(t, testcase.want, results)
++			assert.NotNil(t, results)
++		})
++	}
++}
++
++func TestJSONPathQueryOne(t *testing.T) {
++	doc := jsonPathTestDoc()
++
++	for _, testcase := range []struct {
++		name   string
++		path   string
++		want   interface{}
++		wantOK bool
++	}{
++		{name: "first of many", path: "$..title", want: "Sayings", wantOK: true},
++		{name: "single", path: "$.expensive", want: int64(10), wantOK: true},
++		{name: "nil value", path: "$.store.book[0].isbn", want: nil, wantOK: true},
++		{name: "none", path: "$.nope", want: nil, wantOK: false},
++	} {
++		t.Run(testcase.name, func(t *testing.T) {
++			got, ok, err := orderedmap.QueryOne(doc, testcase.path)
++			require.NoError(t, err)
++			assert.Equal(t, testcase.wantOK, ok)
++			assert.Equal(t, testcase.want, got)
++		})
++	}
++}
++
++func TestJSONPathQueryUnorderedMaps(t *testing.T) {
++	doc := map[string]interface{}{
++		"items": []interface{}{
++			map[string]interface{}{"name": "a", "n": 1},
++			map[string]interface{}{"name": "b", "n": 2},
++		},
++	}
++
++	results, err := orderedmap.Query(doc, "$.items[?(@.n>1)].name")
++	require.NoError(t, err)
++	assert.Equal(t, []interface{}{"b"}, results)
++}
++
++func TestJSONPathSyntaxErrorReporting(t *testing.T) {
++	for _, path := range []string{
++		"", "a", "$.", "$..", "$[", "$[]", "$['a", "$[0", "$.*[", "$[?(@.n=1)]", "$[?()]", "$.foo bar",
++	} {
++		_, err := orderedmap.Query(nil, path)
++		require.Error(t, err, path)
++
++		var syntaxErr *orderedmap.SyntaxError
++		require.ErrorAs(t, err, &syntaxErr, path)
++		assert.NotEmpty(t, syntaxErr.Message)
++		assert.GreaterOrEqual(t, syntaxErr.Position, 0)
++		assert.Equal(t, "syntax error at position "+itoa(syntaxErr.Position)+": "+syntaxErr.Message, syntaxErr.Error())
++	}
++}
++
++func itoa(num int) string {
++	if num == 0 {
++		return "0"
++	}
++	var digits []byte
++	for ; num > 0; num /= 10 {
++		digits = append([]byte{byte('0' + num%10)}, digits...)
++	}
++	return string(digits)
++}
+diff --git a/pkg/yamltemplate/filetests/ytt-library/jsonpath.tpltest b/pkg/yamltemplate/filetests/ytt-library/jsonpath.tpltest
+new file mode 100644
+index 0000000..d1ebdbf
+--- /dev/null
++++ b/pkg/yamltemplate/filetests/ytt-library/jsonpath.tpltest
+@@ -0,0 +1,33 @@
++#@ load("@ytt:jsonpath", "jsonpath")
++
++#@ doc = {"store": {"book": [{"title": "Sayings", "price": 5}, {"title": "Sword", "price": 15, "tags": ["a"]}], "bicycle": {"color": "red"}}, "expensive": 10}
++
++query: #@ jsonpath.query(doc, "$.store.book[*].title")
++filtered: #@ jsonpath.query(doc, "$.store.book[?(@.price > 10)].title")
++union: #@ jsonpath.query(doc, "$.store.book[0]['title','price']")
++last: #@ jsonpath.query(doc, "$.store.book[(@.length-1)].title")
++length: #@ jsonpath.query(doc, "$.store.book.length()")
++recursive: #@ jsonpath.query(doc, "$..color")
++one: #@ jsonpath.query_one(doc, "$.store.book[0].title")
++one_missing: #@ jsonpath.query_one(doc, "$.nope")
++query_missing: #@ jsonpath.query(doc, "$.nope")
++
+++++
++
++query:
++- Sayings
++- Sword
++filtered:
++- Sword
++union:
++- Sayings
++- 5
++last:
++- Sword
++length:
++- 2
++recursive:
++- red
++one: Sayings
++one_missing: null
++query_missing: []
+diff --git a/pkg/yttlibrary/all.go b/pkg/yttlibrary/all.go
+index 905b65c..9813e07 100644
+--- a/pkg/yttlibrary/all.go
++++ b/pkg/yttlibrary/all.go
+@@ -59,6 +59,9 @@ func NewAPI(
+ 		"url":    URLAPI,
+ 		"ip":     IPAPI,
+ 
++		// Querying
++		"jsonpath": JSONPathAPI,
++
+ 		// Templating
+ 		"template": NewTemplateModule(replaceNodeFunc).AsModule(),
+ 		"data":     dataMod.AsModule(),
+diff --git a/pkg/yttlibrary/jsonpath.go b/pkg/yttlibrary/jsonpath.go
+new file mode 100644
+index 0000000..660114b
+--- /dev/null
++++ b/pkg/yttlibrary/jsonpath.go
+@@ -0,0 +1,86 @@
++// Copyright 2024 The Carvel Authors.
++// SPDX-License-Identifier: Apache-2.0
++
++package yttlibrary
++
++import (
++	"fmt"
++
++	"carvel.dev/ytt/pkg/orderedmap"
++	"carvel.dev/ytt/pkg/template/core"
++	"github.com/k14s/starlark-go/starlark"
++	"github.com/k14s/starlark-go/starlarkstruct"
++)
++
++var (
++	// JSONPathAPI contains the definition of the @ytt:jsonpath module
++	JSONPathAPI = starlark.StringDict{
++		"jsonpath": &starlarkstruct.Module{
++			Name: "jsonpath",
++			Members: starlark.StringDict{
++				"query":     starlark.NewBuiltin("jsonpath.query", core.ErrWrapper(jsonpathModule{}.Query)),
++				"query_one": starlark.NewBuiltin("jsonpath.query_one", core.ErrWrapper(jsonpathModule{}.QueryOne)),
++			},
++		},
++	}
++)
++
++type jsonpathModule struct{}
++
++// Query is a core.StarlarkFunc that returns a list of all values within the
++// given document that are selected by the given JSONPath expression.
++func (b jsonpathModule) Query(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, _ []starlark.Tuple) (starlark.Value, error) {
++	doc, path, err := b.docAndPath(args)
++	if err != nil {
++		return starlark.None, err
++	}
++
++	results, err := orderedmap.Query(doc, path)
++	if err != nil {
++		return starlark.None, err
++	}
++
++	values := make([]starlark.Value, 0, len(results))
++	for _, result := range results {
++		values = append(values, core.NewGoValue(result).AsStarlarkValue())
++	}
++	return starlark.NewList(values), nil
++}
++
++// QueryOne is a core.StarlarkFunc that returns the first value within the given
++// document that is selected by the given JSONPath expression (or None when
++// nothing is selected).
++func (b jsonpathModule) QueryOne(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, _ []starlark.Tuple) (starlark.Value, error) {
++	doc, path, err := b.docAndPath(args)
++	if err != nil {
++		return starlark.None, err
++	}
++
++	result, found, err := orderedmap.QueryOne(doc, path)
++	if err != nil {
++		return starlark.None, err
++	}
++	if !found {
++		return starlark.None, nil
++	}
++	return core.NewGoValue(result).AsStarlarkValue(), nil
++}
++
++// docAndPath converts the (doc, path) arguments given to this module from
++// Starlark values into their Go counterparts.
++func (b jsonpathModule) docAndPath(args starlark.Tuple) (interface{}, string, error) {
++	if args.Len() != 2 {
++		return nil, "", fmt.Errorf("expected exactly two arguments")
++	}
++
++	doc, err := core.NewStarlarkValue(args.Index(0)).AsGoValue()
++	if err != nil {
++		return nil, "", err
++	}
++
++	path, err := core.NewStarlarkValue(args.Index(1)).AsString()
++	if err != nil {
++		return nil, "", err
++	}
++	return doc, path, nil
++}

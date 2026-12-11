@@ -1,0 +1,1501 @@
+diff --git a/HISTORY.rst b/HISTORY.rst
+index a8507dc..33c55d6 100644
+--- a/HISTORY.rst
++++ b/HISTORY.rst
+@@ -2,6 +2,15 @@
+ History
+ =======
+ 
++0.7.1 (unreleased)
++-------------------
++
++* Added the dataset.features configuration (include, exclude, drop_constant and drop_duplicate)
++* The selected raw feature schema is persisted in model_results/feature_schema.joblib and described in description.json
++* evaluate, predict and the /predict endpoint now validate and apply the persisted feature schema before using the model
++* The ONNX export derives the model input width from description.json
++
++
+ 0.4.0 (2021-06-22)
+ -------------------
+ 
+diff --git a/docs/README.rst b/docs/README.rst
+index 2e6da79..e3ddb29 100644
+--- a/docs/README.rst
++++ b/docs/README.rst
+@@ -289,6 +289,16 @@ Run this command in terminal to fit/train a model, where you provide the **path
+     Furthermore, a description can be found in the description.json file inside the model_results folder.
+     """
+ 
++.. note::
++    While fitting, igel also persists the selected raw feature schema in the
++    ``feature_schema.joblib`` file of the model_results folder and records it in
++    ``description.json`` (``feature_schema_path``, ``input_features``,
++    ``dropped_features`` and ``duplicate_feature_aliases``). The evaluation, the
++    prediction and the ``/predict`` REST endpoint all load and apply this schema
++    before the model is used. Extra columns are ignored, missing features raise
++    an error and duplicated columns can be replaced by any of their recorded
++    aliases as long as they hold the same values.
++
+ - Demo:
+ 
+ .. image:: ../assets/igel-fit.gif
+@@ -522,6 +532,12 @@ Here is an overview of all supported configurations (for now):
+             shuffle: true   # [bool] -> whether to shuffle the data before/while splitting
+             stratify: None  # [list, None] -> If not None, data is split in a stratified fashion, using this as the class labels.
+ 
++        features: # raw feature selection options (optional)
++            include:  # [str, list] -> column names used as model inputs (in this exact order). if not provided, every column but the target(s) is used
++            exclude:  # [str, list] -> column names removed from the model inputs
++            drop_constant: false  # [bool] -> drop columns holding a single distinct value from the model inputs
++            drop_duplicate: false  # [bool] -> keep the first column of a group of duplicated columns and record the other ones as its aliases
++
+         preprocess: # preprocessing options
+             missing_values: mean    # [str] -> other possible values: [drop, median, most_frequent, constant] check the docs for more
+             encoding:
+diff --git a/igel/__init__.py b/igel/__init__.py
+index 6f463a1..91a2f73 100644
+--- a/igel/__init__.py
++++ b/igel/__init__.py
+@@ -5,6 +5,7 @@ try:
+ except ImportError:  # pragma: no cover
+     from importlib_metadata import PackageNotFoundError, version
+ 
++from .features import FeatureSchema, FeatureSchemaError
+ from .igel import Igel, metrics_dict, models_dict
+ 
+ try:
+diff --git a/igel/configs.py b/igel/configs.py
+index e4b3eb8..cd7fcae 100644
+--- a/igel/configs.py
++++ b/igel/configs.py
+@@ -13,6 +13,8 @@ configs = {
+     "results_path": res_path,
+     "default_model_path": res_path / Constants.model_file,
+     "default_onnx_model_path": res_path / Constants.onnx_model_file,
++    "feature_schema_file": Constants.feature_schema_file,
++    "default_feature_schema_path": res_path / Constants.feature_schema_file,
+     "description_file": res_path / Constants.description_file,
+     "evaluation_file": res_path / Constants.evaluation_file,
+     "prediction_file": res_path / Constants.prediction_file,
+diff --git a/igel/constants.py b/igel/constants.py
+index d0d4af7..0164634 100644
+--- a/igel/constants.py
++++ b/igel/constants.py
+@@ -1,6 +1,7 @@
+ class Constants:
+     model_results_path = "IGEL_MODEL_RESULTS_PATH"
+     model_file = "model.joblib"
++    feature_schema_file = "feature_schema.joblib"
+     onnx_model_file = "model.onnx"
+     description_file = "description.json"
+     prediction_file = "predictions.csv"
+diff --git a/igel/features.py b/igel/features.py
+new file mode 100644
+index 0000000..8ce10b1
+--- /dev/null
++++ b/igel/features.py
+@@ -0,0 +1,459 @@
++"""Raw feature schema handling.
++
++This module implements the ``dataset.features`` configuration of igel.
++It is able to
++
++* build a raw feature schema out of a dataset + the user configuration
++  (``include``, ``exclude``, ``drop_constant`` and ``drop_duplicate``),
++* persist that schema (``feature_schema.joblib``) while fitting a model,
++* validate/apply the persisted schema before using a pre-fitted model
++  (evaluate, predict and the ``/predict`` REST endpoint).
++
++Every error raised here derives from :class:`FeatureSchemaError` (which is a
++``ValueError``), so it can be mapped onto an HTTP 400 response by the
++REST server.
++"""
++
++import logging
++from pathlib import Path
++
++import joblib
++import numpy as np
++import pandas as pd
++
++logger = logging.getLogger(__name__)
++
++# options supported by the "dataset.features" configuration
++INCLUDE = "include"
++EXCLUDE = "exclude"
++DROP_CONSTANT = "drop_constant"
++DROP_DUPLICATE = "drop_duplicate"
++
++supported_features_props = (INCLUDE, EXCLUDE, DROP_CONSTANT, DROP_DUPLICATE)
++
++
++class FeatureSchemaError(ValueError):
++    """Raised when a feature schema is invalid (configuration or data)."""
++
++
++def _to_bool(value, option: str) -> bool:
++    """be tolerant with the way booleans are written in yaml/json files"""
++    if value is None:
++        return False
++    if isinstance(value, bool):
++        return value
++    if isinstance(value, (int, float)):
++        return bool(value)
++    if isinstance(value, str):
++        cleaned = value.strip().lower()
++        if cleaned in ("true", "yes", "y", "1", "on"):
++            return True
++        if cleaned in ("false", "no", "n", "0", "off", ""):
++            return False
++    raise FeatureSchemaError(
++        f"'dataset.features.{option}' must be a boolean "
++        f"but got: {value!r}"
++    )
++
++
++def _as_feature_names(value, option: str) -> list:
++    """
++    normalize the ``include``/``exclude`` option of the features config.
++
++    A single column name and a list of column names are both supported.
++    """
++    if value is None:
++        return []
++
++    if isinstance(value, str):
++        candidates = [value]
++    elif isinstance(value, (list, tuple, set)):
++        candidates = list(value)
++    else:
++        raise FeatureSchemaError(
++            f"'dataset.features.{option}' must be a column name or a list "
++            f"of column names but got: {type(value).__name__}"
++        )
++
++    names = []
++    for candidate in candidates:
++        if not isinstance(candidate, str):
++            raise FeatureSchemaError(
++                f"'dataset.features.{option}' entries must be non-empty "
++                f"column names but got: {candidate!r}"
++            )
++        if not candidate.strip():
++            raise FeatureSchemaError(
++                f"'dataset.features.{option}' entries cannot be empty "
++                f"column names"
++            )
++        names.append(candidate)
++
++    duplicated = sorted({name for name in names if names.count(name) > 1})
++    if duplicated:
++        raise FeatureSchemaError(
++            f"'dataset.features.{option}' contains duplicated column "
++            f"name(s): {duplicated}"
++        )
++    return names
++
++
++def _normalize_features_props(features_props) -> dict:
++    """convert the user provided features configuration to a clean dict"""
++    if features_props is None:
++        features_props = {}
++    # a list of columns is a shortcut for "include"
++    elif isinstance(features_props, (list, tuple, set)):
++        features_props = {INCLUDE: list(features_props)}
++
++    if not isinstance(features_props, dict):
++        raise FeatureSchemaError(
++            f"'dataset.features' must be a mapping supporting the options "
++            f"{list(supported_features_props)} but got: "
++            f"{type(features_props).__name__}"
++        )
++
++    for key in features_props.keys():
++        if key not in supported_features_props:
++            logger.warning(
++                f"ignoring the unsupported 'dataset.features' option: {key}"
++            )
++    return {
++        INCLUDE: _as_feature_names(features_props.get(INCLUDE), INCLUDE),
++        EXCLUDE: _as_feature_names(features_props.get(EXCLUDE), EXCLUDE),
++        DROP_CONSTANT: _to_bool(
++            features_props.get(DROP_CONSTANT), DROP_CONSTANT
++        ),
++        DROP_DUPLICATE: _to_bool(
++            features_props.get(DROP_DUPLICATE), DROP_DUPLICATE
++        ),
++    }
++
++
++def _is_constant(series) -> bool:
++    """a column is constant if it contains at most one distinct value"""
++    try:
++        return series.nunique(dropna=False) <= 1
++    except Exception:  # pragma: no cover - exotic dtypes
++        values = list(series.tolist())
++        return len(set(values)) <= 1
++
++
++def _rowwise_equal(left, right) -> bool:
++    """check whether two columns carry the same values row by row"""
++    left_values = np.asarray(left.tolist(), dtype=object)
++    right_values = np.asarray(right.tolist(), dtype=object)
++    if left_values.shape != right_values.shape:
++        return False
++    if left_values.shape[0] == 0:
++        return True
++    equal = np.zeros(left_values.shape[0], dtype=bool)
++    for idx in range(left_values.shape[0]):
++        left_value = left_values[idx]
++        right_value = right_values[idx]
++        if left_value is None and right_value is None:
++            equal[idx] = True
++            continue
++        try:
++            if pd.isna(left_value) and pd.isna(right_value):
++                equal[idx] = True
++                continue
++            if pd.isna(left_value) or pd.isna(right_value):
++                equal[idx] = False
++                continue
++            equal[idx] = bool(left_value == right_value)
++        except (TypeError, ValueError):
++            equal[idx] = bool(left_value == right_value)
++    return bool(np.all(equal))
++
++
++def _column(df, name: str):
++    """return a single column as a series (duplicate labels are ignored)"""
++    column = df[name]
++    if isinstance(column, pd.DataFrame):
++        return column.iloc[:, 0]
++    return column
++
++
++class FeatureSchema(dict):
++    """
++    The raw feature schema of a fitted igel model.
++
++    ``input_features`` holds the canonical model input features in the exact
++    order used while fitting the model. ``duplicate_feature_aliases`` maps
++    every canonical feature to the (later) duplicated columns which can be
++    used instead of it and ``dropped_features`` records the columns which are
++    not part of the model inputs.
++
++    The schema is a mapping, so it can be used both with attribute access
++    (``schema.input_features``) and with item access
++    (``schema["input_features"]``).
++    """
++
++    keys = ("input_features", "duplicate_feature_aliases", "dropped_features")
++
++    def __init__(
++        self,
++        input_features=None,
++        duplicate_feature_aliases=None,
++        dropped_features=None,
++        **kwargs,
++    ):
++        self.input_features = (
++            [str(feature) for feature in input_features]
++            if input_features is not None
++            else []
++        )
++        aliases = dict(duplicate_feature_aliases or {})
++        self.duplicate_feature_aliases = {
++            str(feature): [str(alias) for alias in alias_list]
++            for feature, alias_list in aliases.items()
++        }
++        dropped = dict(dropped_features or {})
++        self.dropped_features = {
++            key: [str(name) for name in (dropped.get(key) or [])]
++            for key in ("excluded", "constant", "duplicate")
++        }
++        dict.__init__(self, self.to_dict())
++        for key, value in kwargs.items():
++            setattr(self, key, value)
++
++    # -- serialization helpers ------------------------------------------------
++    def to_dict(self) -> dict:
++        """return the schema as a plain (json friendly) dictionary"""
++        return {
++            "input_features": list(self.input_features),
++            "duplicate_feature_aliases": {
++                feature: list(aliases)
++                for feature, aliases in self.duplicate_feature_aliases.items()
++            },
++            "dropped_features": {
++                key: list(value)
++                for key, value in self.dropped_features.items()
++            },
++        }
++
++    @classmethod
++    def from_dict(cls, data):
++        """build a FeatureSchema out of a mapping/a previously saved schema"""
++        if isinstance(data, FeatureSchema):
++            return data
++        if not isinstance(data, dict):
++            raise FeatureSchemaError(
++                f"a feature schema must be provided as a mapping but got: "
++                f"{type(data).__name__}"
++            )
++        return cls(
++            input_features=data.get("input_features") or [],
++            duplicate_feature_aliases=data.get("duplicate_feature_aliases"),
++            dropped_features=data.get("dropped_features"),
++        )
++
++    @property
++    def n_features(self) -> int:
++        """number of model input features"""
++        return len(self.input_features)
++
++    def __repr__(self):  # pragma: no cover - debugging helper
++        return f"FeatureSchema({self.to_dict()})"
++
++
++def validate_features_props(features_props, columns, targets=None) -> dict:
++    """
++    validate the ``dataset.features`` configuration against the raw dataset
++    @return: the normalized features configuration
++    """
++    columns = list(columns) if columns is not None else []
++    targets = list(targets) if targets is not None else []
++    features_props = _normalize_features_props(features_props)
++
++    include = features_props[INCLUDE]
++    exclude = features_props[EXCLUDE]
++
++    unknown = [name for name in include + exclude if name not in columns]
++    if unknown:
++        raise FeatureSchemaError(
++            f"unknown feature name(s) in 'dataset.features': "
++            f"{sorted(unknown)}. available columns: {columns}"
++        )
++
++    target_hits = [name for name in include + exclude if name in targets]
++    if target_hits:
++        raise FeatureSchemaError(
++            f"target column(s) cannot be used within "
++            f"'dataset.features.include/exclude': "
++            f"{sorted(set(target_hits))}"
++        )
++    return features_props
++
++
++def build_feature_schema(
++    dataset, features_props=None, targets=None
++) -> FeatureSchema:
++    """
++    build the raw feature schema of a dataset.
++
++    @param dataset: the raw dataset as pandas dataframe
++    @param features_props: the "dataset.features" configuration
++    @param targets: the target column(s) which are not features
++    @return: FeatureSchema
++    """
++    if dataset is None or not isinstance(dataset, pd.DataFrame):
++        raise FeatureSchemaError(
++            "the feature schema can only be built from a pandas dataframe"
++        )
++    targets = list(targets) if targets is not None else []
++    features_props = validate_features_props(
++        features_props, columns=dataset.columns, targets=targets
++    )
++    include = features_props[INCLUDE]
++    exclude = features_props[EXCLUDE]
++
++    if include:
++        selected = list(include)
++    else:
++        selected = [col for col in dataset.columns if col not in targets]
++
++    excluded = []
++    if exclude:
++        for column in selected:
++            if column in exclude:
++                excluded.append(column)
++        selected = [column for column in selected if column not in exclude]
++
++    constant = []
++    if features_props[DROP_CONSTANT]:
++        for column in list(selected):
++            if _is_constant(_column(dataset, column)):
++                constant.append(column)
++                selected.remove(column)
++
++    duplicate = []
++    aliases = {}
++    if features_props[DROP_DUPLICATE]:
++        surviving = []
++        for column in selected:
++            # the first surviving column is the canonical one. every later
++            # column holding the same values becomes one of its aliases
++            canonical = next(
++                (
++                    kept
++                    for kept in surviving
++                    if _rowwise_equal(
++                        _column(dataset, kept), _column(dataset, column)
++                    )
++                ),
++                None,
++            )
++            if canonical is None:
++                surviving.append(column)
++                continue
++            duplicate.append(column)
++            aliases.setdefault(canonical, []).append(column)
++        selected = surviving
++
++    if not selected:
++        raise FeatureSchemaError(
++            "the provided 'dataset.features' configuration removes every "
++            "available feature. at least one feature is needed to fit a model"
++        )
++
++    schema = FeatureSchema(
++        input_features=selected,
++        duplicate_feature_aliases=aliases,
++        dropped_features={
++            "excluded": excluded,
++            "constant": constant,
++            "duplicate": duplicate,
++        },
++    )
++    logger.info(
++        f"selected feature schema => inputs: {schema.input_features} | "
++        f"dropped: {schema.dropped_features} | "
++        f"aliases: {schema.duplicate_feature_aliases}"
++    )
++    return schema
++
++
++def apply_feature_schema(dataset, schema):
++    """
++    validate and apply a persisted feature schema to a raw dataset.
++
++    * extra columns are ignored
++    * a missing feature raises an error naming the missing features
++    * any recorded alias can be used instead of the canonical feature. If
++      several sources of the same feature are provided, they must agree
++      row wise.
++    """
++    if schema is None:
++        return dataset
++    if dataset is None or not isinstance(dataset, pd.DataFrame):
++        raise FeatureSchemaError(
++            "the feature schema can only be applied to a pandas dataframe"
++        )
++    schema = FeatureSchema.from_dict(schema)
++    input_features = list(schema.input_features)
++    if not input_features:
++        raise FeatureSchemaError(
++            "the persisted feature schema does not contain any feature"
++        )
++    aliases = schema.duplicate_feature_aliases
++
++    provided = {}
++    missing = []
++    for feature in input_features:
++        sources = [feature] + list(aliases.get(feature, []))
++        candidates = [name for name in sources if name in dataset.columns]
++        if not candidates:
++            missing.append(feature)
++            continue
++        provided[feature] = candidates
++
++    if missing:
++        raise FeatureSchemaError(
++            f"the following feature(s) are required by the fitted model "
++            f"but missing from the provided data: {missing}"
++        )
++
++    for feature, candidates in provided.items():
++        canonical = candidates[0]
++        for other in candidates[1:]:
++            if not _rowwise_equal(
++                _column(dataset, canonical), _column(dataset, other)
++            ):
++                raise FeatureSchemaError(
++                    f"duplicate feature '{canonical}' and its alias '{other}' "
++                    f"must hold the same values row wise, "
++                    f"but the columns {canonical} and {other} do not agree"
++                )
++
++    data = {}
++    for feature in input_features:
++        data[feature] = _column(dataset, provided[feature][0])
++    return pd.DataFrame(data, index=dataset.index)
++
++
++def save_feature_schema(schema, path) -> str:
++    """persist a feature schema and return the path it was saved to"""
++    path = Path(path)
++    schema = FeatureSchema.from_dict(schema)
++    parent = path.parent
++    if str(parent) and not parent.exists():
++        parent.mkdir(parents=True, exist_ok=True)
++    joblib.dump(schema, str(path))
++    logger.info(f"feature schema saved to {path}")
++    return str(path)
++
++
++def load_feature_schema(path) -> FeatureSchema:
++    """load a persisted feature schema"""
++    path = Path(path)
++    if not path.exists():
++        raise FeatureSchemaError(f"feature schema not found: {path}")
++    try:
++        schema = joblib.load(str(path))
++    except Exception as exc:
++        raise FeatureSchemaError(
++            f"the feature schema '{path}' could not be loaded: {exc}"
++        ) from exc
++    return FeatureSchema.from_dict(schema)
+diff --git a/igel/igel.py b/igel/igel.py
+index b332890..5cec819 100644
+--- a/igel/igel.py
++++ b/igel/igel.py
+@@ -4,6 +4,7 @@ import json
+ import logging
+ import os
+ import warnings
++from pathlib import Path
+ 
+ import joblib
+ import numpy as np
+@@ -11,7 +12,16 @@ import pandas as pd
+ 
+ try:
+     from igel.configs import configs
++    from igel.constants import Constants
+     from igel.data import evaluate_model, metrics_dict, models_dict
++    from igel.features import (
++        FeatureSchema,
++        FeatureSchemaError,
++        apply_feature_schema,
++        build_feature_schema,
++        load_feature_schema,
++        save_feature_schema,
++    )
+     from igel.hyperparams import hyperparameter_search
+     from igel.preprocessing import (
+         encode,
+@@ -37,6 +47,15 @@ except ImportError:
+     )
+     from data import evaluate_model
+     from configs import configs
++    from constants import Constants
++    from features import (
++        FeatureSchema,
++        FeatureSchemaError,
++        apply_feature_schema,
++        build_feature_schema,
++        load_feature_schema,
++        save_feature_schema,
++    )
+     from data import models_dict, metrics_dict
+     from preprocessing import update_dataset_props
+     from preprocessing import (
+@@ -72,6 +91,12 @@ class Igel:
+     default_onnx_model_path = configs.get(
+         "default_onnx_model_path"
+     )  # path to the onnx-model
++    default_feature_schema_path = configs.get(
++        "default_feature_schema_path"
++    )  # path to the persisted raw feature schema
++    feature_schema_file = configs.get(
++        "feature_schema_file"
++    )  # name of the persisted raw feature schema file
+     description_file = configs.get(
+         "description_file"
+     )  # path to the description.json file
+@@ -129,6 +154,12 @@ class Igel:
+             self.target: list = self.yaml_configs.get("target")
+ 
+             self.model_type: str = self.model_props.get("type")
++            # raw feature schema options given by the user
++            self.features_props: dict = (self.dataset_props or {}).get(
++                "features", None
++            )
++            self.feature_schema = None
++            self.feature_schema_path = str(self.default_feature_schema_path)
+             logger.info(
+                 f"dataset_props: {self.dataset_props} \n"
+                 f"model_props: {self.model_props} \n "
+@@ -153,6 +184,9 @@ class Igel:
+ 
+         # if entered command is export, then the pre-fitted model needs to be loaded and converted to onnx
+         elif self.command == "export":
++            self.features_props = None
++            self.feature_schema = None
++            self.feature_schema_path = str(self.default_feature_schema_path)
+             self.model_path = cli_args.get(
+                 "model_path", self.default_model_path
+             )
+@@ -186,6 +220,22 @@ class Igel:
+                 self.dataset_props: dict = dic.get(
+                     "dataset_props"
+                 )  # dataset props entered while fitting
++                self.features_props = (self.dataset_props or {}).get(
++                    "features", None
++                )
++
++            # load the raw feature schema created while fitting the model.
++            # it is applied before any call to the model is made.
++            self.feature_schema_path = self._resolve_feature_schema_path(
++                dic, self.description_file
++            )
++            self.feature_schema = self._load_feature_schema(
++                dic, self.description_file
++            )
++            logger.info(
++                f"feature schema: {self.feature_schema_path} | "
++                f"features_props: {self.features_props}"
++            )
+         getattr(self, self.command)()
+ 
+     def _create_model(self, **kwargs):
+@@ -290,6 +340,146 @@ class Igel:
+         except FileNotFoundError:
+             logger.error(f"File not found in {self.default_model_path} ")
+ 
++    @staticmethod
++    def _feature_schema_candidates(description: dict, description_file=None):
++        """
++        list of paths where the feature schema of a fitted model may live
++        @param description: content of the description.json file
++        @param description_file: path to the description.json file
++        @return: list of candidate paths (the most likely one first)
++        """
++        description = description or {}
++        candidates = []
++        recorded = description.get("feature_schema_path")
++        if recorded:
++            candidates.append(Path(recorded))
++        if description_file:
++            candidates.append(
++                Path(description_file).parent / Constants.feature_schema_file
++            )
++        if Igel.default_feature_schema_path:
++            candidates.append(Path(Igel.default_feature_schema_path))
++
++        unique = []
++        for candidate in candidates:
++            if str(candidate) not in [str(path) for path in unique]:
++                unique.append(candidate)
++        # prefer a candidate which actually exists
++        for candidate in unique:
++            if candidate.exists():
++                return [candidate] + [
++                    path for path in unique if path != candidate
++                ]
++        return unique
++
++    @classmethod
++    def _resolve_feature_schema_path(
++        cls, description: dict, description_file=None
++    ):
++        """
++        figure out where the raw feature schema of a fitted model lives
++        @param description: content of the description.json file
++        @param description_file: path to the description.json file
++        @return: path to the feature schema file
++        """
++        candidates = cls._feature_schema_candidates(
++            description, description_file
++        )
++        return str(candidates[0]) if candidates else None
++
++    @classmethod
++    def _load_feature_schema(cls, description: dict, description_file=None):
++        """
++        load the raw feature schema created while fitting the model
++        @param description: content of the description.json file
++        @param description_file: path to the description.json file
++        @return: FeatureSchema or None if the model was fitted without one
++        """
++        description = description or {}
++        recorded_features = description.get("input_features")
++        candidates = cls._feature_schema_candidates(
++            description, description_file
++        )
++        schema_path = next(
++            (path for path in candidates if Path(path).exists()), None
++        )
++        if schema_path:
++            schema = load_feature_schema(schema_path)
++            logger.info(
++                f"loaded the feature schema ({len(schema.input_features)} "
++                f"feature(s)) from {schema_path}"
++            )
++            return schema
++        if not recorded_features:
++            # models fitted before the feature schema was introduced
++            return None
++        logger.warning(
++            f"the feature schema file could not be found "
++            f"({candidates}). falling back to the feature schema stored in "
++            f"the fit description"
++        )
++        return FeatureSchema(
++            input_features=recorded_features,
++            duplicate_feature_aliases=description.get(
++                "duplicate_feature_aliases"
++            ),
++            dropped_features=description.get("dropped_features"),
++        )
++
++    def _select_features(self, dataset: pd.DataFrame, target: str):
++        """
++        build (fit) or apply (evaluate/predict) the raw feature schema
++        @param dataset: raw dataset as pandas dataframe
++        @param target: fit/fit_cluster/evaluate/predict
++        @return: the dataframe holding the selected raw features
++        """
++        targets = (
++            []
++            if self.model_type == "clustering"
++            else [tg for tg in (self.target or [])]
++        )
++        if target in ("fit", "fit_cluster"):
++            schema = build_feature_schema(
++                dataset=dataset,
++                features_props=self.features_props,
++                targets=targets,
++            )
++            self.feature_schema = schema
++            self.feature_schema_path = str(self.default_feature_schema_path)
++        else:
++            schema = self.feature_schema
++            if schema is None:
++                logger.info(
++                    "no feature schema available. all columns of the dataset "
++                    "will be used as model inputs"
++                )
++                return dataset
++
++        data = apply_feature_schema(dataset, schema)
++        if target == "predict":
++            return data
++
++        # the target(s) are needed to fit/evaluate the model. they are kept
++        # after the selected features and extracted later on.
++        kept_targets = [col for col in targets if col in dataset.columns]
++        if kept_targets:
++            data = pd.concat([data, dataset[kept_targets]], axis=1)
++        return data
++
++    def _save_feature_schema(self) -> str:
++        """
++        persist the raw feature schema of the model in the results directory
++        @return: path of the saved feature schema
++        """
++        schema_path = (
++            Path(self.default_model_path).parent
++            / Constants.feature_schema_file
++        )
++        self.feature_schema_path = save_feature_schema(
++            self.feature_schema, schema_path
++        )
++        return self.feature_schema_path
++
+     def _prepare_fit_data(self):
+         return self._process_data(target="fit")
+ 
+@@ -319,6 +509,15 @@ class Igel:
+             attributes = list(dataset.columns)
+             logger.info(f"dataset attributes: {attributes}")
+ 
++            # select the raw features defined by the user/feature schema.
++            # this is done on the raw data so that the schema always refers
++            # to the raw column names of the dataset.
++            dataset = self._select_features(dataset, target)
++            logger.info(
++                f"dataset shape after selecting the model input features: "
++                f"{dataset.shape}"
++            )
++
+             # handle missing values in the dataset
+             preprocess_props = self.dataset_props.get("preprocess", None)
+             if preprocess_props:
+@@ -408,6 +607,9 @@ class Igel:
+ 
+             return x_train, y_train, x_test, y_test
+ 
++        except FeatureSchemaError:
++            # feature schema problems are always fatal
++            raise
+         except Exception as e:
+             logger.exception(f"error occured while preparing the data: {e}")
+ 
+@@ -529,6 +731,14 @@ class Igel:
+                 f"model saved successfully and can be found in the {self.results_path} folder"
+             )
+ 
++        # persist the raw feature schema used by the model. evaluate, predict
++        # and the REST endpoint all rely on this file.
++        self._save_feature_schema()
++        logger.info(
++            f"feature schema saved to {self.feature_schema_path} | "
++            f"model input features: {self.feature_schema.input_features}"
++        )
++
+         if self.model_type == "clustering":
+             eval_results = self.model.score(x_train)
+         else:
+@@ -566,6 +776,12 @@ class Igel:
+             "test_data_size": None if x_test is None else x_test.shape[0],
+             "results_path": str(self.results_path),
+             "model_path": str(self.default_model_path),
++            "feature_schema_path": str(self.feature_schema_path),
++            "input_features": list(self.feature_schema.input_features),
++            "dropped_features": dict(self.feature_schema.dropped_features),
++            "duplicate_feature_aliases": dict(
++                self.feature_schema.duplicate_feature_aliases
++            ),
+             "target": None if self.model_type == "clustering" else self.target,
+             "results_on_test_data": eval_results,
+             "hyperparameter_search_results": hp_search_results,
+@@ -656,6 +872,9 @@ class Igel:
+             )
+             return df_pred
+ 
++        except FeatureSchemaError:
++            # feature schema problems are always fatal
++            raise
+         except Exception as e:
+             logger.exception(f"Error while preparing predictions: {e}")
+ 
+@@ -669,6 +888,38 @@ class Igel:
+         logger.info(f"saving the predictions to {self.prediction_file}")
+         df_pred.to_csv(self.prediction_file, index=False)
+ 
++    def _export_input_width(self) -> int:
++        """
++        derive the number of input features expected by the model from the
++        description.json file created while fitting the model
++        @return: number of model input features
++        """
++        description_file = Path(self.model_path).parent / Constants.description_file
++        if not Path(description_file).exists():
++            description_file = getattr(
++                self, "description_file", Igel.description_file
++            )
++        description = {}
++        if description_file and Path(description_file).exists():
++            logger.info(
++                f"reading the fit description from {description_file}"
++            )
++            description = read_json(str(description_file)) or {}
++
++        input_features = description.get("input_features")
++        if input_features:
++            return len(input_features)
++
++        train_data_shape = description.get("train_data_shape")
++        if train_data_shape:
++            return int(train_data_shape[1])
++
++        logger.warning(
++            "could not find the number of input features in the fit "
++            "description. falling back to the shape of the pre-fitted model"
++        )
++        return 4
++
+     def export(self):
+         """
+         export a sklearn model to ONNX. This is used as a command from cli
+@@ -680,7 +931,9 @@ class Igel:
+                 f"Trying to load sklearn model from directory - {self.model_path} "
+             )
+             model = self._load_model(f=self.model_path)
+-            initial_type = [('float_input', FloatTensorType([None, 4]))]
++            input_width = self._export_input_width()
++            logger.info(f"exporting a model expecting {input_width} feature(s)")
++            initial_type = [('float_input', FloatTensorType([None, input_width]))]
+             onx = convert_sklearn(model, initial_types=initial_type)
+             
+             # check if model_results folder is present and create if absent
+diff --git a/igel/servers/fastapi_server.py b/igel/servers/fastapi_server.py
+index ef86929..2e9a5c3 100644
+--- a/igel/servers/fastapi_server.py
++++ b/igel/servers/fastapi_server.py
+@@ -4,10 +4,11 @@ from pathlib import Path
+ 
+ import pandas as pd
+ import uvicorn
+-from fastapi import Body, FastAPI
++from fastapi import Body, FastAPI, HTTPException
+ from igel import Igel
+ from igel.configs import temp_post_req_data_path
+ from igel.constants import Constants
++from igel.features import FeatureSchemaError
+ 
+ try:
+     from .helper import remove_temp_data_file
+@@ -76,6 +77,10 @@ async def predict(data: dict = Body(...)):
+             logger.info("sending predictions back to client...")
+             return {"prediction": res.predictions.to_numpy().tolist()}
+ 
++    except FeatureSchemaError as ex:
++        remove_temp_data_file(temp_post_req_data_path)
++        logger.exception(ex)
++        raise HTTPException(status_code=400, detail=str(ex))
+     except FileNotFoundError as ex:
+         remove_temp_data_file(temp_post_req_data_path)
+         logger.exception(ex)
+diff --git a/tests/test_igel/constants.py b/tests/test_igel/constants.py
+index 9fde63d..19a4d15 100644
+--- a/tests/test_igel/constants.py
++++ b/tests/test_igel/constants.py
+@@ -14,11 +14,19 @@ class Constants:
+     evaluation_file = model_results_dir / "evaluation.json"
+     prediction_file = model_results_dir / "prediction.csv"
+     model_file = model_results_dir / "model.joblib"
++    feature_schema_file = model_results_dir / "feature_schema.joblib"
+     onnx_model_file = model_results_dir / "model.onnx"
++    temp_data_file = "post_req_data.csv"
+     
+     data_dir = cwd / "data"
+     igel_files = cwd / "igel_files"
++    features_train_data_file = "features_train.csv"
++    features_predict_data_file = "features_predict.csv"
++    multi_target_data_file = "multi_target.csv"
+     train_data = data_dir / train_data_file
+     eval_data = data_dir / eval_data_file
+     test_data = data_dir / test_data_file
++    features_train_data = data_dir / features_train_data_file
++    features_predict_data = data_dir / features_predict_data_file
++    multi_target_data = data_dir / multi_target_data_file
+     yaml_file = igel_files / igel_yaml_file
+diff --git a/tests/test_igel/data/features_predict.csv b/tests/test_igel/data/features_predict.csv
+new file mode 100644
+index 0000000..0a9e631
+--- /dev/null
++++ b/tests/test_igel/data/features_predict.csv
+@@ -0,0 +1,61 @@
++a,b,c,d,e,extra
++0.0,0.0,0.0,0.4967141530112327,-0.47917423784528995,0.7910319470430469
++1.0,1.0,0.0,-0.13826430117118466,-0.18565897666381712,-0.9093874547947389
++2.0,2.0,0.0,0.6476885381006925,-1.1063349740060282,1.4027943109360992
++3.0,3.0,0.0,1.5230298564080254,-1.1962066240806708,-1.4018510627922809
++4.0,4.0,0.0,-0.23415337472333597,0.812525822394198,0.5868570938002703
++5.0,5.0,0.0,-0.23413695694918055,1.356240028570823,2.1904556258099785
++6.0,6.0,0.0,1.5792128155073915,-0.07201012158033385,-0.9905363251306883
++7.0,7.0,0.0,0.7674347291529088,1.0035328978920242,-0.5662977296027719
++8.0,8.0,0.0,-0.4694743859349521,0.36163602504763415,0.09965136508764122
++9.0,9.0,0.0,0.5425600435859647,-0.6451197546051243,-0.5034756541161992
++10.0,10.0,0.0,-0.46341769281246226,0.36139560550841393,-1.5506634310661327
++11.0,11.0,0.0,-0.46572975357025687,1.5380365664659692,0.06856297480602733
++12.0,12.0,0.0,0.24196227156603412,-0.03582603910995154,-1.0623037137261049
++13.0,13.0,0.0,-1.913280244657798,1.5646436558140062,0.4735924306351816
++14.0,14.0,0.0,-1.7249178325130328,-2.6197451040897444,-0.9194242342338032
++15.0,15.0,0.0,-0.5622875292409727,0.8219025043752238,1.5499344050175394
++16.0,16.0,0.0,-1.0128311203344238,0.08704706823817122,-0.7832532923362371
++17.0,17.0,0.0,0.3142473325952739,-0.29900735046586746,-0.3220615162056756
++18.0,18.0,0.0,-0.9080240755212109,0.0917607765355023,0.8135172173696698
++19.0,19.0,0.0,-1.4123037013352915,-1.9875689146008928,-1.2308643164339552
++20.0,20.0,0.0,1.465648768921554,-0.21967188783751193,0.22745993460412942
++21.0,21.0,0.0,-0.22577630048653566,0.3571125715117464,1.307142754282428
++22.0,22.0,0.0,0.06752820468792384,1.477894044741516,-1.6074832345612275
++23.0,23.0,0.0,-1.4247481862134568,-0.5182702182736474,0.1846338585323042
++24.0,24.0,0.0,-0.5443827245251827,-0.8084936028931876,0.25988279424842353
++25.0,25.0,0.0,0.11092258970986608,-0.5017570435845365,0.7818228717773104
++26.0,26.0,0.0,-1.1509935774223028,0.9154021177020741,-1.236950710878082
++27.0,27.0,0.0,0.37569801834567196,0.32875110965968446,-1.3204566130842763
++28.0,28.0,0.0,-0.600638689918805,-0.5297602037670388,0.5219415656168976
++29.0,29.0,0.0,-0.2916937497932768,0.5132674331133561,0.29698467323318606
++30.0,30.0,0.0,-0.6017066122293969,0.09707754934804039,0.25049285034587654
++31.0,31.0,0.0,1.8522781845089378,0.9686449905328892,0.3464482094969757
++32.0,32.0,0.0,-0.013497224737933921,-0.7020530938773524,-0.6800247215784908
++33.0,33.0,0.0,-1.0577109289559004,-0.3276621465977682,0.23225369716100355
++34.0,34.0,0.0,0.822544912103189,-0.39210815313215763,0.29307247329868125
++35.0,35.0,0.0,-1.2208436499710222,-1.4635149481321186,-0.7143514180263678
++36.0,36.0,0.0,0.2088635950047554,0.29612027706457605,1.8657745111447566
++37.0,37.0,0.0,-1.9596701238797756,0.26105527217988933,0.4738329209117875
++38.0,38.0,0.0,-1.3281860488984305,0.00511345664246089,-1.1913034972026486
++39.0,39.0,0.0,0.19686123586912352,-0.23458713337514692,0.6565536086338297
++40.0,40.0,0.0,0.7384665799954104,-1.4153707420504142,-0.9746816702273214
++41.0,41.0,0.0,0.1713682811899705,-0.42064532276535904,0.787084603742452
++42.0,42.0,0.0,-0.11564828238824053,-0.3427145165267695,1.158595579007404
++43.0,43.0,0.0,-0.3011036955892888,-0.8022772692216189,-0.8206823183517105
++44.0,44.0,0.0,-1.4785219903674274,-0.16128571166600914,0.9633761292443218
++45.0,45.0,0.0,-0.7198442083947086,0.4040508568145384,0.4127809269364983
++46.0,46.0,0.0,-0.4606387709597875,1.8861859012105302,0.82206015999449
++47.0,47.0,0.0,1.0571222262189157,0.17457781283183896,1.8967929826539474
++48.0,48.0,0.0,0.3436182895684614,0.25755039072276437,-0.2453881160028705
++49.0,49.0,0.0,-1.763040155362734,-0.07444591576616721,-0.7537361643574896
++50.0,50.0,0.0,0.324083969394795,-1.9187712152990415,-0.8895144296255233
++51.0,51.0,0.0,-0.38508228041631654,-0.026513875449216878,-0.8158102849654383
++52.0,52.0,0.0,-0.6769220003059587,0.06023020994102644,-0.0771017094141042
++53.0,53.0,0.0,0.6116762888408679,2.463242112485286,0.3411519748166439
++54.0,54.0,0.0,1.030999522495951,-0.19236096478112252,0.27669079933001905
++55.0,55.0,0.0,0.9312801191161986,0.30154734233361247,0.8271832490360238
++56.0,56.0,0.0,-0.8392175232226385,-0.03471176970524331,0.01300189187790702
++57.0,57.0,0.0,-0.3092123758512146,-1.168678037619532,1.4535340771573169
++58.0,58.0,0.0,0.33126343140356396,1.1428228145150205,-0.2646568332379561
++59.0,59.0,0.0,0.9755451271223592,0.7519330326867741,2.720169166589619
+diff --git a/tests/test_igel/data/features_train.csv b/tests/test_igel/data/features_train.csv
+new file mode 100644
+index 0000000..860352e
+--- /dev/null
++++ b/tests/test_igel/data/features_train.csv
+@@ -0,0 +1,61 @@
++a,b,c,d,e,extra,sick
++0.0,0.0,0.0,0.4967141530112327,-0.47917423784528995,0.7910319470430469,1
++1.0,1.0,0.0,-0.13826430117118466,-0.18565897666381712,-0.9093874547947389,0
++2.0,2.0,0.0,0.6476885381006925,-1.1063349740060282,1.4027943109360992,0
++3.0,3.0,0.0,1.5230298564080254,-1.1962066240806708,-1.4018510627922809,1
++4.0,4.0,0.0,-0.23415337472333597,0.812525822394198,0.5868570938002703,0
++5.0,5.0,0.0,-0.23413695694918055,1.356240028570823,2.1904556258099785,1
++6.0,6.0,0.0,1.5792128155073915,-0.07201012158033385,-0.9905363251306883,1
++7.0,7.0,0.0,0.7674347291529088,1.0035328978920242,-0.5662977296027719,0
++8.0,8.0,0.0,-0.4694743859349521,0.36163602504763415,0.09965136508764122,0
++9.0,9.0,0.0,0.5425600435859647,-0.6451197546051243,-0.5034756541161992,0
++10.0,10.0,0.0,-0.46341769281246226,0.36139560550841393,-1.5506634310661327,0
++11.0,11.0,0.0,-0.46572975357025687,1.5380365664659692,0.06856297480602733,1
++12.0,12.0,0.0,0.24196227156603412,-0.03582603910995154,-1.0623037137261049,1
++13.0,13.0,0.0,-1.913280244657798,1.5646436558140062,0.4735924306351816,0
++14.0,14.0,0.0,-1.7249178325130328,-2.6197451040897444,-0.9194242342338032,1
++15.0,15.0,0.0,-0.5622875292409727,0.8219025043752238,1.5499344050175394,1
++16.0,16.0,0.0,-1.0128311203344238,0.08704706823817122,-0.7832532923362371,0
++17.0,17.0,0.0,0.3142473325952739,-0.29900735046586746,-0.3220615162056756,1
++18.0,18.0,0.0,-0.9080240755212109,0.0917607765355023,0.8135172173696698,1
++19.0,19.0,0.0,-1.4123037013352915,-1.9875689146008928,-1.2308643164339552,0
++20.0,20.0,0.0,1.465648768921554,-0.21967188783751193,0.22745993460412942,1
++21.0,21.0,0.0,-0.22577630048653566,0.3571125715117464,1.307142754282428,1
++22.0,22.0,0.0,0.06752820468792384,1.477894044741516,-1.6074832345612275,1
++23.0,23.0,0.0,-1.4247481862134568,-0.5182702182736474,0.1846338585323042,1
++24.0,24.0,0.0,-0.5443827245251827,-0.8084936028931876,0.25988279424842353,0
++25.0,25.0,0.0,0.11092258970986608,-0.5017570435845365,0.7818228717773104,0
++26.0,26.0,0.0,-1.1509935774223028,0.9154021177020741,-1.236950710878082,1
++27.0,27.0,0.0,0.37569801834567196,0.32875110965968446,-1.3204566130842763,1
++28.0,28.0,0.0,-0.600638689918805,-0.5297602037670388,0.5219415656168976,1
++29.0,29.0,0.0,-0.2916937497932768,0.5132674331133561,0.29698467323318606,1
++30.0,30.0,0.0,-0.6017066122293969,0.09707754934804039,0.25049285034587654,1
++31.0,31.0,0.0,1.8522781845089378,0.9686449905328892,0.3464482094969757,1
++32.0,32.0,0.0,-0.013497224737933921,-0.7020530938773524,-0.6800247215784908,1
++33.0,33.0,0.0,-1.0577109289559004,-0.3276621465977682,0.23225369716100355,1
++34.0,34.0,0.0,0.822544912103189,-0.39210815313215763,0.29307247329868125,0
++35.0,35.0,0.0,-1.2208436499710222,-1.4635149481321186,-0.7143514180263678,1
++36.0,36.0,0.0,0.2088635950047554,0.29612027706457605,1.8657745111447566,0
++37.0,37.0,0.0,-1.9596701238797756,0.26105527217988933,0.4738329209117875,0
++38.0,38.0,0.0,-1.3281860488984305,0.00511345664246089,-1.1913034972026486,0
++39.0,39.0,0.0,0.19686123586912352,-0.23458713337514692,0.6565536086338297,1
++40.0,40.0,0.0,0.7384665799954104,-1.4153707420504142,-0.9746816702273214,1
++41.0,41.0,0.0,0.1713682811899705,-0.42064532276535904,0.787084603742452,0
++42.0,42.0,0.0,-0.11564828238824053,-0.3427145165267695,1.158595579007404,1
++43.0,43.0,0.0,-0.3011036955892888,-0.8022772692216189,-0.8206823183517105,0
++44.0,44.0,0.0,-1.4785219903674274,-0.16128571166600914,0.9633761292443218,0
++45.0,45.0,0.0,-0.7198442083947086,0.4040508568145384,0.4127809269364983,1
++46.0,46.0,0.0,-0.4606387709597875,1.8861859012105302,0.82206015999449,1
++47.0,47.0,0.0,1.0571222262189157,0.17457781283183896,1.8967929826539474,0
++48.0,48.0,0.0,0.3436182895684614,0.25755039072276437,-0.2453881160028705,0
++49.0,49.0,0.0,-1.763040155362734,-0.07444591576616721,-0.7537361643574896,1
++50.0,50.0,0.0,0.324083969394795,-1.9187712152990415,-0.8895144296255233,0
++51.0,51.0,0.0,-0.38508228041631654,-0.026513875449216878,-0.8158102849654383,1
++52.0,52.0,0.0,-0.6769220003059587,0.06023020994102644,-0.0771017094141042,1
++53.0,53.0,0.0,0.6116762888408679,2.463242112485286,0.3411519748166439,0
++54.0,54.0,0.0,1.030999522495951,-0.19236096478112252,0.27669079933001905,1
++55.0,55.0,0.0,0.9312801191161986,0.30154734233361247,0.8271832490360238,1
++56.0,56.0,0.0,-0.8392175232226385,-0.03471176970524331,0.01300189187790702,0
++57.0,57.0,0.0,-0.3092123758512146,-1.168678037619532,1.4535340771573169,1
++58.0,58.0,0.0,0.33126343140356396,1.1428228145150205,-0.2646568332379561,0
++59.0,59.0,0.0,0.9755451271223592,0.7519330326867741,2.720169166589619,1
+diff --git a/tests/test_igel/data/multi_target.csv b/tests/test_igel/data/multi_target.csv
+new file mode 100644
+index 0000000..61a3eac
+--- /dev/null
++++ b/tests/test_igel/data/multi_target.csv
+@@ -0,0 +1,61 @@
++x1,x2,x3,y1,y2
++-0.7925207384327007,-0.8289950109220723,0.5193465142411723,2.060747924881987,2.8720824085192334
++-0.11473644146689901,-0.5601810401969696,1.5327389130025777,1.7553408424432044,2.0444595593995745
++0.5049872789804571,0.7472936051232618,-0.1087601484568576,-0.2489641484790735,1.3935536797424275
++0.8657551941701215,0.6103702654334648,0.40171172209894146,0.9715709509543554,3.203463635867223
++-1.2002964070557762,-0.020901593964148132,0.6901439917111125,0.6453759495851475,2.2436492547156965
++-0.3345012358409484,0.117327383308782,-0.40122047188583626,1.3686315575323487,1.5777462904023258
++-0.4749453111609562,1.277664895788425,0.22409248181041677,-0.9649234605801045,2.3534271157574733
++-0.6533292325737119,-0.5915713888358299,0.01259240078179486,0.6860514599984393,1.918451996385605
++1.7654542402810969,0.5470973811700379,0.09767609854883172,1.0584244868495878,4.687141635072565
++0.40498171096095553,-0.20219265243389406,-0.7730097838554665,-1.7587394864231143,3.8816397569494505
++-1.2608839543350452,-0.2176812032272203,0.024510174258942714,-1.183258512665775,2.9920273586833828
++0.9178619470547761,1.09877685198719,0.49799829124544975,-2.0392321777601006,4.479944138890026
++2.1221561970126332,0.8254163489880298,1.4511436077950417,-0.26940683444455776,3.0773683076476184
++1.0324652605511468,0.8135096360006385,0.9592708260852069,0.7175422557959623,2.1387157986717362
++-1.5193699659540134,1.305478807154329,2.1531824575115563,1.502357052096028,4.5231240772696575
++-0.48423407286625136,0.02100384163275905,-0.7673475628880495,0.07409478041977519,3.5389100436846586
++1.2669111491866227,0.6819529712949639,0.8723206367206782,1.6286155455712918,1.9627538456735436
++-0.7076694656187807,-0.31026675659345604,0.18334200573835174,-1.3801014582148914,2.809661321916392
++0.44381942814622843,0.3241663524884421,2.1898029332176723,-1.7033824393551547,2.124381746615243
++0.7746340534293368,-0.13014305436768459,-0.8082982853551515,-0.05554769889661878,1.617200269035664
++-0.926930471578083,0.09699596499271819,-0.8397218421807761,0.3840654489393073,3.9261775475316414
++-0.05952535606180008,0.5951570254369136,-0.5993926454440222,-0.03269474809409311,4.9094166404701305
++-3.2412673400690726,-0.8182206832334725,-2.123895724309807,-2.0674421000398766,1.6014324261808588
++-1.0243876413342898,2.0923872756854602,-0.525755021680761,-0.08912003951278841,3.562969236690571
++-0.2525681513931603,-1.006017381499702,-0.759132661553698,-1.3044695005048532,2.349357430878173
++-1.2477831819648495,-1.2141886127877322,0.15039378647620763,0.6696725488300385,2.5128746162353037
++1.6324113039316352,1.1581108735000678,0.34175597577715944,0.36659824609684827,2.407606075761131
++-1.4301413779606327,0.7916626939629359,1.8761708392158862,-0.9398797863273552,2.136009230320184
++-0.44004448669698376,0.6241198170521551,0.9504238381860503,-0.5138669173366935,3.048521627944827
++0.13074057728609134,0.6283455092642799,-0.5769036556624031,-1.0592135218889516,2.1690498835889622
++1.4412732890661155,-0.012246772846914623,-0.898414671348358,-0.06267909727317188,3.270456825779839
++-1.4358621511794394,-0.8972543714858315,0.4919191715065057,0.9551423205012383,2.949761890550863
++1.1631637521549596,0.07580455819372633,-1.3202332070206422,-0.9857260463355437,2.7610519531335904
++0.010233061019587049,-0.6771617115121117,1.8314587658543537,0.5040465155178444,2.092436337958402
++-0.9815086510479509,0.9751197334177512,1.179440120721287,-0.5302576183724408,2.4232286694316674
++0.46210347426327075,-0.14705738150213865,-0.4691756521047048,-0.7928728322623442,3.755391225825756
++0.19905969557347003,-0.8254971967925115,-1.7131345290908775,-0.10703035995455783,3.5009171876243808
++-0.6002168771587947,-0.32138584165299344,1.3538723741654128,-1.035242322419374,2.022444755201449
++0.06980208499001891,0.41293145427562433,-0.11453984525261789,-0.553649305347182,3.099332305429226
++-0.3853135968617602,-0.5637245528039747,1.2378163119734618,-1.1978778925888485,3.751387123371789
++0.11351734525124804,-0.8222203955664315,-1.594427658794367,1.9647251329163893,1.3305947188786282
++0.6621306745210467,0.2436872114919123,-0.5993750229537729,0.03526355197172861,3.543360192379935
++1.586016816145352,0.24496657110872277,0.005243699718183166,-0.6997255079925856,2.3373762410541534
++-1.237815498826849,-0.5069431753711298,0.046980593764742055,0.213979910734222,3.5705986685931594
++2.1330333746562666,-0.4710383056183228,-0.45006547147924364,-0.11232804969082982,2.236740843457483
++-1.9520877995225019,0.2320499373576363,0.6228499323474987,-0.22096959953322298,1.195117899335481
++-0.15178509503558332,-1.4480843414973241,-1.0676204293825944,0.6141667000434252,1.3724575621168373
++0.5883172064845765,-1.4074637743765552,-0.1423794850212935,0.7575077100473051,3.048084946661382
++0.28099186773503265,-0.718444221252436,0.12029563171189886,-0.5305011476105275,3.2597225017214817
++-0.6226995198205938,-0.21344715171184725,0.514438834058749,-0.57581824064468,2.095683374895591
++-0.20812225035727522,0.3109075655980046,0.7116148780888898,-0.275051697151644,3.638592458777374
++-0.4930009346588328,1.475356216949552,-1.1246420918378692,-2.301921164735585,1.3384799377310401
++-0.5893647569442115,0.8576596232020194,-1.5341141707356223,-1.5151910621985523,2.9339202013526835
++0.8496020970210246,-0.1599385299634271,1.277676821898509,1.3668742674445247,1.7889838002375433
++0.35701548596504734,-0.01901620790268883,0.33231401197959165,1.6449677135012837,2.348163892197841
++-0.6929095952606542,-1.0025293646378088,-0.7484865365565536,-0.24903603955637832,3.047398671316414
++0.8995998754332507,-0.01851313599238993,1.551151975522523,0.5765569630557664,2.1395866347160477
++0.30729952087660933,-0.2886586389201383,0.11567463429285867,0.3112501545435361,2.6154444557701746
++0.8128621188389601,0.3227185603380895,1.1792971840638264,3.0788808084552377,4.0062928092144405
++0.6296288419236122,-0.827230943552323,0.06751848141010895,1.1195749114345768,2.423108130476851
+diff --git a/tests/test_igel/igel_files/clustering_features.yaml b/tests/test_igel/igel_files/clustering_features.yaml
+new file mode 100644
+index 0000000..54f34b2
+--- /dev/null
++++ b/tests/test_igel/igel_files/clustering_features.yaml
+@@ -0,0 +1,11 @@
++dataset:
++  type: csv
++  features:
++    exclude: [sick]
++    drop_constant: true
++    drop_duplicate: true
++model:
++  type: clustering
++  algorithm: KMeans
++  arguments:
++    n_clusters: 3
+diff --git a/tests/test_igel/igel_files/features_exclude.yaml b/tests/test_igel/igel_files/features_exclude.yaml
+new file mode 100644
+index 0000000..a5b653b
+--- /dev/null
++++ b/tests/test_igel/igel_files/features_exclude.yaml
+@@ -0,0 +1,12 @@
++dataset:
++  type: csv
++  features:
++    exclude:
++      - extra
++      - c
++    drop_duplicate: true
++model:
++  type: classification
++  algorithm: DecisionTree
++target:
++  - sick
+diff --git a/tests/test_igel/igel_files/features_include.yaml b/tests/test_igel/igel_files/features_include.yaml
+new file mode 100644
+index 0000000..2b00f63
+--- /dev/null
++++ b/tests/test_igel/igel_files/features_include.yaml
+@@ -0,0 +1,28 @@
++dataset:
++  type: csv
++  random_numbers:
++    generate_reproducible: true
++    seed: 42
++  split:
++    test_size: 0.2
++    shuffle: true
++  features:
++    include:
++      - d
++      - a
++      - b
++      - c
++    drop_constant: true
++    drop_duplicate: true
++  preprocess:
++    missing_values: mean
++    scale:
++      method: standard
++      target: inputs
++
++model:
++  type: classification
++  algorithm: DecisionTree
++
++target:
++  - sick
+diff --git a/tests/test_igel/igel_files/multi_target_features.yaml b/tests/test_igel/igel_files/multi_target_features.yaml
+new file mode 100644
+index 0000000..6fb20ea
+--- /dev/null
++++ b/tests/test_igel/igel_files/multi_target_features.yaml
+@@ -0,0 +1,15 @@
++dataset:
++  type: csv
++  split:
++    test_size: 0.2
++    shuffle: true
++  features:
++    include: [x3, x1, x2]
++    drop_constant: true
++    drop_duplicate: true
++model:
++  type: regression
++  algorithm: DecisionTree
++target:
++  - y1
++  - y2
+diff --git a/tests/test_igel/test_feature_schema.py b/tests/test_igel/test_feature_schema.py
+new file mode 100644
+index 0000000..dff0d23
+--- /dev/null
++++ b/tests/test_igel/test_feature_schema.py
+@@ -0,0 +1,231 @@
++"""Tests for the raw feature schema (dataset.features) support"""
++
++import json
++import os
++
++import joblib
++import pandas as pd
++import pytest
++import yaml
++from igel import Igel
++
++from .constants import Constants
++from .helper import remove_folder
++
++os.chdir(os.path.dirname(__file__))
++
++INCLUDE_YAML = Constants.igel_files / "features_include.yaml"
++EXCLUDE_YAML = Constants.igel_files / "features_exclude.yaml"
++MULTI_TARGET_YAML = Constants.igel_files / "multi_target_features.yaml"
++CLUSTERING_YAML = Constants.igel_files / "clustering_features.yaml"
++
++train_data = Constants.features_train_data
++predict_data = Constants.features_predict_data
++
++
++def fit(yaml_file, data_path=train_data):
++    Igel(cmd="fit", data_path=data_path, yaml_path=yaml_file)
++    with open(Constants.description_file) as f:
++        return json.load(f)
++
++
++def predict(data_path, yaml_file=None):
++    Igel(
++        cmd="predict",
++        data_path=data_path,
++        model_path=Constants.model_file,
++        description_file=Constants.description_file,
++        prediction_file=Constants.prediction_file,
++    )
++    return pd.read_csv(Constants.prediction_file)
++
++
++@pytest.fixture
++def cleanup():
++    yield
++    remove_folder(Constants.model_results_dir)
++    if os.path.exists(Constants.temp_data_file):
++        os.remove(Constants.temp_data_file)
++
++
++@pytest.fixture
++def tmp_yaml(tmp_path):
++    def _write(props):
++        config = {
++            "dataset": {"type": "csv", "features": props},
++            "model": {"type": "classification", "algorithm": "DecisionTree"},
++            "target": ["sick"],
++        }
++        path = tmp_path / "igel.yaml"
++        with open(path, "w") as f:
++            yaml.safe_dump(config, f)
++        return path
++
++    return _write
++
++
++def test_fit_persists_the_feature_schema(cleanup):
++    description = fit(INCLUDE_YAML)
++
++    assert Constants.feature_schema_file.exists()
++    assert description["feature_schema_path"] == str(
++        Constants.feature_schema_file
++    )
++    assert os.path.exists(description["feature_schema_path"])
++    assert description["input_features"] == ["d", "a"]
++    assert description["dropped_features"] == {
++        "excluded": [],
++        "constant": ["c"],
++        "duplicate": ["b"],
++    }
++    assert description["duplicate_feature_aliases"] == {"a": ["b"]}
++
++    schema = joblib.load(Constants.feature_schema_file)
++    assert list(schema["input_features"]) == ["d", "a"]
++    assert list(schema["duplicate_feature_aliases"]["a"]) == ["b"]
++
++
++def test_fit_without_features_config_keeps_all_columns(cleanup):
++    description = fit(Constants.yaml_file)
++    assert "sick" not in description["input_features"]
++    assert description["dropped_features"] == {
++        "excluded": [],
++        "constant": [],
++        "duplicate": [],
++    }
++
++
++def test_exclude_single_column(cleanup):
++    description = fit(EXCLUDE_YAML)
++    assert description["input_features"] == [
++        "a",
++        "d",
++        "e",
++    ]
++    assert description["dropped_features"]["excluded"] == ["c", "extra"]
++
++
++def test_predict_applies_the_persisted_schema(cleanup):
++    fit(INCLUDE_YAML)
++    predictions = predict(predict_data)
++    assert list(predictions.columns) == ["sick"]
++
++
++def test_predict_ignores_extra_columns_and_accepts_aliases(cleanup):
++    fit(INCLUDE_YAML)
++    expected = predict(predict_data)
++
++    data = pd.read_csv(predict_data)
++    # use the duplicate of "a" and add an unknown column
++    data["unknown"] = data["a"]
++    alias_data = data.drop(columns=["a"])[["d", "b", "extra", "unknown"]]
++    path = Constants.cwd / "alias_data.csv"
++    alias_data.to_csv(path, index=False)
++    try:
++        assert predict(path).equals(expected)
++    finally:
++        os.remove(path)
++
++
++def test_predict_raises_on_missing_features(cleanup):
++    fit(INCLUDE_YAML)
++    data = pd.read_csv(predict_data).drop(columns=["d"])
++    path = Constants.cwd / "missing_data.csv"
++    data.to_csv(path, index=False)
++    try:
++        with pytest.raises(Exception) as exc:
++            predict(path)
++        assert "d" in str(exc.value)
++    finally:
++        os.remove(path)
++
++
++def test_predict_raises_on_conflicting_duplicates(cleanup):
++    fit(INCLUDE_YAML)
++    data = pd.read_csv(predict_data)
++    data["b"] = data["a"] + 1
++    path = Constants.cwd / "conflicting_data.csv"
++    data.to_csv(path, index=False)
++    try:
++        with pytest.raises(Exception) as exc:
++            predict(path)
++        message = str(exc.value)
++        assert "a" in message and "b" in message
++    finally:
++        os.remove(path)
++
++
++def test_evaluate_applies_the_persisted_schema(cleanup):
++    fit(INCLUDE_YAML)
++    Igel(
++        cmd="evaluate",
++        data_path=Constants.features_train_data,
++        model_path=Constants.model_file,
++        description_file=Constants.description_file,
++    )
++    assert Constants.evaluation_file.exists()
++
++
++def test_multi_target_and_clustering_models(cleanup):
++    description = fit(MULTI_TARGET_YAML, data_path=Constants.multi_target_data)
++    assert description["input_features"] == ["x3", "x1", "x2"]
++    assert description["target"] == ["y1", "y2"]
++
++    description = fit(CLUSTERING_YAML)
++    assert description["input_features"] == ["a", "d", "e", "extra"]
++    assert description["duplicate_feature_aliases"] == {"a": ["b"]}
++    assert description["dropped_features"]["excluded"] == ["sick"]
++    assert description["dropped_features"]["constant"] == ["c"]
++    assert description["dropped_features"]["duplicate"] == ["b"]
++
++
++def test_export_uses_the_input_features_of_the_description(cleanup):
++    fit(INCLUDE_YAML)
++    Igel(cmd="export", model_path=Constants.model_file)
++    assert Constants.onnx_model_file.exists()
++    onnx = pytest.importorskip("onnx")
++    model = onnx.load(str(Constants.onnx_model_file))
++    shape = model.graph.input[0].type.tensor_type.shape.dim[1].dim_value
++    assert shape == len(json.load(open(Constants.description_file))["input_features"])
++
++
++@pytest.mark.parametrize(
++    "props, expected",
++    [
++        ({"include": ["nope"]}, "nope"),
++        ({"include": ["a", "a"]}, "duplicated"),
++        ({"exclude": ["a", "a"]}, "duplicated"),
++        ({"include": ["sick"]}, "target"),
++        ({"exclude": ["sick"]}, "target"),
++        (
++            {"exclude": ["a", "b", "c", "d", "e", "extra"]},
++            "removes every",
++        ),
++        ({"include": ["c"], "drop_constant": True}, "removes every"),
++        ({"include": 42}, "column name"),
++    ],
++)
++def test_invalid_features_configuration(cleanup, tmp_yaml, props, expected):
++    with pytest.raises(Exception) as exc:
++        fit(tmp_yaml(props))
++    assert expected in str(exc.value)
++
++
++def test_rest_predict_returns_400(cleanup):
++    fit(INCLUDE_YAML)
++    from fastapi.testclient import TestClient
++
++    from igel.constants import Constants as IgConstants
++    from igel.servers.fastapi_server import app
++
++    os.environ[IgConstants.model_results_path] = str(Constants.model_results_dir)
++    client = TestClient(app)
++
++    valid = {"d": [0.1, 0.2], "a": [1, 2]}
++    response = client.post("/predict", json=valid)
++    assert response.status_code == 200
++    assert "prediction" in response.json()
++
++    response = client.post("/predict", json={"d": [0.1]})
++    assert response.status_code == 400
++    assert "a" in response.json()["detail"]

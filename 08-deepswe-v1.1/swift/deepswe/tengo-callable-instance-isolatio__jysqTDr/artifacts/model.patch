@@ -1,0 +1,1059 @@
+diff --git a/docs/interoperability.md b/docs/interoperability.md
+index df48ce8..7f66be5 100644
+--- a/docs/interoperability.md
++++ b/docs/interoperability.md
+@@ -5,6 +5,7 @@
+ - [Using Scripts](#using-scripts)
+   - [Type Conversion Table](#type-conversion-table)
+   - [User Types](#user-types)
++  - [Calling Script Functions](#calling-script-functions)
+ - [Sandbox Environments](#sandbox-environments)
+ - [Concurrency](#concurrency)
+ - [Compiler and VM](#compiler-and-vm)
+@@ -138,6 +139,62 @@ performance overhead. See
+ [Object Types](https://github.com/d5/tengo/blob/master/docs/objects.md) for
+ more details.
+ 
++### Calling Script Functions
++
++Functions and closures that are defined in the script are callable from Go
++using [Object.Call](https://godoc.org/github.com/d5/tengo#Object.Call). They
++are executed with the same environment _(i.e. the global variables, the
++imported modules and the captured variables)_ that they have in the script.
++
++```golang
++s := tengo.NewScript([]byte(`
++sum := 0
++add := func(a, b) { sum += a + b; return sum }
++`))
++c, err := s.Run()
++if err != nil {
++    panic(err)
++}
++
++// call the script function from Go
++ret, err := c.Get("add").Object().Call(&tengo.Int{Value: 3}, &tengo.Int{Value: 4})
++if err != nil {
++    panic(err)
++}
++fmt.Println(ret)    // prints "7"
++fmt.Println(c.Get("sum").Int())  // prints "7"
++```
++
++Closures, and, functions that are stored inside arrays or maps are callable
++too.
++
++```golang
++c.Get("handlers").Object().(*tengo.Array).Value[0].Call(&tengo.Int{Value: 1})
++```
++
++Functions and closures are also callable when they are passed to the user
++functions _(using [Script.Add](https://godoc.org/github.com/d5/tengo#Script.Add))_
++as arguments.
++
++```golang
++s.Add("apply", &tengo.UserFunction{Value: func(args ...tengo.Object) (tengo.Object, error) {
++    return args[0].Call(args[1:]...)
++}})
++```
++
++If a runtime error occurs during the call, it's returned as an error with the
++same message _(including the source positions)_ as the ones that are reported
++for the errors in the script.
++
++Functions that are transferred into another
++[Compiled](https://godoc.org/github.com/d5/tengo#Compiled) instance _(using
++[Compiled.Set](https://godoc.org/github.com/d5/tengo#Compiled.Set))_, or, the
++ones that are copied with
++[Compiled.Clone](https://godoc.org/github.com/d5/tengo#Compiled.Clone), are
++isolated from their source instance: the variables that are captured by the
++closures are copied as they are at the transfer time, and, the global
++variables are resolved against the destination instance.
++
+ ## Sandbox Environments
+ 
+ To securely compile and execute _potentially_ unsafe script code, you can use
+diff --git a/docs/objects.md b/docs/objects.md
+index 99b4eb6..20008d7 100644
+--- a/docs/objects.md
++++ b/docs/objects.md
+@@ -140,6 +140,12 @@ Call(args ...Object) (ret Object, err error)
+ Call should take an arbitrary number of arguments and return a return value
+ and/or an error, which the VM will consider as a run-time error.
+ 
++Callable values _(e.g. the compiled functions and closures that are obtained
++from a [Compiled](https://godoc.org/github.com/d5/tengo#Compiled) instance)_
++can be invoked from Go as well. See
++[Calling Script Functions](https://github.com/d5/tengo/blob/master/docs/interoperability.md#calling-script-functions)
++for more details.
++
+ #### Iterable Objects
+ 
+ If a type is iterable, its values can be used in `for-in` statements
+diff --git a/errors.go b/errors.go
+index 8ef610a..b1becf2 100644
+--- a/errors.go
++++ b/errors.go
+@@ -52,6 +52,11 @@ var (
+ 
+ 	// ErrInvalidRangeStep is an error where the step parameter is less than or equal to 0 when using builtin range function.
+ 	ErrInvalidRangeStep = errors.New("range step must be greater than 0")
++
++	// ErrUnboundFunction is an error where a compiled function is not bound
++	// to a script runtime, thus, it cannot be invoked.
++	ErrUnboundFunction = errors.New(
++		"compiled function is not bound to a runtime")
+ )
+ 
+ // ErrInvalidArgumentType represents an invalid argument value type error.
+diff --git a/objects.go b/objects.go
+index ef9185f..3d5808f 100644
+--- a/objects.go
++++ b/objects.go
+@@ -576,6 +576,11 @@ type CompiledFunction struct {
+ 	VarArgs       bool
+ 	SourceMap     map[int]parser.Pos
+ 	Free          []*ObjectPtr
++
++	// rt is the runtime that this function value is bound to. It's set when
++	// the function (or the closure) value is created or loaded by a virtual
++	// machine, and it's required to invoke the function from Go.
++	rt *vmRuntime
+ }
+ 
+ // TypeName returns the name of the type.
+@@ -600,7 +605,22 @@ func (o *CompiledFunction) Copy() Object {
+ 		NumLocals:     o.NumLocals,
+ 		NumParameters: o.NumParameters,
+ 		VarArgs:       o.VarArgs,
++		SourceMap:     o.SourceMap,
+ 		Free:          append([]*ObjectPtr{}, o.Free...), // DO NOT Copy() of elements; these are variable pointers
++		rt:            o.rt,
++	}
++}
++
++// bind returns a copy of the function bound to the given runtime.
++func (o *CompiledFunction) bind(rt *vmRuntime) *CompiledFunction {
++	return &CompiledFunction{
++		Instructions:  o.Instructions,
++		NumLocals:     o.NumLocals,
++		NumParameters: o.NumParameters,
++		VarArgs:       o.VarArgs,
++		SourceMap:     o.SourceMap,
++		Free:          o.Free,
++		rt:            rt,
+ 	}
+ }
+ 
+@@ -626,6 +646,19 @@ func (o *CompiledFunction) CanCall() bool {
+ 	return true
+ }
+ 
++// Call invokes the compiled function (or the closure) with the given
++// arguments and returns the result. The function is executed in the runtime
++// (i.e. the globals, the constants and the imports) that it's bound to, so
++// it behaves exactly like it's called from the script. It returns an error if
++// the function is not created by a compiled script (i.e. it's not bound to a
++// runtime).
++func (o *CompiledFunction) Call(args ...Object) (Object, error) {
++	if o.rt == nil {
++		return nil, ErrUnboundFunction
++	}
++	return o.rt.call(o, args)
++}
++
+ // Error represents an error value.
+ type Error struct {
+ 	ObjectImpl
+diff --git a/runtime.go b/runtime.go
+new file mode 100644
+index 0000000..1ceaec4
+--- /dev/null
++++ b/runtime.go
+@@ -0,0 +1,319 @@
++package tengo
++
++import (
++	"fmt"
++	"sync/atomic"
++
++	"github.com/d5/tengo/v2/parser"
++)
++
++// vmRuntime holds the execution environment (i.e. the constants, the globals,
++// the source file set and the allocation limit) of a compiled script. Function
++// and closure values that are created or loaded by a VM are bound to the
++// runtime they are created in, so that they can be invoked from Go outside of
++// the virtual machine with the exact same environment.
++type vmRuntime struct {
++	constants []Object
++	globals   []Object
++	fileSet   *parser.SourceFileSet
++	maxAllocs int64
++}
++
++// bindConstant returns the constant at the given index. If the constant is a
++// compiled function, a copy bound to the runtime is returned so that the
++// function can be invoked from Go outside of the virtual machine.
++func (r *vmRuntime) bindConstant(idx int, cache map[int]*CompiledFunction) Object {
++	if fn, ok := cache[idx]; ok {
++		return fn
++	}
++	fn := r.constants[idx].(*CompiledFunction).bind(r)
++	cache[idx] = fn
++	return fn
++}
++
++// newVMRuntime creates a runtime for the given bytecode and globals.
++func newVMRuntime(
++	bytecode *Bytecode,
++	globals []Object,
++	maxAllocs int64,
++) *vmRuntime {
++	if globals == nil {
++		globals = make([]Object, GlobalsSize)
++	}
++	return &vmRuntime{
++		constants: bytecode.Constants,
++		globals:   globals,
++		fileSet:   bytecode.FileSet,
++		maxAllocs: maxAllocs,
++	}
++}
++
++// runtimeWithGlobals returns a runtime that shares the constants and the
++// source file set of this runtime with the globals of the given runtime. It
++// is used when the callable values are transferred into another compiled
++// script instance: the function bodies are still executed with their own
++// constants, but, the global variables are resolved against the destination
++// instance.
++func (r *vmRuntime) runtimeWithGlobals(globals *vmRuntime) *vmRuntime {
++	if globals == r {
++		return r
++	}
++	return &vmRuntime{
++		constants: r.constants,
++		globals:   globals.globals,
++		fileSet:   r.fileSet,
++		maxAllocs: globals.maxAllocs,
++	}
++}
++
++// suspendFunc is a dummy function used as the (synthetic) main frame of the
++// virtual machines that are created to invoke a compiled function from Go.
++var suspendFunc = &CompiledFunction{
++	Instructions: []byte{byte(parser.OpSuspend)},
++}
++
++// newCallVM creates a VM that is ready to invoke a function in the runtime.
++// The synthetic main frame just suspends the virtual machine when the
++// function frame returns.
++func (r *vmRuntime) newCallVM() *VM {
++	v := &VM{
++		vmRuntime:   r,
++		sp:          0,
++		framesIndex: 1,
++		ip:          -1,
++		allocs:      r.maxAllocs + 1,
++	}
++	v.frames[0].fn = suspendFunc
++	v.frames[0].ip = -1
++	v.frames[0].basePointer = 0
++	v.curFrame = &v.frames[0]
++	v.curInsts = v.frames[0].fn.Instructions
++	return v
++}
++
++// call invokes the compiled function with the given arguments and returns the
++// result. The function is executed in a new virtual machine that shares the
++// globals, the constants and the source file set of the runtime.
++func (r *vmRuntime) call(fn *CompiledFunction, args []Object) (Object, error) {
++	args, err := r.callArgs(fn, args)
++	if err != nil {
++		return nil, err
++	}
++	numArgs := len(args)
++	if 1+fn.NumLocals > StackSize {
++		return nil, ErrStackOverflow
++	}
++
++	v := r.newCallVM()
++	v.frames[1].fn = fn
++	v.frames[1].freeVars = fn.Free
++	v.frames[1].ip = -1
++	v.frames[1].basePointer = 1
++	v.curFrame = &v.frames[1]
++	v.curInsts = fn.Instructions
++	v.framesIndex = 2
++	v.ip = -1
++	v.sp = 1 + fn.NumLocals
++
++	// stack[0] is reserved for the return value of the function
++	v.stack[0] = UndefinedValue
++	for i, arg := range args {
++		if arg == nil {
++			arg = UndefinedValue
++		}
++		v.stack[1+i] = arg
++	}
++	for i := numArgs; i < fn.NumLocals; i++ {
++		v.stack[1+i] = UndefinedValue
++	}
++
++	v.run()
++	atomic.StoreInt64(&v.aborting, 0)
++	if v.err != nil {
++		// the synthetic main frame (frame 0) is not part of the error
++		return nil, v.wrapError(2)
++	}
++	ret := v.stack[0]
++	if ret == nil {
++		ret = UndefinedValue
++	}
++	return ret, nil
++}
++
++// callArgs normalizes the call arguments of the function like the virtual
++// machine does (i.e. it rolls up the variadic arguments into an array).
++func (r *vmRuntime) callArgs(
++	fn *CompiledFunction,
++	args []Object,
++) ([]Object, error) {
++	numArgs := len(args)
++	if fn.VarArgs {
++		// if the function is variadic,
++		// roll up all variadic parameters into an array
++		realArgs := fn.NumParameters - 1
++		varArgs := numArgs - realArgs
++		if varArgs >= 0 {
++			rolledUp := make([]Object, varArgs)
++			copy(rolledUp, args[realArgs:])
++			newArgs := make([]Object, realArgs+1)
++			copy(newArgs, args[:realArgs])
++			newArgs[realArgs] = &Array{Value: rolledUp}
++			args = newArgs
++			numArgs = realArgs + 1
++		}
++	}
++	if numArgs != fn.NumParameters {
++		if fn.VarArgs {
++			return nil, fmt.Errorf(
++				"wrong number of arguments: want>=%d, got=%d",
++				fn.NumParameters-1, numArgs)
++		}
++		return nil, fmt.Errorf(
++			"wrong number of arguments: want=%d, got=%d",
++			fn.NumParameters, numArgs)
++	}
++	return args, nil
++}
++
++// binder holds the state of a value transfer between the runtimes. It keeps
++// track of the values that are already copied so that the values (and the
++// variables) that are shared by the source can stay shared by the copy.
++type binder struct {
++	rt        *vmRuntime // destination runtime
++	runtimes  map[*vmRuntime]*vmRuntime
++	seen      map[Object]Object
++	pointers  map[*ObjectPtr]*ObjectPtr
++	copyOther bool
++}
++
++func newBinder(rt *vmRuntime, copyOther bool) *binder {
++	return &binder{
++		rt:        rt,
++		runtimes:  make(map[*vmRuntime]*vmRuntime),
++		seen:      make(map[Object]Object),
++		pointers:  make(map[*ObjectPtr]*ObjectPtr),
++		copyOther: copyOther,
++	}
++}
++
++// runtime returns the runtime to be bound to a function that is compiled in
++// the given source runtime.
++func (b *binder) runtime(src *vmRuntime) *vmRuntime {
++	if src == nil {
++		return b.rt
++	}
++	if rt, ok := b.runtimes[src]; ok {
++		return rt
++	}
++	rt := src.runtimeWithGlobals(b.rt)
++	b.runtimes[src] = rt
++	return rt
++}
++
++// object returns the object with all the compiled functions and closures that
++// are reachable from it bound to the destination runtime. Composite values
++// (arrays and maps) and the variables that are captured by the closures are
++// copied as well, so that the source and the destination values are isolated
++// from each other.
++func (b *binder) object(obj Object) Object {
++	if obj == nil {
++		return nil
++	}
++	switch o := obj.(type) {
++	case *CompiledFunction:
++		if c, ok := b.seen[o]; ok {
++			return c
++		}
++		c := &CompiledFunction{
++			Instructions:  o.Instructions,
++			NumLocals:     o.NumLocals,
++			NumParameters: o.NumParameters,
++			VarArgs:       o.VarArgs,
++			SourceMap:     o.SourceMap,
++			Free:          make([]*ObjectPtr, len(o.Free)),
++			rt:            b.runtime(o.rt),
++		}
++		b.seen[o] = c
++		for i, p := range o.Free {
++			c.Free[i] = b.pointer(p)
++		}
++		return c
++	case *Array:
++		if a, ok := b.seen[o]; ok {
++			return a
++		}
++		a := &Array{Value: make([]Object, len(o.Value))}
++		b.seen[o] = a
++		for i, elem := range o.Value {
++			a.Value[i] = b.object(elem)
++		}
++		return a
++	case *ImmutableArray:
++		if a, ok := b.seen[o]; ok {
++			return a
++		}
++		a := &ImmutableArray{Value: make([]Object, len(o.Value))}
++		b.seen[o] = a
++		for i, elem := range o.Value {
++			a.Value[i] = b.object(elem)
++		}
++		return a
++	case *Map:
++		if m, ok := b.seen[o]; ok {
++			return m
++		}
++		m := &Map{Value: make(map[string]Object, len(o.Value))}
++		b.seen[o] = m
++		for k, elem := range o.Value {
++			m.Value[k] = b.object(elem)
++		}
++		return m
++	case *ImmutableMap:
++		if m, ok := b.seen[o]; ok {
++			return m
++		}
++		m := &ImmutableMap{Value: make(map[string]Object, len(o.Value))}
++		b.seen[o] = m
++		for k, elem := range o.Value {
++			m.Value[k] = b.object(elem)
++		}
++		return m
++	}
++	if b.copyOther {
++		return obj.Copy()
++	}
++	return obj
++}
++
++// pointer returns a copy of the free variable that points to a copy of the
++// value it holds. The same free variable is copied only once to preserve the
++// variables that are shared by multiple closures.
++func (b *binder) pointer(p *ObjectPtr) *ObjectPtr {
++	if p == nil {
++		return nil
++	}
++	if c, ok := b.pointers[p]; ok {
++		return c
++	}
++	var val Object
++	if p.Value != nil {
++		val = b.object(*p.Value)
++	}
++	c := &ObjectPtr{Value: &val}
++	b.pointers[p] = c
++	return c
++}
++
++// bindValue transfers the object into the runtime: all the compiled functions
++// and closures (and everything that is reachable from them) are copied and
++// bound to the new runtime so that the source and the destination instances
++// are isolated from each other.
++func bindValue(obj Object, rt *vmRuntime) Object {
++	return newBinder(rt, false).object(obj)
++}
++
++// bindGlobals returns the copy of the object for the runtime of a cloned
++// compiled script.
++func bindGlobals(obj Object, rt *vmRuntime) Object {
++	return newBinder(rt, true).object(obj)
++}
+diff --git a/script.go b/script.go
+index d2023c4..ee32fc3 100644
+--- a/script.go
++++ b/script.go
+@@ -133,12 +133,20 @@ func (s *Script) Compile() (*Compiled, error) {
+ 			return nil, fmt.Errorf("exceeding constant objects limit: %d", cnt)
+ 		}
+ 	}
+-	return &Compiled{
++	compiled := &Compiled{
+ 		globalIndexes: globalIndexes,
+ 		bytecode:      bytecode,
+ 		globals:       globals,
+ 		maxAllocs:     s.maxAllocs,
+-	}, nil
++	}
++	// bind the callable script variables to the runtime of this instance
++	rt := compiled.vmRuntime()
++	for idx, g := range globals {
++		if g != nil {
++			globals[idx] = bindValue(g, rt)
++		}
++	}
++	return compiled, nil
+ }
+ 
+ // Run compiles and runs the scripts. Use returned compiled object to access
+@@ -199,15 +207,26 @@ type Compiled struct {
+ 	bytecode      *Bytecode
+ 	globals       []Object
+ 	maxAllocs     int64
++	runtime       *vmRuntime // runtime of the function values (call lock)
+ 	lock          sync.RWMutex
+ }
+ 
++// vmRuntime returns the runtime of the compiled script. The compiled
++// functions and the closures that are exposed from this instance are bound
++// to this runtime, so that they can be invoked from Go.
++func (c *Compiled) vmRuntime() *vmRuntime {
++	if c.runtime == nil {
++		c.runtime = newVMRuntime(c.bytecode, c.globals, c.maxAllocs)
++	}
++	return c.runtime
++}
++
+ // Run executes the compiled script in the virtual machine.
+ func (c *Compiled) Run() error {
+ 	c.lock.Lock()
+ 	defer c.lock.Unlock()
+ 
+-	v := NewVM(c.bytecode, c.globals, c.maxAllocs)
++	v := newVM(c.vmRuntime(), c.bytecode)
+ 	return v.Run()
+ }
+ 
+@@ -216,7 +235,7 @@ func (c *Compiled) RunContext(ctx context.Context) (err error) {
+ 	c.lock.Lock()
+ 	defer c.lock.Unlock()
+ 
+-	v := NewVM(c.bytecode, c.globals, c.maxAllocs)
++	v := newVM(c.vmRuntime(), c.bytecode)
+ 	ch := make(chan error, 1)
+ 	go func() {
+ 		defer func() {
+@@ -265,10 +284,12 @@ func (c *Compiled) Clone() *Compiled {
+ 		globals:       make([]Object, len(c.globals)),
+ 		maxAllocs:     c.maxAllocs,
+ 	}
+-	// copy global objects
++	// copy global objects; the compiled functions and the closures are bound
++	// to the runtime of the clone to keep the instances isolated
++	rt := clone.vmRuntime()
+ 	for idx, g := range c.globals {
+ 		if g != nil {
+-			clone.globals[idx] = g.Copy()
++			clone.globals[idx] = bindGlobals(g, rt)
+ 		}
+ 	}
+ 	return clone
+@@ -342,6 +363,8 @@ func (c *Compiled) Set(name string, value interface{}) error {
+ 	if !ok {
+ 		return fmt.Errorf("'%s' is not defined", name)
+ 	}
+-	c.globals[idx] = obj
++	// bind the (callable) values to the runtime of this instance so that
++	// they can be invoked from Go with this instance's globals
++	c.globals[idx] = bindValue(obj, c.vmRuntime())
+ 	return nil
+ }
+diff --git a/script_call_test.go b/script_call_test.go
+new file mode 100644
+index 0000000..ab6d849
+--- /dev/null
++++ b/script_call_test.go
+@@ -0,0 +1,354 @@
++package tengo_test
++
++import (
++	"strings"
++	"sync"
++	"testing"
++
++	"github.com/d5/tengo/v2"
++	"github.com/d5/tengo/v2/require"
++)
++
++func callTestFunc(t *testing.T, o tengo.Object, args ...tengo.Object) tengo.Object {
++	t.Helper()
++	require.NotNil(t, o)
++	require.True(t, o.CanCall(), "not callable")
++	ret, err := o.Call(args...)
++	require.NoError(t, err)
++	require.NotNil(t, ret)
++	return ret
++}
++
++func TestCompiled_CallFunction(t *testing.T) {
++	s := tengo.NewScript([]byte(`
++	add := func(a, b) { return a + b }
++	factorial := func(n) {
++		if n <= 1 { return 1 }
++		return n * factorial(n-1)
++	}
++	vsum := func(a, ...rest) {
++		sum := a
++		for x in rest { sum += x }
++		return sum
++	}
++	novalue := func() {}
++	`))
++	c, err := s.Run()
++	require.NoError(t, err)
++
++	ret := callTestFunc(t, c.Get("add").Object(),
++		&tengo.Int{Value: 3}, &tengo.Int{Value: 4})
++	require.Equal(t, int64(7), ret.(*tengo.Int).Value)
++
++	ret = callTestFunc(t, c.Get("factorial").Object(),
++		&tengo.Int{Value: 5})
++	require.Equal(t, int64(120), ret.(*tengo.Int).Value)
++
++	// variadic functions
++	ret = callTestFunc(t, c.Get("vsum").Object(),
++		&tengo.Int{Value: 1}, &tengo.Int{Value: 2}, &tengo.Int{Value: 3})
++	require.Equal(t, int64(6), ret.(*tengo.Int).Value)
++	ret = callTestFunc(t, c.Get("vsum").Object(), &tengo.Int{Value: 1})
++	require.Equal(t, int64(1), ret.(*tengo.Int).Value)
++
++	// no return value
++	ret = callTestFunc(t, c.Get("novalue").Object())
++	require.Equal(t, tengo.UndefinedValue, ret)
++
++	// wrong number of arguments
++	_, err = c.Get("add").Object().Call(&tengo.Int{Value: 1})
++	require.Error(t, err)
++}
++
++func TestCompiled_CallUnboundFunction(t *testing.T) {
++	_, err := (&tengo.CompiledFunction{}).Call()
++	require.Error(t, err)
++}
++
++func TestCompiled_CallClosure(t *testing.T) {
++	s := tengo.NewScript([]byte(`
++	counter := func() {
++		n := 0
++		return func() { n++; return n }
++	}
++	c := counter()
++	`))
++	c, err := s.Run()
++	require.NoError(t, err)
++
++	require.Equal(t, int64(1),
++		callTestFunc(t, c.Get("c").Object()).(*tengo.Int).Value)
++	require.Equal(t, int64(2),
++		callTestFunc(t, c.Get("c").Object()).(*tengo.Int).Value)
++
++	// functions (and closures) that are returned from Go calls are callable
++	ret := callTestFunc(t, c.Get("counter").Object())
++	fn, ok := ret.(*tengo.CompiledFunction)
++	require.True(t, ok)
++	require.True(t, fn.CanCall())
++	require.Equal(t, int64(1), callTestFunc(t, fn).(*tengo.Int).Value)
++	require.Equal(t, int64(2), callTestFunc(t, fn).(*tengo.Int).Value)
++}
++
++func TestCompiled_CallNestedValues(t *testing.T) {
++	s := tengo.NewScript([]byte(`
++	counter := func() { n := 0; return func() { n++; return n } }
++	c := counter()
++	add := func(a, b) { return a + b }
++	values := [add, [c], {fn: c, list: [c]}]
++	`))
++	c, err := s.Run()
++	require.NoError(t, err)
++
++	values := c.Get("values").Object().(*tengo.Array)
++	ret := callTestFunc(t, values.Value[0],
++		&tengo.Int{Value: 1}, &tengo.Int{Value: 2})
++	require.Equal(t, int64(3), ret.(*tengo.Int).Value)
++
++	// closures inside arrays and maps are callable and they share their
++	// captured variables
++	for i, o := range []tengo.Object{
++		values.Value[1].(*tengo.Array).Value[0],
++		values.Value[2].(*tengo.Map).Value["fn"],
++		values.Value[2].(*tengo.Map).Value["list"].(*tengo.Array).Value[0],
++		c.Get("c").Object(),
++	} {
++		// they all share the same captured variable
++		require.Equal(t, int64(i+1), callTestFunc(t, o).(*tengo.Int).Value)
++	}
++	require.Equal(t, int64(5),
++		callTestFunc(t, c.Get("c").Object()).(*tengo.Int).Value)
++}
++
++func TestCompiled_CallFromGoCallback(t *testing.T) {
++	s := tengo.NewScript([]byte(`
++	add := func(a, b) { return a + b }
++	out := apply(add, 20, 22)
++	`))
++	require.NoError(t, s.Add("apply", &tengo.UserFunction{Value: func(
++		args ...tengo.Object,
++	) (tengo.Object, error) {
++		return args[0].Call(args[1:]...)
++	}}))
++	c, err := s.Run()
++	require.NoError(t, err)
++	require.Equal(t, 42, c.Get("out").Int())
++}
++
++func TestCompiled_CallModuleFunction(t *testing.T) {
++	s := tengo.NewScript([]byte(`
++	m := import("mymod")
++	f := m.adder(10)
++	values := [m.mul]
++	`))
++	mods := tengo.NewModuleMap()
++	mods.AddSourceModule("mymod", []byte(`
++	export {
++		adder: func(n) { return func(x) { return x + n } },
++		mul: func(x) { return x * 2 }
++	}
++	`))
++	s.SetImports(mods)
++	c, err := s.Run()
++	require.NoError(t, err)
++
++	ret := callTestFunc(t, c.Get("f").Object(), &tengo.Int{Value: 5})
++	require.Equal(t, int64(15), ret.(*tengo.Int).Value)
++	arr := c.Get("values").Object().(*tengo.Array)
++	ret = callTestFunc(t, arr.Value[0], &tengo.Int{Value: 21})
++	require.Equal(t, int64(42), ret.(*tengo.Int).Value)
++}
++
++func TestCompiled_CallRuntimeError(t *testing.T) {
++	s := tengo.NewScript([]byte(`
++	f := func(a) {
++		g := func(b) { return b[0] }
++		return g(a)
++	}
++	`))
++	c, err := s.Run()
++	require.NoError(t, err)
++
++	_, err = c.Get("f").Object().Call(&tengo.Int{Value: 1})
++	require.Error(t, err)
++	require.Equal(t, `Runtime Error: not indexable: int
++	at (main):3:27
++	at (main):4:10`, err.Error())
++}
++
++func TestCompiled_CallGlobals(t *testing.T) {
++	s := tengo.NewScript([]byte(`
++	count := 0
++	inc := func() { count++; return count }
++	`))
++	c, err := s.Run()
++	require.NoError(t, err)
++
++	for i := 1; i <= 3; i++ {
++		ret := callTestFunc(t, c.Get("inc").Object())
++		require.Equal(t, int64(i), ret.(*tengo.Int).Value)
++		require.Equal(t, i, c.Get("count").Int())
++	}
++}
++
++func TestCompiled_CloneCallIsolation(t *testing.T) {
++	s := tengo.NewScript([]byte(`
++	counter := func() { n := 0; return func() { n++; return n } }
++	c := counter()
++	values := [counter()]
++	`))
++	c, err := s.Run()
++	require.NoError(t, err)
++
++	clone := c.Clone()
++	require.Equal(t, int64(1),
++		callTestFunc(t, c.Get("c").Object()).(*tengo.Int).Value)
++	require.Equal(t, int64(1),
++		callTestFunc(t, clone.Get("c").Object()).(*tengo.Int).Value)
++	require.Equal(t, int64(2),
++		callTestFunc(t, c.Get("c").Object()).(*tengo.Int).Value)
++
++	// the callables inside the arrays are isolated as well
++	cloneArr := clone.Get("values").Object().(*tengo.Array).Value[0]
++	srcArr := c.Get("values").Object().(*tengo.Array).Value[0]
++	require.Equal(t, int64(1), callTestFunc(t, cloneArr).(*tengo.Int).Value)
++	require.Equal(t, int64(1), callTestFunc(t, srcArr).(*tengo.Int).Value)
++}
++
++func TestCompiled_SetCallIsolation(t *testing.T) {
++	s := tengo.NewScript([]byte(`
++	counter := func() { n := 0; return func() { n++; return n } }
++	c := counter()
++	c()
++	values := [counter()]
++	`))
++	c, err := s.Run()
++	require.NoError(t, err)
++
++	s2 := tengo.NewScript([]byte(`
++	x := 0
++	c := undefined
++	values := undefined
++	`))
++	c2, err := s2.Run()
++	require.NoError(t, err)
++
++	require.NoError(t, c2.Set("c", c.Get("c").Object()))
++	require.NoError(t, c2.Set("values", c.Get("values").Object()))
++
++	// the captured variables are copied as they are at the transfer time
++	require.Equal(t, int64(2),
++		callTestFunc(t, c2.Get("c").Object()).(*tengo.Int).Value)
++	require.Equal(t, int64(2),
++		callTestFunc(t, c.Get("c").Object()).(*tengo.Int).Value)
++	require.Equal(t, int64(3),
++		callTestFunc(t, c2.Get("c").Object()).(*tengo.Int).Value)
++
++	// the callables inside the values are isolated as well
++	cloneArr := c2.Get("values").Object().(*tengo.Array).Value[0]
++	srcArr := c.Get("values").Object().(*tengo.Array).Value[0]
++	require.Equal(t, int64(1), callTestFunc(t, cloneArr).(*tengo.Int).Value)
++	require.Equal(t, int64(1), callTestFunc(t, srcArr).(*tengo.Int).Value)
++	require.Equal(t, int64(2), callTestFunc(t, srcArr).(*tengo.Int).Value)
++}
++
++func TestCompiled_SetCallNestedIsolation(t *testing.T) {
++	s := tengo.NewScript([]byte(`
++	counter := func() { n := 0; return func() { n++; return n } }
++	c := counter()
++	values := {list: [[c]], frozen: immutable({fn: c})}
++	`))
++	c, err := s.Run()
++	require.NoError(t, err)
++
++	s2 := tengo.NewScript([]byte(`v := undefined`))
++	c2, err := s2.Run()
++	require.NoError(t, err)
++	require.NoError(t, c2.Set("v", c.Get("values").Object()))
++
++	dstValues := c2.Get("v").Object().(*tengo.Map)
++	require.IsType(t, &tengo.Map{}, dstValues)
++	dstFrozen := dstValues.Value["frozen"].(*tengo.ImmutableMap)
++	dstList := dstValues.Value["list"].(*tengo.Array).Value[0].(*tengo.Array)
++	dstInner := dstList.Value[0]
++	require.IsType(t, &tengo.CompiledFunction{}, dstInner)
++
++	srcValues := c.Get("values").Object().(*tengo.Map)
++	srcList := srcValues.Value["list"].(*tengo.Array).Value[0].(*tengo.Array)
++	srcInner := srcList.Value[0]
++
++	// the transferred closures are isolated from the source ones, and, they
++	// are callable inside the nested arrays and maps
++	require.Equal(t, int64(1), callTestFunc(t, dstInner).(*tengo.Int).Value)
++	// the same closure is shared by the nested values
++	require.Equal(t, int64(2),
++		callTestFunc(t, dstFrozen.Value["fn"]).(*tengo.Int).Value)
++	require.Equal(t, int64(1),
++		callTestFunc(t, srcInner).(*tengo.Int).Value)
++
++	// the source value is not modified by the transfer
++	require.IsType(t, &tengo.ImmutableMap{}, srcValues.Value["frozen"])
++}
++
++func TestCompiled_SetCallGlobals(t *testing.T) {
++	s := tengo.NewScript([]byte(`
++	greeting := "hello"
++	g := func() { return greeting + "!" }
++	`))
++	c, err := s.Run()
++	require.NoError(t, err)
++
++	s2 := tengo.NewScript([]byte(`
++	greeting := "howdy"
++	g := undefined
++	`))
++	c2, err := s2.Run()
++	require.NoError(t, err)
++	require.NoError(t, c2.Set("g", c.Get("g").Object()))
++
++	// the global variables are resolved against the destination instance
++	ret := callTestFunc(t, c2.Get("g").Object())
++	require.Equal(t, "howdy!", ret.(*tengo.String).Value)
++	ret = callTestFunc(t, c.Get("g").Object())
++	require.Equal(t, "hello!", ret.(*tengo.String).Value)
++}
++
++func TestCompiled_CallConcurrentClones(t *testing.T) {
++	s := tengo.NewScript([]byte(`
++	counter := func() { n := 0; return func() { n++; return n } }
++	c := counter()
++	`))
++	c, err := s.Run()
++	require.NoError(t, err)
++
++	var wg sync.WaitGroup
++	for i := 0; i < 8; i++ {
++		clone := c.Clone()
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for j := 1; j <= 100; j++ {
++				ret := callTestFunc(t, clone.Get("c").Object())
++				require.Equal(t, int64(j), ret.(*tengo.Int).Value)
++			}
++		}()
++	}
++	wg.Wait()
++}
++
++func TestCompiled_CallErrorFormat(t *testing.T) {
++	s := tengo.NewScript([]byte(`
++	f := func(n) {
++		if n == 0 { return 1 + undefined }
++		return f(n-1) + 0
++	}
++	`))
++	c, err := s.Run()
++	require.NoError(t, err)
++
++	_, err = c.Get("f").Object().Call(&tengo.Int{Value: 2})
++	require.Error(t, err)
++	msg := err.Error()
++	require.True(t, strings.HasPrefix(msg, "Runtime Error: "))
++	require.Equal(t, 3, strings.Count(msg, "at (main):"))
++}
+diff --git a/vm.go b/vm.go
+index 74b7742..8b2aeb2 100644
+--- a/vm.go
++++ b/vm.go
+@@ -18,18 +18,16 @@ type frame struct {
+ 
+ // VM is a virtual machine that executes the bytecode compiled by Compiler.
+ type VM struct {
+-	constants   []Object
++	*vmRuntime
++	fnCache     map[int]*CompiledFunction // bound function constants
+ 	stack       [StackSize]Object
+ 	sp          int
+-	globals     []Object
+-	fileSet     *parser.SourceFileSet
+ 	frames      [MaxFrames]frame
+ 	framesIndex int
+ 	curFrame    *frame
+ 	curInsts    []byte
+ 	ip          int
+ 	aborting    int64
+-	maxAllocs   int64
+ 	allocs      int64
+ 	err         error
+ }
+@@ -40,17 +38,18 @@ func NewVM(
+ 	globals []Object,
+ 	maxAllocs int64,
+ ) *VM {
+-	if globals == nil {
+-		globals = make([]Object, GlobalsSize)
+-	}
++	return newVM(newVMRuntime(bytecode, globals, maxAllocs), bytecode)
++}
++
++func newVM(
++	rt *vmRuntime,
++	bytecode *Bytecode,
++) *VM {
+ 	v := &VM{
+-		constants:   bytecode.Constants,
++		vmRuntime:   rt,
+ 		sp:          0,
+-		globals:     globals,
+-		fileSet:     bytecode.FileSet,
+ 		framesIndex: 1,
+ 		ip:          -1,
+-		maxAllocs:   maxAllocs,
+ 	}
+ 	v.frames[0].fn = bytecode.MainFunction
+ 	v.frames[0].ip = -1
+@@ -78,22 +77,30 @@ func (v *VM) Run() (err error) {
+ 	atomic.StoreInt64(&v.aborting, 0)
+ 	err = v.err
+ 	if err != nil {
+-		filePos := v.fileSet.Position(
+-			v.curFrame.fn.SourcePos(v.ip - 1))
+-		err = fmt.Errorf("Runtime Error: %w\n\tat %s",
+-			err, filePos)
+-		for v.framesIndex > 1 {
+-			v.framesIndex--
+-			v.curFrame = &v.frames[v.framesIndex-1]
+-			filePos = v.fileSet.Position(
+-				v.curFrame.fn.SourcePos(v.curFrame.ip - 1))
+-			err = fmt.Errorf("%w\n\tat %s", err, filePos)
+-		}
+-		return err
++		return v.wrapError(1)
+ 	}
+ 	return nil
+ }
+ 
++// wrapError formats the runtime error adding the source positions of the
++// active call frames. Frames below (and including) the given frame index are
++// omitted from the error message.
++func (v *VM) wrapError(frameIndex int) error {
++	err := v.err
++	filePos := v.fileSet.Position(
++		v.curFrame.fn.SourcePos(v.ip - 1))
++	err = fmt.Errorf("Runtime Error: %w\n\tat %s",
++		err, filePos)
++	for v.framesIndex > frameIndex {
++		v.framesIndex--
++		v.curFrame = &v.frames[v.framesIndex-1]
++		filePos = v.fileSet.Position(
++			v.curFrame.fn.SourcePos(v.curFrame.ip - 1))
++		err = fmt.Errorf("%w\n\tat %s", err, filePos)
++	}
++	return err
++}
++
+ func (v *VM) run() {
+ 	for atomic.LoadInt64(&v.aborting) == 0 {
+ 		v.ip++
+@@ -103,7 +110,14 @@ func (v *VM) run() {
+ 			v.ip += 2
+ 			cidx := int(v.curInsts[v.ip]) | int(v.curInsts[v.ip-1])<<8
+ 
+-			v.stack[v.sp] = v.constants[cidx]
++			c := v.constants[cidx]
++			if _, ok := c.(*CompiledFunction); ok {
++				if v.fnCache == nil {
++					v.fnCache = make(map[int]*CompiledFunction)
++				}
++				c = v.vmRuntime.bindConstant(cidx, v.fnCache)
++			}
++			v.stack[v.sp] = c
+ 			v.sp++
+ 		case parser.OpNull:
+ 			v.stack[v.sp] = UndefinedValue
+@@ -772,6 +786,7 @@ func (v *VM) run() {
+ 				VarArgs:       fn.VarArgs,
+ 				SourceMap:     fn.SourceMap,
+ 				Free:          free,
++				rt:            v.vmRuntime,
+ 			}
+ 			v.allocs--
+ 			if v.allocs == 0 {

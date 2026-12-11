@@ -1,0 +1,1117 @@
+diff --git a/CHANGES.rst b/CHANGES.rst
+index 91fdb33..df1daf9 100644
+--- a/CHANGES.rst
++++ b/CHANGES.rst
+@@ -36,6 +36,12 @@ New Features
+ - :func:`selectors.has_nulls` now takes a ``proportion`` parameter, which allows
+   selecting columns that have a fraction of null values above the given threshold.
+   :pr:`1881` by :user:`Gabriela Gómez Jiménez <gabrielapgomezji>`.
++- Added :class:`DurationEncoder`, a single-column transformer that extracts
++  numeric features (total number of seconds, days, hours, minutes, seconds,
++  microseconds, ...) from duration (``timedelta64`` / ``Duration``) columns. The
++  :class:`TableVectorizer` has a new ``duration`` parameter (default
++  ``DurationEncoder()``) that routes duration columns to this transformer, and
++  a new :func:`selectors.duration` selector selects duration columns.
+ 
+ Changes
+ -------
+diff --git a/doc/api_reference.py b/doc/api_reference.py
+index b247ae5..a861a0d 100644
+--- a/doc/api_reference.py
++++ b/doc/api_reference.py
+@@ -91,6 +91,7 @@ API_REFERENCE = {
+                     "SimilarityEncoder",
+                     "ToCategorical",
+                     "DatetimeEncoder",
++                    "DurationEncoder",
+                     "ToDatetime",
+                     "ToFloat",
+                 ],
+@@ -167,6 +168,7 @@ API_REFERENCE = {
+                     "selectors.cardinality_below",
+                     "selectors.categorical",
+                     "selectors.cols",
++                    "selectors.duration",
+                     "selectors.filter",
+                     "selectors.filter_names",
+                     "selectors.float",
+diff --git a/doc/modules/default_wrangling/table_vectorizer.rst b/doc/modules/default_wrangling/table_vectorizer.rst
+index 534c9b9..9aa6235 100644
+--- a/doc/modules/default_wrangling/table_vectorizer.rst
++++ b/doc/modules/default_wrangling/table_vectorizer.rst
+@@ -2,6 +2,7 @@
+ .. |Cleaner| replace:: :class:`~skrub.Cleaner`
+ .. |DropUninformative| replace:: :class:`~skrub.DropUninformative`
+ .. |DatetimeEncoder| replace:: :class:`~skrub.DatetimeEncoder`
++.. |DurationEncoder| replace:: :class:`~skrub.DurationEncoder`
+ .. |StringEncoder| replace:: :class:`~skrub.StringEncoder`
+ .. |OneHotEncoder| replace:: :class:`~sklearn.preprocessing.OneHotEncoder`
+ .. |OrdinalEncoder| replace:: :class:`~sklearn.preprocessing.OrdinalEncoder`
+@@ -39,7 +40,7 @@ datetime parsing step.
+ 
+ 
+ After detecting the datatypes, the |TableVectorizer| maps columns to one of
+-four groups depending either on the datatype, and the number of unique values
++five groups depending either on the datatype, and the number of unique values
+ for categorical/string columns
+ 
+ The default transformers used by the |TableVectorizer| for each column category
+@@ -49,6 +50,7 @@ are the following:
+ - **Low-cardinality categorical columns**: scikit-learn |OneHotEncoder|
+ - **Numeric columns**: "passthrough" (no transformation)
+ - **Datetime columns**: |DatetimeEncoder|
++- **Duration columns**: |DurationEncoder|
+ 
+ **High cardinality** categorical columns are those with more than 40 unique values,
+ while all other categorical columns are considered **low cardinality**: the
+diff --git a/doc/modules/multi_column_operations/type_of_selectors.rst b/doc/modules/multi_column_operations/type_of_selectors.rst
+index b45f0d6..55c5d22 100644
+--- a/doc/modules/multi_column_operations/type_of_selectors.rst
++++ b/doc/modules/multi_column_operations/type_of_selectors.rst
+@@ -76,6 +76,8 @@ Selectors based on column data types
+ - :func:`~skrub.selectors.integer`: Select columns with integer data types
+ - :func:`~skrub.selectors.float`: Select columns with floating-point data types
+ - :func:`~skrub.selectors.any_date`: Select columns with date or datetime data types
++- :func:`~skrub.selectors.duration`: Select columns with duration (timedelta) data
++  types
+ - :func:`~skrub.selectors.categorical`: Select columns with categorical data types
+ - :func:`~skrub.selectors.string`: Select columns with string data types
+ - :func:`~skrub.selectors.boolean`: Select columns with boolean data types
+diff --git a/skrub/__init__.py b/skrub/__init__.py
+index c59e166..c568fe1 100644
+--- a/skrub/__init__.py
++++ b/skrub/__init__.py
+@@ -32,6 +32,7 @@ from ._data_ops import (
+ from ._datetime_encoder import DatetimeEncoder
+ from ._deduplicate import deduplicate
+ from ._drop_uninformative import DropUninformative
++from ._duration_encoder import DurationEncoder
+ from ._fuzzy_join import fuzzy_join
+ from ._gap_encoder import GapEncoder
+ from ._interpolation_joiner import InterpolationJoiner
+@@ -67,6 +68,7 @@ __all__ = [
+     "TableReport",
+     "tabular_pipeline",
+     "DatetimeEncoder",
++    "DurationEncoder",
+     "ToDatetime",
+     "Joiner",
+     "fuzzy_join",
+diff --git a/skrub/_duration_encoder.py b/skrub/_duration_encoder.py
+new file mode 100644
+index 0000000..16c4cb3
+--- /dev/null
++++ b/skrub/_duration_encoder.py
+@@ -0,0 +1,465 @@
++"""Extract numeric features from duration (timedelta) columns."""
++
++import numpy as np
++from sklearn.utils.validation import check_is_fitted
++
++from . import _dataframe as sbd
++from ._single_column_transformer import RejectColumn, SingleColumnTransformer
++from ._sklearn_compat import TransformerTags
++
++__all__ = ["DurationEncoder"]
++
++_SECONDS_PER_DAY = 24.0 * 3600.0
++_SECONDS_PER_HOUR = 3600.0
++_SECONDS_PER_MINUTE = 60.0
++_MICROSECONDS_PER_SECOND = 1_000_000.0
++
++# The remainder components, from the coarsest to the finest. Each key is a
++# resolution level and the associated value the name of the component that is
++# added to the output when that resolution is (at least) reached.
++_REMAINDERS = {
++    "hour": "hours",
++    "minute": "minutes",
++    "second": "seconds",
++    "microsecond": "microseconds",
++}
++
++# All the component names accepted by ``DurationEncoder``.
++_ALL_COMPONENTS = [
++    "total_seconds",
++    "days",
++    "hours",
++    "minutes",
++    "seconds",
++    "microseconds",
++    "log1p_total_seconds",
++    "sin_of_day",
++    "cos_of_day",
++]
++
++
++_RESOLUTIONS = ["day", "hour", "minute", "second", "microsecond"]
++_HANDLE_NEGATIVE_OPTIONS = ["keep", "clip", "abs"]
++_SCALING_OPTIONS = [None, "minmax", "standard", "robust"]
++
++# The resolution used when the finest level cannot be detected (e.g. when the
++# column contains only null values).
++_DEFAULT_RESOLUTION = "minute"
++
++
++def _extract_component(total_seconds, component):
++    """Extract one feature from an array of (possibly NaN) total seconds."""
++    with np.errstate(invalid="ignore"):
++        if component == "total_seconds":
++            return np.array(total_seconds, dtype="float64", copy=True)
++        if component == "days":
++            return np.floor(total_seconds / _SECONDS_PER_DAY)
++        if component == "hours":
++            return np.floor(total_seconds / _SECONDS_PER_HOUR) % 24.0
++        if component == "minutes":
++            return np.floor(total_seconds / _SECONDS_PER_MINUTE) % 60.0
++        if component == "seconds":
++            return np.floor(total_seconds) % 60.0
++        if component == "microseconds":
++            remainder = total_seconds - np.floor(total_seconds)
++            return np.round(remainder * _MICROSECONDS_PER_SECOND)
++        if component == "log1p_total_seconds":
++            return np.log1p(total_seconds)
++        if component == "sin_of_day":
++            angle = 2.0 * np.pi * (total_seconds % _SECONDS_PER_DAY) / _SECONDS_PER_DAY
++            return np.sin(angle)
++        assert component == "cos_of_day", component
++        angle = 2.0 * np.pi * (total_seconds % _SECONDS_PER_DAY) / _SECONDS_PER_DAY
++        return np.cos(angle)
++
++
++def _components_for_resolution(resolution):
++    """List the components extracted for a given resolution level."""
++    components = ["total_seconds", "days"]
++    for level in _RESOLUTIONS[1 : _RESOLUTIONS.index(resolution) + 1]:
++        components.append(_REMAINDERS[level])
++    components.append("log1p_total_seconds")
++    return components
++
++
++class DurationEncoder(SingleColumnTransformer):
++    """Extract numeric features from a duration (timedelta) column.
++
++    The ``DurationEncoder`` converts a column of durations (``timedelta64`` in
++    pandas, ``Duration`` in polars) into numerical features that can be used by
++    learners: the total number of seconds, the number of days and the remainder
++    components (hours, minutes, seconds, microseconds) up to a given
++    resolution, as well as a logarithmic transformation of the total number of
++    seconds.
++
++    Parameters
++    ----------
++    components : "auto" or list of str, default="auto"
++        The components to extract. If ``"auto"``, the components are determined
++        by ``resolution`` (see below). Otherwise it must be a list (or tuple)
++        of component names, in which case ``resolution`` is ignored. The
++        available component names are ``"total_seconds"``, ``"days"``,
++        ``"hours"`` (the remainder after removing whole days), ``"minutes"``
++        (the remainder after removing whole hours), ``"seconds"`` (the
++        remainder number of seconds), ``"microseconds"``,
++        ``"log1p_total_seconds"`` (``log(1 + total_seconds)``), and the
++        cyclical components ``"sin_of_day"`` and ``"cos_of_day"``.
++
++    resolution : str, default="auto"
++        The finest granularity of the remainder components. Must be ``"auto"``,
++        ``"day"``, ``"hour"``, ``"minute"``, ``"second"`` or ``"microsecond"``.
++        For example ``resolution="hour"`` extracts the components
++        ``["total_seconds", "days", "hours", "log1p_total_seconds"]``. If
++        ``"auto"``, the data is inspected during ``fit`` to detect the finest
++        level that carries non-trivial information; for example if all
++        durations are whole numbers of days the resolution is ``"day"``. When
++        all values are null the resolution defaults to ``"minute"``. This
++        parameter is ignored when ``components`` is an explicit list.
++
++    handle_negative : "keep", "clip" or "abs", default="keep"
++        How negative durations are treated, before the components are
++        extracted. ``"keep"`` leaves them unchanged, ``"clip"`` replaces them
++        with a zero-length duration and ``"abs"`` takes their absolute value.
++
++    scaling : None, "minmax", "standard" or "robust", default=None
++        Optional scaling applied to the extracted features. If ``None`` (the
++        default) no scaling is applied. ``"minmax"`` scales the features to the
++        ``[0, 1]`` range using the minimum and maximum seen during ``fit``
++        (values outside of the training range are clipped). ``"standard"``
++        centers the features on the training mean and divides them by the
++        training standard deviation. ``"robust"`` centers them on the training
++        median and divides them by the training inter-quartile range (the 75th
++        percentile minus the 25th percentile). When the training range, standard
++        deviation or inter-quartile range is zero (for example for a constant
++        column) the output is all zeros.
++
++    Attributes
++    ----------
++    components_ : list of str
++        The components that are extracted, without the name of the input
++        column.
++
++    resolution_ : str
++        The resolution that was used. It is always set, even when
++        ``resolution="auto"`` (in which case it is the resolution that was
++        detected during ``fit``).
++
++    scaling_params_ : dict
++        Maps each extracted component to a dictionary containing the statistics
++        used for scaling, computed during ``fit``. Only present when
++        ``scaling`` is not ``None``.
++
++    all_outputs_ : list of str
++        The names of the output columns: ``"{column_name}_{component}"``.
++
++    See Also
++    --------
++    DatetimeEncoder :
++        Extract temporal features such as month, day of the week, ... from a
++        datetime column.
++
++    Notes
++    -----
++    All extracted features are provided as floats. Null values are propagated to
++    all the output columns.
++
++    The output columns are always in the same order: ``"total_seconds"``, then
++    ``"days"``, then the remainder components up to the chosen resolution, in
++    decreasing granularity, and finally ``"log1p_total_seconds"``. The cyclical
++    components ``"sin_of_day"`` and ``"cos_of_day"`` are not part of any
++    resolution level: they can only be obtained by passing an explicit list of
++    components.
++
++    Examples
++    --------
++    >>> import pandas as pd
++    >>> from skrub import DurationEncoder
++    >>> col = pd.Series(
++    ...     pd.to_timedelta(["0 days 02:30:04", "1 days", None]), name="wait"
++    ... )
++    >>> encoder = DurationEncoder(resolution="hour")
++    >>> encoder.fit_transform(col)
++       wait_total_seconds  wait_days  wait_hours  wait_log1p_total_seconds
++    0              9004.0        0.0         2.0                  9.105535
++    1             86400.0        1.0         0.0                 11.366755
++    2                 NaN        NaN         NaN                       NaN
++
++    The names of the extracted features are the name of the input column
++    followed by the name of the component:
++
++    >>> encoder.get_feature_names_out()
++    ['wait_total_seconds', 'wait_days', 'wait_hours', 'wait_log1p_total_seconds']
++
++    When ``resolution="auto"`` (the default) the resolution is detected during
++    ``fit``: it is the finest granularity that carries non-trivial information.
++    Here the durations contain a number of seconds, so the resolution is
++    ``"second"``:
++
++    >>> encoder = DurationEncoder()
++    >>> encoder.fit(col)
++    DurationEncoder()
++    >>> encoder.resolution_
++    'second'
++    >>> encoder.components_
++    ['total_seconds', 'days', 'hours', 'minutes', 'seconds', 'log1p_total_seconds']
++
++    For a column containing whole numbers of days the resolution is ``"day"``:
++
++    >>> days = pd.Series(pd.to_timedelta(["1 days", "3 days"]), name="wait")
++    >>> encoder.fit(days)
++    DurationEncoder()
++    >>> encoder.resolution_
++    'day'
++
++    Negative durations can be clipped to zero or replaced by their absolute
++    value:
++
++    >>> col = pd.Series(pd.to_timedelta(["-1 days", "2 days"]), name="wait")
++    >>> DurationEncoder(
++    ...     components=["total_seconds", "days"], handle_negative="clip"
++    ... ).fit_transform(col)
++       wait_total_seconds  wait_days
++    0                 0.0        0.0
++    1            172800.0        2.0
++    >>> DurationEncoder(
++    ...     components=["total_seconds"], handle_negative="abs"
++    ... ).fit_transform(col)
++       wait_total_seconds
++    0             86400.0
++    1            172800.0
++
++    The extracted features can be scaled based on statistics computed during
++    ``fit`` (here the minimum and maximum of each feature):
++
++    >>> DurationEncoder(components=["days"], scaling="minmax").fit_transform(col)
++       wait_days
++    0        0.0
++    1        1.0
++
++"""  # noqa: E501
++
++    def __init__(
++        self, components="auto", resolution="auto", handle_negative="keep", scaling=None
++    ):
++        self.components = components
++        self.resolution = resolution
++        self.handle_negative = handle_negative
++        self.scaling = scaling
++
++    def fit_transform(self, column, y=None):
++        """Fit the encoder and transform a column.
++
++        Parameters
++        ----------
++        column : pandas or polars Series with a duration dtype
++            The input to transform.
++
++        y : None
++            Ignored.
++
++        Returns
++        -------
++        transformed : DataFrame
++            The extracted features.
++        """
++        del y
++        self._check_params()
++        if not sbd.is_duration(column):
++            raise RejectColumn(
++                f"Column {sbd.name(column)!r} does not have a duration dtype "
++                f"(got dtype '{sbd.dtype(column)}')."
++            )
++        total_seconds, null_mask = self._to_total_seconds(column)
++        total_seconds = self._apply_handle_negative(total_seconds)
++        if self.resolution == "auto":
++            self.resolution_ = _detect_resolution(total_seconds, null_mask)
++        else:
++            self.resolution_ = self.resolution
++        if isinstance(self.components, str):
++            self.components_ = _components_for_resolution(self.resolution_)
++        else:
++            self.components_ = list(self.components)
++        features = {
++            c: _extract_component(total_seconds, c) for c in self.components_
++        }
++        if self.scaling is not None:
++            self.scaling_params_ = _fit_scaling(features, self.scaling)
++            features = _scale_features(features, self.scaling, self.scaling_params_)
++        features = _set_nulls(features, null_mask)
++        self.all_outputs_ = [f"{sbd.name(column)}_{c}" for c in self.components_]
++        return self._make_output(column, features)
++
++    def transform(self, column):
++        """Transform a column.
++
++        Parameters
++        ----------
++        column : pandas or polars Series with a duration dtype
++            The input to transform.
++
++        Returns
++        -------
++        transformed : DataFrame
++            The extracted features.
++        """
++        check_is_fitted(self, "all_outputs_")
++        total_seconds, null_mask = self._to_total_seconds(column)
++        total_seconds = self._apply_handle_negative(total_seconds)
++        features = {c: _extract_component(total_seconds, c) for c in self.components_}
++        if self.scaling is not None:
++            features = _scale_features(features, self.scaling, self.scaling_params_)
++        features = _set_nulls(features, null_mask)
++        return self._make_output(column, features)
++
++    def _to_total_seconds(self, column):
++        """Convert a duration column to a numpy array of total seconds.
++
++        Returns the array of total seconds (with nulls replaced by 0.0) and the
++        boolean mask of the null values.
++        """
++        null_mask = np.asarray(sbd.to_numpy(sbd.is_null(column)), dtype=bool)
++        total_seconds = np.asarray(
++            sbd.to_numpy(sbd.total_seconds(column)), dtype="float64"
++        )
++        # nulls are replaced by 0.0 so that the computations below do not
++        # propagate NaNs; the null values are restored at the end.
++        return np.where(null_mask, 0.0, total_seconds), null_mask
++
++    def _apply_handle_negative(self, total_seconds):
++        if self.handle_negative == "clip":
++            return np.maximum(total_seconds, 0.0)
++        if self.handle_negative == "abs":
++            return np.abs(total_seconds)
++        return total_seconds
++
++    def _make_output(self, column, features):
++        new_columns = [
++            sbd.make_column_like(column, features[c], f"{sbd.name(column)}_{c}")
++            for c in self.components_
++        ]
++        out = sbd.make_dataframe_like(column, new_columns)
++        return sbd.copy_index(column, out)
++
++    def _check_params(self):
++        components = self.components
++        if isinstance(components, str):
++            if components != "auto":
++                raise ValueError(
++                    "'components' must be the string 'auto' or a list of strings,"
++                    f" got {components!r}."
++                )
++        elif isinstance(components, (list, tuple)):
++            for c in components:
++                if not isinstance(c, str) or c not in _ALL_COMPONENTS:
++                    raise ValueError(
++                        f"Unknown component {c!r} in 'components'. 'components' must"
++                        f" contain names taken from {_ALL_COMPONENTS} (or be the string"
++                        " 'auto')."
++                    )
++        else:
++            raise TypeError(
++                "'components' must be the string 'auto' or a list of strings, got"
++                f" object of type {type(components).__name__}: {components!r}."
++            )
++        allowed_resolutions = ["auto"] + _RESOLUTIONS
++        if self.resolution not in allowed_resolutions:
++            raise ValueError(
++                f"'resolution' must be one of {allowed_resolutions}, got"
++                f" {self.resolution!r}."
++            )
++        if self.handle_negative not in _HANDLE_NEGATIVE_OPTIONS:
++            raise ValueError(
++                f"'handle_negative' must be one of {_HANDLE_NEGATIVE_OPTIONS}, got"
++                f" {self.handle_negative!r}."
++            )
++        if self.scaling not in _SCALING_OPTIONS:
++            raise ValueError(
++                f"'scaling' must be one of {_SCALING_OPTIONS}, got {self.scaling!r}."
++            )
++
++    def _more_tags(self):
++        return {"preserves_dtype": []}
++
++    def __sklearn_tags__(self):
++        tags = super().__sklearn_tags__()
++        tags.transformer_tags = TransformerTags(preserves_dtype=[])
++        return tags
++
++    def get_feature_names_out(self, input_features=None):
++        """Get the output feature names.
++
++        Parameters
++        ----------
++        input_features : array-like of str or None, default=None
++            Ignored.
++
++        Returns
++        -------
++        all_outputs_ : list of str
++            The names of the output features.
++        """
++        check_is_fitted(self, "all_outputs_")
++        return self.all_outputs_
++
++
++def _detect_resolution(total_seconds, null_mask):
++    """Find the finest resolution level that carries non-trivial information."""
++    if not len(total_seconds) or null_mask.all():
++        # the column contains no (non-null) value: we cannot detect anything
++        return _DEFAULT_RESOLUTION
++    for resolution in reversed(_RESOLUTIONS[1:]):
++        remainder = _extract_component(total_seconds, _REMAINDERS[resolution])
++        if np.any(remainder != 0.0):
++            return resolution
++    return "day"
++
++
++def _set_nulls(features, null_mask):
++    if not null_mask.any():
++        return features
++    return {c: np.where(null_mask, np.nan, values) for c, values in features.items()}
++
++
++def _component_stats(values, scaling):
++    if scaling == "minmax":
++        return {"min": float(np.min(values)), "max": float(np.max(values))}
++    if scaling == "standard":
++        return {"mean": float(np.mean(values)), "std": float(np.std(values))}
++    assert scaling == "robust", scaling
++    quartile_1, quartile_3 = np.percentile(values, [25.0, 75.0])
++    return {"median": float(quartile_1), "iqr": float(quartile_3 - quartile_1)}
++
++
++def _fit_scaling(features, scaling):
++    scaling_params = {}
++    for component, values in features.items():
++        not_null = values[~np.isnan(values)]
++        if not len(not_null):
++            not_null = np.array([0.0])
++        scaling_params[component] = _component_stats(not_null, scaling)
++    return scaling_params
++
++
++def _scale_component(values, scaling, params):
++    if scaling == "minmax":
++        low, high = params["min"], params["max"]
++        # values outside of the training range are clipped
++        clipped = np.clip(values, low, high)
++        if high - low == 0.0:
++            return np.zeros_like(clipped)
++        return (clipped - low) / (high - low)
++    center, spread = (
++        (params["mean"], params["std"])
++        if scaling == "standard"
++        else (params["median"], params["iqr"])
++    )
++    if spread == 0.0:
++        return np.zeros_like(values)
++    return (values - center) / spread
++
++
++def _scale_features(features, scaling, scaling_params):
++    return {
++        c: _scale_component(v, scaling, scaling_params[c])
++        for c, v in features.items()
++    }
+diff --git a/skrub/_joiner.py b/skrub/_joiner.py
+index c94569b..1bb5d27 100644
+--- a/skrub/_joiner.py
++++ b/skrub/_joiner.py
+@@ -49,6 +49,7 @@ def _make_vectorizer(table, string_encoder, rescale):
+     """
+     skrubber = TableVectorizer(
+         datetime="passthrough",
++        duration="passthrough",
+         low_cardinality="passthrough",
+         high_cardinality="passthrough",
+         numeric="passthrough",
+diff --git a/skrub/_table_vectorizer.py b/skrub/_table_vectorizer.py
+index cd8c331..9103852 100644
+--- a/skrub/_table_vectorizer.py
++++ b/skrub/_table_vectorizer.py
+@@ -16,6 +16,7 @@ from ._clean_categories import CleanCategories
+ from ._clean_null_strings import CleanNullStrings
+ from ._datetime_encoder import DatetimeEncoder
+ from ._drop_uninformative import DropUninformative
++from ._duration_encoder import DurationEncoder
+ from ._select_cols import Drop
+ from ._single_column_transformer import SingleColumnTransformer
+ from ._sklearn_compat import _VisualBlock
+@@ -44,6 +45,7 @@ LOW_CARDINALITY_TRANSFORMER = OneHotEncoder(
+     drop="if_binary",
+ )
+ DATETIME_TRANSFORMER = DatetimeEncoder()
++DURATION_TRANSFORMER = DurationEncoder()
+ NUMERIC_TRANSFORMER = PassThrough()
+ 
+ 
+@@ -487,6 +489,12 @@ class TableVectorizer(TransformerMixin, BaseEstimator):
+         The transformer for date and datetime columns. By default, we use a
+         :class:`~skrub.DatetimeEncoder`.
+ 
++    duration : transformer, "passthrough" or "drop", default=DurationEncoder instance
++        The transformer for duration (timedelta) columns. By default, we use a
++        :class:`~skrub.DurationEncoder`.
++
++        .. versionadded:: 0.8.0
++
+     specific_transformers : list of (transformer, list of column names) pairs, \
+             default=()
+         Override the categories above for the given columns and force using the
+@@ -598,6 +606,7 @@ class TableVectorizer(TransformerMixin, BaseEstimator):
+ 
+     - `numeric`: floats, integers, and booleans.
+     - `datetime`: datetimes and dates.
++    - `duration`: durations (pandas ``timedelta64``, polars ``Duration``).
+     - `low_cardinality`: string and categorical columns with a count
+       of unique values smaller than a given threshold (40 by default). Category encoding
+       schemes such as one-hot encoding, ordinal encoding etc. are typically appropriate
+@@ -681,7 +690,7 @@ class TableVectorizer(TransformerMixin, BaseEstimator):
+     to them:
+ 
+     >>> vectorizer.kind_to_columns_
+-    {'numeric': ['C'], 'datetime': ['B'], 'low_cardinality': ['A'], 'high_cardinality': [], 'specific': []}
++    {'numeric': ['C'], 'datetime': ['B'], 'duration': [], 'low_cardinality': ['A'], 'high_cardinality': [], 'specific': []}
+ 
+     As well as the reverse mapping (from each column to its kind):
+ 
+@@ -791,6 +800,7 @@ class TableVectorizer(TransformerMixin, BaseEstimator):
+         high_cardinality=HIGH_CARDINALITY_TRANSFORMER,
+         numeric=NUMERIC_TRANSFORMER,
+         datetime=DATETIME_TRANSFORMER,
++        duration=DURATION_TRANSFORMER,
+         specific_transformers=(),
+         drop_null_fraction=1.0,
+         drop_if_constant=False,
+@@ -808,6 +818,7 @@ class TableVectorizer(TransformerMixin, BaseEstimator):
+         )
+         self.numeric = _utils.clone_if_default(numeric, NUMERIC_TRANSFORMER)
+         self.datetime = _utils.clone_if_default(datetime, DATETIME_TRANSFORMER)
++        self.duration = _utils.clone_if_default(duration, DURATION_TRANSFORMER)
+         self.specific_transformers = specific_transformers
+         self.n_jobs = n_jobs
+         self.drop_null_fraction = drop_null_fraction
+@@ -940,6 +951,7 @@ class TableVectorizer(TransformerMixin, BaseEstimator):
+         for name, selector in [
+             ("numeric", s.numeric()),
+             ("datetime", s.any_date()),
++            ("duration", s.duration()),
+             (
+                 "low_cardinality",
+                 s.cardinality_below(self.cardinality_threshold),
+@@ -1016,6 +1028,7 @@ class TableVectorizer(TransformerMixin, BaseEstimator):
+             name_details = [
+                 self.kind_to_columns_["numeric"],
+                 self.kind_to_columns_["datetime"],
++                self.kind_to_columns_["duration"],
+                 self.kind_to_columns_["low_cardinality"],
+                 self.kind_to_columns_["high_cardinality"],
+             ]
+@@ -1023,8 +1036,20 @@ class TableVectorizer(TransformerMixin, BaseEstimator):
+             name_details = None
+         return _VisualBlock(
+             "parallel",
+-            [self.numeric, self.datetime, self.low_cardinality, self.high_cardinality],
+-            names=["numeric", "datetime", "low_cardinality", "high_cardinality"],
++            [
++                self.numeric,
++                self.datetime,
++                self.duration,
++                self.low_cardinality,
++                self.high_cardinality,
++            ],
++            names=[
++                "numeric",
++                "datetime",
++                "duration",
++                "low_cardinality",
++                "high_cardinality",
++            ],
+             name_details=name_details,
+         )
+ 
+diff --git a/skrub/_to_float.py b/skrub/_to_float.py
+index 6a167eb..f6f51c6 100644
+--- a/skrub/_to_float.py
++++ b/skrub/_to_float.py
+@@ -8,8 +8,8 @@ class ToFloat(SingleColumnTransformer):
+     """
+     Convert a column to 32-bit floating-point numbers.
+ 
+-    No conversion is attempted if the column has a datetime or categorical
+-    dtype; a ``RejectColumn`` exception is raised.
++    No conversion is attempted if the column has a datetime, duration or
++    categorical dtype; a ``RejectColumn`` exception is raised.
+ 
+     Otherwise, we attempt to convert the column to float32. If the conversion
+     fails the column is rejected (a ``RejectColumn`` exception is raised).
+@@ -143,7 +143,7 @@ class ToFloat(SingleColumnTransformer):
+     1    NaN
+     dtype: float32
+ 
+-    Categorical and datetime columns are always rejected:
++    Categorical, datetime and duration columns are always rejected:
+ 
+     >>> s = pd.Series(['1.1', '2.2'], dtype='category', name='s')
+     >>> s
+@@ -159,6 +159,10 @@ class ToFloat(SingleColumnTransformer):
+     Traceback (most recent call last):
+         ...
+     skrub._single_column_transformer.RejectColumn: Refusing to cast column 's' with dtype 'datetime64[...]' to numbers.
++    >>> to_float.fit_transform(pd.to_timedelta(pd.Series(['1 days'], name='s')))
++    Traceback (most recent call last):
++        ...
++    skrub._single_column_transformer.RejectColumn: Refusing to cast column 's' with dtype 'timedelta64[...]' to numbers.
+ 
+     float32 columns are passed through:
+ 
+@@ -185,7 +189,11 @@ class ToFloat(SingleColumnTransformer):
+         """
+         del y
+         self.all_outputs_ = [sbd.name(column)]
+-        if sbd.is_any_date(column) or sbd.is_categorical(column):
++        if (
++            sbd.is_any_date(column)
++            or sbd.is_duration(column)
++            or sbd.is_categorical(column)
++        ):
+             raise RejectColumn(
+                 f"Refusing to cast column {sbd.name(column)!r} "
+                 f"with dtype '{sbd.dtype(column)}' to numbers."
+diff --git a/skrub/_to_str.py b/skrub/_to_str.py
+index e44a566..0777bba 100644
+--- a/skrub/_to_str.py
++++ b/skrub/_to_str.py
+@@ -8,9 +8,9 @@ class ToStr(SingleColumnTransformer):
+     """
+     Convert a column to strings.
+ 
+-    By default, a numeric, datetime or categorical column is rejected with a
+-    ``RejectColumn`` exception. This is to avoid accidentally converting a
+-    column that already has a more informative dtype.
++    By default, a numeric, datetime, duration or categorical column is rejected
++    with a ``RejectColumn`` exception. This is to avoid accidentally converting
++    a column that already has a more informative dtype.
+ 
+     Any other column is converted to a column of strings. Null values are
+     preserved, i.e. will still be nulls in the output.
+@@ -84,7 +84,7 @@ class ToStr(SingleColumnTransformer):
+ 
+     For other pandas columns, a copy or a modified copy is returned.
+ 
+-    A numeric, datetime or categorical column is rejected:
++    A numeric, datetime, duration or categorical column is rejected:
+ 
+     >>> to_str.fit_transform(pd.Series([1.1, 2.2], name='s'))
+     Traceback (most recent call last):
+@@ -98,6 +98,10 @@ class ToStr(SingleColumnTransformer):
+     Traceback (most recent call last):
+         ...
+     skrub._single_column_transformer.RejectColumn: Refusing to convert None with dtype 'datetime64[...]' to strings.
++    >>> to_str.fit_transform(pd.to_timedelta(pd.Series(['1 days'], name='s')))
++    Traceback (most recent call last):
++        ...
++    skrub._single_column_transformer.RejectColumn: Refusing to convert 's' with dtype 'timedelta64[...]' to strings.
+ 
+     However, once a column has been accepted, the output of ``transform`` will
+     always be strings:
+@@ -198,6 +202,7 @@ class ToStr(SingleColumnTransformer):
+             (sbd.is_categorical(column) and not self.convert_category)
+             or sbd.is_numeric(column)
+             or sbd.is_any_date(column)
++            or sbd.is_duration(column)
+         ):
+             raise RejectColumn(
+                 f"Refusing to convert {sbd.name(column)!r} "
+diff --git a/skrub/selectors/_selectors.py b/skrub/selectors/_selectors.py
+index f9e3f89..52cb3f9 100644
+--- a/skrub/selectors/_selectors.py
++++ b/skrub/selectors/_selectors.py
+@@ -12,6 +12,7 @@ __all__ = [
+     "integer",
+     "float",
+     "any_date",
++    "duration",
+     "categorical",
+     "string",
+     "boolean",
+@@ -330,6 +331,40 @@ def any_date():
+     return Filter(sbd.is_any_date, name="any_date")
+ 
+ 
++def duration():
++    """
++    Select columns that have a Duration (i.e. timedelta) data type.
++
++    In pandas this selects columns with the dtype ``timedelta64``, and in
++    polars columns with the dtype ``Duration``.
++
++    Examples
++    --------
++    >>> from skrub import selectors as s
++    >>> import pandas as pd
++    >>> df = pd.DataFrame(
++    ...     dict(
++    ...         delta=[pd.Timedelta(days=1), pd.Timedelta(hours=2)],
++    ...         number=[1, 2],
++    ...     )
++    ... )
++    >>> df.dtypes
++    delta     timedelta64[...]
++    number             int64
++    dtype: object
++
++    >>> s.duration().expand(df)
++    ['delta']
++
++    >>> s.select(df, s.duration() | s.numeric())
++              delta  number
++    0 1 days 00:00:00       1
++    1 0 days 02:00:00       2
++
++    """
++    return Filter(sbd.is_duration, name="duration")
++
++
+ def categorical():
+     """
+     Select columns that have a Categorical (or polars Enum) data type.
+diff --git a/skrub/tests/test_duration_encoder.py b/skrub/tests/test_duration_encoder.py
+new file mode 100644
+index 0000000..3ed85cc
+--- /dev/null
++++ b/skrub/tests/test_duration_encoder.py
+@@ -0,0 +1,278 @@
++"""Tests for the DurationEncoder."""
++
++import datetime
++
++import numpy as np
++import pytest
++
++from skrub import DurationEncoder
++from skrub import _dataframe as sbd
++from skrub import selectors as s
++from skrub._single_column_transformer import RejectColumn
++
++
++def make_col(df_module, values, name="d"):
++    """Make a duration column from a list of python timedeltas / None."""
++    if df_module.name == "pandas":
++        import pandas as pd
++
++        return pd.Series(pd.to_timedelta(values), name=name)
++    return df_module.make_column(name, values)
++
++
++def timedeltas(days=0, hours=0, minutes=0, seconds=0, microseconds=0):
++    return datetime.timedelta(
++        days=days,
++        hours=hours,
++        minutes=minutes,
++        seconds=seconds,
++        microseconds=microseconds,
++    )
++
++
++@pytest.fixture
++def col(df_module):
++    if df_module.name == "pandas":
++        return make_col(df_module, ["1 days 02:03:04", "2 days", None])
++    return df_module.make_column(
++        "d",
++        [
++            timedeltas(days=1, hours=2, minutes=3, seconds=4),
++            timedeltas(days=2),
++            None,
++        ],
++    )
++
++
++def test_rejects_non_duration(df_module):
++    with pytest.raises(RejectColumn):
++        DurationEncoder().fit_transform(df_module.make_column("x", [1, 2, 3]))
++
++
++def test_default_extraction(col):
++    encoder = DurationEncoder()
++    out = encoder.fit_transform(col)
++    assert encoder.resolution_ == "second"
++    assert encoder.components_ == [
++        "total_seconds",
++        "days",
++        "hours",
++        "minutes",
++        "seconds",
++        "log1p_total_seconds",
++    ]
++    assert encoder.get_feature_names_out() == [f"d_{c}" for c in encoder.components_]
++    assert list(sbd.column_names(out)) == encoder.get_feature_names_out()
++    total_seconds = np.asarray(sbd.to_numpy(sbd.col(out, "d_total_seconds")))
++    assert total_seconds[0] == 1 * 86400 + 2 * 3600 + 3 * 60 + 4
++    assert total_seconds[1] == 2 * 86400
++    assert np.isnan(total_seconds[2])
++    # nulls propagate to all the output columns
++    for c in sbd.column_names(out):
++        assert np.isnan(np.asarray(sbd.to_numpy(sbd.col(out, c)))[2])
++
++
++def test_fit_then_transform(df_module, col):
++    encoder = DurationEncoder().fit(col)
++    expected = DurationEncoder().fit_transform(col)
++    df_module.assert_frame_equal(encoder.transform(col), expected)
++
++
++@pytest.mark.parametrize(
++    "resolution, expected",
++    [
++        ("day", ["total_seconds", "days", "log1p_total_seconds"]),
++        ("hour", ["total_seconds", "days", "hours", "log1p_total_seconds"]),
++        (
++            "minute",
++            ["total_seconds", "days", "hours", "minutes", "log1p_total_seconds"],
++        ),
++        (
++            "second",
++            [
++                "total_seconds",
++                "days",
++                "hours",
++                "minutes",
++                "seconds",
++                "log1p_total_seconds",
++            ],
++        ),
++        (
++            "microsecond",
++            [
++                "total_seconds",
++                "days",
++                "hours",
++                "minutes",
++                "seconds",
++                "microseconds",
++                "log1p_total_seconds",
++            ],
++        ),
++    ],
++)
++def test_resolution(df_module, resolution, expected):
++    col = make_col(df_module, [timedeltas(days=1, hours=2, minutes=3, seconds=4)])
++    encoder = DurationEncoder(resolution=resolution)
++    out = encoder.fit_transform(col)
++    assert encoder.resolution_ == resolution
++    assert encoder.components_ == expected
++    assert list(sbd.column_names(out)) == [f"d_{c}" for c in expected]
++
++
++@pytest.mark.parametrize(
++    "deltas, resolution",
++    [
++        ([timedeltas(days=1), timedeltas(days=10)], "day"),
++        ([timedeltas(hours=1), timedeltas(days=2, hours=3)], "hour"),
++        ([timedeltas(minutes=30), timedeltas(hours=2)], "minute"),
++        ([timedeltas(seconds=4)], "second"),
++        ([timedeltas(microseconds=5)], "microsecond"),
++    ],
++)
++def test_auto_resolution(df_module, deltas, resolution):
++    col = make_col(df_module, deltas)
++    encoder = DurationEncoder()
++    encoder.fit(col)
++    assert encoder.resolution_ == resolution
++
++
++def test_auto_resolution_all_null(df_module):
++    if df_module.name == "pandas":
++        import pandas as pd
++
++        col = pd.Series([pd.NaT, pd.NaT], dtype="timedelta64[ns]", name="d")
++    else:
++        import polars as pl
++
++        col = pl.Series("d", [None, None], dtype=pl.Duration("us"))
++    encoder = DurationEncoder()
++    encoder.fit(col)
++    assert encoder.resolution_ == "minute"
++
++
++def test_explicit_components(df_module):
++    col = make_col(df_module, [timedeltas(hours=12), timedeltas(hours=6)])
++    encoder = DurationEncoder(components=("total_seconds", "sin_of_day"))
++    out = encoder.fit_transform(col)
++    assert encoder.components_ == ["total_seconds", "sin_of_day"]
++    assert list(sbd.column_names(out)) == ["d_total_seconds", "d_sin_of_day"]
++    sin_of_day = np.asarray(sbd.to_numpy(sbd.col(out, "d_sin_of_day")))
++    assert sin_of_day == pytest.approx([0.0, 1.0], abs=1e-9)
++
++
++@pytest.mark.parametrize("components, error", [(3, TypeError), (["nope"], ValueError)])
++def test_bad_components(df_module, components, error):
++    col = make_col(df_module, [timedeltas(days=1)])
++    with pytest.raises(error):
++        DurationEncoder(components=components).fit_transform(col)
++
++
++@pytest.mark.parametrize(
++    "params, error",
++    [
++        (dict(resolution="week"), ValueError),
++        (dict(handle_negative="remove"), ValueError),
++        (dict(scaling="quantile"), ValueError),
++    ],
++)
++def test_bad_params(df_module, params, error):
++    col = make_col(df_module, [timedeltas(days=1)])
++    with pytest.raises(error):
++        DurationEncoder(**params).fit_transform(col)
++
++
++def test_handle_negative(df_module):
++    col = make_col(df_module, [timedeltas(days=-1), timedeltas(days=2)])
++    values = {}
++    for handle_negative, expected in [
++        ("keep", [-86400.0, 172800.0]),
++        ("clip", [0.0, 172800.0]),
++        ("abs", [86400.0, 172800.0]),
++    ]:
++        encoder = DurationEncoder(
++            components=["total_seconds"], handle_negative=handle_negative
++        )
++        out = encoder.fit_transform(col)
++        values[handle_negative] = np.asarray(
++            sbd.to_numpy(sbd.col(out, "d_total_seconds"))
++        )
++        np.testing.assert_allclose(values[handle_negative], expected)
++    # "abs" gives the same result as encoding the absolute values
++    abs_col = make_col(df_module, [timedeltas(days=1), timedeltas(days=2)])
++    out = DurationEncoder(components=["total_seconds"]).fit_transform(abs_col)
++    np.testing.assert_allclose(
++        np.asarray(sbd.to_numpy(sbd.col(out, "d_total_seconds"))),
++        values["abs"],
++    )
++
++
++def test_scaling(df_module):
++    col = make_col(
++        df_module,
++        [timedeltas(days=1), timedeltas(days=2), timedeltas(days=3)],
++    )
++    encoder = DurationEncoder(components=["days"], scaling="minmax")
++    out = encoder.fit_transform(col)
++    np.testing.assert_allclose(
++        np.asarray(sbd.to_numpy(sbd.col(out, "d_days"))), [0.0, 0.5, 1.0]
++    )
++    assert set(encoder.scaling_params_) == {"days"}
++    # unseen values are clipped to the training range
++    unseen = make_col(df_module, [timedeltas(days=0), timedeltas(days=10)])
++    np.testing.assert_allclose(
++        np.asarray(sbd.to_numpy(sbd.col(encoder.transform(unseen), "d_days"))),
++        [0.0, 1.0],
++    )
++
++
++@pytest.mark.parametrize("scaling", ["minmax", "standard", "robust"])
++def test_scaling_constant(df_module, scaling):
++    col = make_col(df_module, [timedeltas(days=1), timedeltas(days=1)])
++    out = DurationEncoder(components=["days"], scaling=scaling).fit_transform(col)
++    np.testing.assert_allclose(
++        np.asarray(sbd.to_numpy(sbd.col(out, "d_days"))), [0.0, 0.0]
++    )
++
++
++def test_no_scaling_params(df_module):
++    col = make_col(df_module, [timedeltas(days=1)])
++    assert not hasattr(DurationEncoder().fit(col), "scaling_params_")
++
++
++def _duration_df(df_module):
++    if df_module.name == "pandas":
++        import pandas as pd
++
++        delta = pd.to_timedelta(["1 days", "2 days"])
++    else:
++        delta = [timedeltas(days=1), timedeltas(days=2)]
++    return df_module.make_dataframe({"delta": delta, "num": [1, 2]})
++
++
++def test_duration_selector(df_module):
++    df = _duration_df(df_module)
++    assert s.duration().expand(df) == ["delta"]
++    other = _duration_df(df_module)
++    if df_module.name == "pandas":
++        other = other.drop(columns="delta")
++    else:
++        other = other.drop("delta")
++    assert s.duration().expand(other) == []
++
++
++def test_table_vectorizer(df_module):
++    from skrub import TableVectorizer
++
++    df = _duration_df(df_module)
++    vectorizer = TableVectorizer()
++    out = vectorizer.fit_transform(df)
++    assert vectorizer.column_to_kind_["delta"] == "duration"
++    assert isinstance(vectorizer.transformers_["delta"], DurationEncoder)
++    assert vectorizer.output_to_input_["delta_days"] == "delta"
++    assert "delta_days" in sbd.column_names(out)
++    # the duration transformer can be overridden
++    assert "delta_days" not in sbd.column_names(
++        TableVectorizer(duration="drop").fit_transform(df)
++    )
